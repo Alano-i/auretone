@@ -1,0 +1,1175 @@
+/**
+ * Sonora Apple Music-style WebUI SPA controller.
+ */
+
+import { SonoraPlayer, fmtDurationMs } from "/static/player.js?v=0.1.0";
+
+const state = {
+  user: null,
+  view: "home",
+  viewParam: null,
+  favorites: new Set(),
+  settings: {},
+  jobsTimer: null,
+};
+
+function $(id) { return document.getElementById(id); }
+
+function esc(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function fmtBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+  return `${(n / 1024 ** 3).toFixed(2)} GB`;
+}
+
+function toast(text, kind = "ok") {
+  const stack = $("toastStack");
+  const node = document.createElement("div");
+  node.className = `toast ${kind}`;
+  node.textContent = text;
+  stack.appendChild(node);
+  setTimeout(() => node.remove(), 3600);
+}
+
+async function apiFetch(url, opts = {}) {
+  const o = { credentials: "same-origin", headers: { Accept: "application/json" }, ...opts };
+  if (o.body && typeof o.body === "object") {
+    o.headers["Content-Type"] = "application/json";
+    o.body = JSON.stringify(o.body);
+  }
+  const resp = await fetch(url, o);
+  let data = {};
+  try { data = await resp.json(); } catch (_) { data = {}; }
+  if (!resp.ok || data.ok === false) {
+    if (resp.status === 401 && !url.startsWith("/api/auth/")) {
+      showAuthGate(false);
+    }
+    const msg = (data.error && data.error.message) || data.detail || data.message || `HTTP ${resp.status}`;
+    const err = new Error(msg);
+    err.status = resp.status;
+    throw err;
+  }
+  return data;
+}
+
+const player = new SonoraPlayer({
+  apiFetch,
+  isFavorite: (id) => state.favorites.has(id),
+  onToggleFavorite: (id) => toggleFavorite(id),
+  onStateChange: () => highlightPlayingRow(),
+});
+
+function highlightPlayingRow() {
+  const curId = player.currentTrack ? player.currentTrack.id : "";
+  document.querySelectorAll(".track-row[data-track-id]").forEach((row) => {
+    row.classList.toggle("playing", row.dataset.trackId === curId);
+  });
+}
+
+async function loadFavorites() {
+  try {
+    const res = await apiFetch("/api/me/favorites");
+    state.favorites = new Set(res.ids || []);
+    player.refreshFavoriteUI();
+  } catch (_) {}
+}
+
+async function toggleFavorite(trackId) {
+  const loved = state.favorites.has(trackId);
+  try {
+    if (loved) {
+      await apiFetch(`/api/me/favorites/${encodeURIComponent(trackId)}`, { method: "DELETE" });
+      state.favorites.delete(trackId);
+      toast("已取消收藏", "ok");
+    } else {
+      await apiFetch(`/api/me/favorites/${encodeURIComponent(trackId)}`, { method: "POST" });
+      state.favorites.add(trackId);
+      toast("已加入我的收藏", "ok");
+    }
+    player.refreshFavoriteUI();
+    document.querySelectorAll(`[data-fav-id="${CSS.escape(trackId)}"]`).forEach((btn) => {
+      const nowLoved = state.favorites.has(trackId);
+      btn.textContent = nowLoved ? "♥" : "♡";
+      btn.classList.toggle("loved", nowLoved);
+    });
+    if (state.view === "favorites") renderView();
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
+function qualityPillHtml(t) {
+  if (t.quality_tier === "HIRES") {
+    const sr = t.sample_rate ? `${(t.sample_rate / 1000).toFixed(t.sample_rate % 1000 ? 1 : 0)}kHz` : "";
+    const bd = t.bit_depth ? `${t.bit_depth}bit` : "";
+    return `<span class="pill hires">Hi-Res ${esc([bd, sr].filter(Boolean).join("/"))}</span>`;
+  }
+  if (t.quality_tier === "LOSSLESS") {
+    return `<span class="pill lossless">${esc((t.codec || "FLAC").toUpperCase())}</span>`;
+  }
+  return t.codec ? `<span class="pill neutral">${esc(t.codec.toUpperCase())}</span>` : "";
+}
+
+function renderTrackList(container, tracks, { showAlbum = true } = {}) {
+  container.innerHTML = "";
+  if (!tracks.length) {
+    container.innerHTML = `<div class="empty-state">暂无曲目</div>`;
+    return;
+  }
+  const curId = player.currentTrack ? player.currentTrack.id : "";
+  tracks.forEach((t, idx) => {
+    const row = document.createElement("div");
+    row.className = "track-row" + (t.id === curId ? " playing" : "");
+    row.dataset.trackId = t.id;
+    const loved = state.favorites.has(t.id);
+    row.innerHTML = `
+      <div class="tr-idx">${t.track_no || idx + 1}</div>
+      <div class="tr-main">
+        <div class="tr-thumb">${t.cover_url ? `<img src="${t.cover_url}" loading="lazy" alt="" />` : "♫"}</div>
+        <div class="tr-text">
+          <span class="tr-title">${esc(t.title)}</span>
+          <span class="tr-artist">${esc(t.artist)}${t.source_storefront ? ` · ${esc(t.source_storefront)}` : ""}</span>
+        </div>
+      </div>
+      <div class="tr-album">${showAlbum ? esc(t.album) : ""}</div>
+      <div>${qualityPillHtml(t)}</div>
+      <button class="icon-btn fav-btn ${loved ? "loved" : ""}" data-fav-id="${esc(t.id)}" type="button" title="收藏">${loved ? "♥" : "♡"}</button>
+      <div class="tr-dur">${fmtDurationMs(t.duration_ms)}</div>
+    `;
+    row.addEventListener("click", (ev) => {
+      if (ev.target.closest("[data-fav-id]")) {
+        ev.stopPropagation();
+        toggleFavorite(t.id);
+        return;
+      }
+      player.playList(tracks, idx);
+    });
+    container.appendChild(row);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Auth & User Shell
+// ---------------------------------------------------------------------------
+
+function applyTheme(mode) {
+  if (mode === "light" || mode === "dark") {
+    document.documentElement.setAttribute("data-theme", mode);
+    localStorage.setItem("sonora_theme", mode);
+  } else {
+    document.documentElement.removeAttribute("data-theme");
+    localStorage.removeItem("sonora_theme");
+  }
+}
+
+function showAuthGate(needsSetup) {
+  $("appShell").classList.add("hidden");
+  $("authGate").classList.remove("hidden");
+  $("setupForm").classList.toggle("hidden", !needsSetup);
+  $("loginForm").classList.toggle("hidden", needsSetup);
+  $("authSubtitle").textContent = needsSetup ? "首次启动 · 初始化管理员账号" : "登录你的多区无损音乐站";
+}
+
+function enterApp(user) {
+  state.user = user;
+  $("authGate").classList.add("hidden");
+  $("appShell").classList.remove("hidden");
+  $("userDisplayName").textContent = user.display_name || user.username;
+  $("userRoleLabel").textContent = user.role === "admin" ? "管理员" : "成员";
+  $("userAvatar").textContent = (user.display_name || user.username || "U").slice(0, 1).toUpperCase();
+
+  const isAdmin = user.role === "admin";
+  document.querySelectorAll(".admin-only").forEach((el) => el.classList.toggle("hidden", !isAdmin));
+
+  loadFavorites();
+  if (isAdmin) pollJobBadge();
+  navigate("home");
+}
+
+async function pollJobBadge() {
+  if (!state.user || state.user.role !== "admin") return;
+  try {
+    const res = await apiFetch("/api/jobs/summary");
+    const active = (res.summary.queued || 0) + (res.summary.running || 0);
+    const badge = $("jobsBadge");
+    badge.textContent = String(active);
+    badge.classList.toggle("hidden", active === 0);
+  } catch (_) {}
+}
+
+function navigate(view, param = null) {
+  state.view = view;
+  state.viewParam = param;
+  if (state.jobsTimer) {
+    clearInterval(state.jobsTimer);
+    state.jobsTimer = null;
+  }
+  document.querySelectorAll(".nav-item").forEach((b) => {
+    b.classList.toggle("active", b.dataset.view === view || (view === "albumDetail" && b.dataset.view === "albums") || (view === "artistDetail" && b.dataset.view === "artists"));
+  });
+  renderView();
+}
+
+async function renderView() {
+  const root = $("viewRoot");
+  root.innerHTML = `<div class="empty-state">加载中…</div>`;
+  try {
+    if (state.view === "home") await renderHome(root);
+    else if (state.view === "artists") await renderArtists(root);
+    else if (state.view === "artistDetail") await renderArtistDetail(root, state.viewParam);
+    else if (state.view === "albums") await renderAlbums(root);
+    else if (state.view === "albumDetail") await renderAlbumDetail(root, state.viewParam);
+    else if (state.view === "tracks") await renderTracks(root);
+    else if (state.view === "favorites") await renderFavorites(root);
+    else if (state.view === "discover") await renderDiscover(root);
+    else if (state.view === "subscriptions") await renderSubscriptions(root);
+    else if (state.view === "jobs") await renderJobs(root);
+    else if (state.view === "settings") await renderSettings(root);
+  } catch (err) {
+    root.innerHTML = `<div class="card"><div class="callout">${esc(err.message)}</div></div>`;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Views: Home / Library
+// ---------------------------------------------------------------------------
+
+async function renderHome(root) {
+  const [statsRes, albumsRes, histRes] = await Promise.all([
+    apiFetch("/api/library/stats"),
+    apiFetch("/api/library/albums?limit=12"),
+    apiFetch("/api/me/history?limit=8"),
+  ]);
+  const s = statsRes.stats;
+  const hires = (s.quality_tiers && s.quality_tiers.HIRES) || 0;
+  const lossless = (s.quality_tiers && s.quality_tiers.LOSSLESS) || 0;
+  const isAdmin = state.user.role === "admin";
+
+  root.innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">欢迎回来，${esc(state.user.display_name || state.user.username)}</h1>
+        <p class="page-sub">多区 Apple Music 无损个人曲库 · 原生高解析直听</p>
+      </div>
+      ${isAdmin ? `<div class="row-actions">
+        <button class="btn" id="homeScanBtn" type="button">增量扫描曲库</button>
+        <button class="btn btn-primary" id="homeSubBtn" type="button">+ 订阅新歌手</button>
+      </div>` : ""}
+    </div>
+    <div class="stats-grid">
+      <div class="stat-card"><div class="stat-label">曲库总曲目</div><div class="stat-value">${s.tracks}</div><div class="stat-delta">${s.artists} 位艺人 · ${s.albums} 张专辑</div></div>
+      <div class="stat-card"><div class="stat-label">24-bit Hi-Res</div><div class="stat-value">${hires}</div><div class="stat-delta">${s.tracks ? Math.round((hires / s.tracks) * 100) : 0}% 高解析母带</div></div>
+      <div class="stat-card"><div class="stat-label">16-bit 无损</div><div class="stat-value">${lossless}</div><div class="stat-delta">FLAC / ALAC</div></div>
+      <div class="stat-card"><div class="stat-label">曲库总容量</div><div class="stat-value">${fmtBytes(s.total_bytes)}</div><div class="stat-delta">${Object.entries(s.storefronts || {}).map(([k, v]) => `${k}:${v}`).join(" · ") || "本地曲库"}</div></div>
+    </div>
+    <section id="homeHistorySec" class="${histRes.items.length ? "" : "hidden"}">
+      <div class="section-head"><h2 class="section-title">最近播放</h2></div>
+      <div class="card"><div id="homeHistoryList" class="track-list"></div></div>
+    </section>
+    <section>
+      <div class="section-head">
+        <h2 class="section-title">最新专辑</h2>
+        <button class="btn btn-sm" id="seeAllAlbums" type="button">查看全部</button>
+      </div>
+      <div id="homeAlbumGrid" class="album-grid"></div>
+    </section>
+  `;
+
+  if (isAdmin) {
+    $("homeScanBtn").addEventListener("click", async () => {
+      toast("正在增量扫描 /music 曲库…", "ok");
+      const res = await apiFetch("/api/library/scan", { method: "POST" });
+      toast(`扫盘完成：新增/更新 ${res.scan.added_or_updated} 首，共 ${res.scan.scanned} 首`, "ok");
+      renderHome(root);
+    });
+    $("homeSubBtn").addEventListener("click", () => navigate("subscriptions"));
+  }
+  $("seeAllAlbums").addEventListener("click", () => navigate("albums"));
+
+  if (histRes.items.length) {
+    renderTrackList($("homeHistoryList"), histRes.items);
+  }
+  renderAlbumCards($("homeAlbumGrid"), albumsRes.items);
+}
+
+function renderAlbumCards(container, albums) {
+  container.innerHTML = "";
+  if (!albums.length) {
+    container.innerHTML = `<div class="empty-state">曲库暂无专辑，去「设置」扫描 /music 或去「发现」下载第一张专辑吧。</div>`;
+    return;
+  }
+  albums.forEach((a) => {
+    const card = document.createElement("div");
+    card.className = "album-card";
+    card.innerHTML = `
+      <div class="album-art">${a.cover_url ? `<img src="${a.cover_url}" loading="lazy" alt="" />` : "♫"}</div>
+      <div class="album-title">${esc(a.album)}</div>
+      <div class="album-meta">${esc(a.album_artist)} · ${a.track_count} 首${a.hires_count ? " · Hi-Res" : ""}</div>
+    `;
+    card.addEventListener("click", () => navigate("albumDetail", { album: a.album, album_artist: a.album_artist, cover_url: a.cover_url, release_date: a.release_date }));
+    container.appendChild(card);
+  });
+}
+
+async function renderArtists(root) {
+  root.innerHTML = `
+    <div class="page-head">
+      <h1 class="page-title">艺人</h1>
+      <div class="toolbar"><input type="text" id="artistSearchInput" placeholder="筛选艺人…" style="width:240px;" /></div>
+    </div>
+    <div id="artistGrid" class="album-grid"></div>
+  `;
+  const load = async (q = "") => {
+    const res = await apiFetch(`/api/library/artists?limit=200&q=${encodeURIComponent(q)}`);
+    const box = $("artistGrid");
+    box.innerHTML = "";
+    if (!res.items.length) {
+      box.innerHTML = `<div class="empty-state">未找到匹配艺人</div>`;
+      return;
+    }
+    res.items.forEach((ar) => {
+      const card = document.createElement("div");
+      card.className = "album-card";
+      card.innerHTML = `
+        <div class="album-art round">${ar.cover_url ? `<img src="${ar.cover_url}" loading="lazy" alt="" />` : esc((ar.name || "?").slice(0, 1))}</div>
+        <div class="album-title" style="text-align:center;">${esc(ar.name)}</div>
+        <div class="album-meta" style="text-align:center;">${ar.album_count} 张专辑 · ${ar.track_count} 首</div>
+      `;
+      card.addEventListener("click", () => navigate("artistDetail", ar));
+      box.appendChild(card);
+    });
+  };
+  $("artistSearchInput").addEventListener("input", (e) => load(e.target.value));
+  await load();
+}
+
+async function renderArtistDetail(root, artist) {
+  const [albRes, trkRes] = await Promise.all([
+    apiFetch(`/api/library/albums?album_artist=${encodeURIComponent(artist.name)}&limit=100`),
+    apiFetch(`/api/library/tracks?album_artist=${encodeURIComponent(artist.name)}&limit=200`),
+  ]);
+  root.innerHTML = `
+    <div class="hero">
+      <div class="hero-cover" style="border-radius:50%;">${artist.cover_url ? `<img src="${artist.cover_url}" alt="" />` : esc(artist.name.slice(0, 1))}</div>
+      <div class="hero-info">
+        <button class="btn btn-sm" id="backArtists" type="button" style="align-self:flex-start;">← 返回艺人</button>
+        <h2>${esc(artist.name)}</h2>
+        <div class="hero-sub">${albRes.items.length} 张专辑 · ${trkRes.total} 首曲目</div>
+        <div class="hero-actions"><button class="btn btn-primary" id="playArtistAll" type="button">▶ 播放全部</button></div>
+      </div>
+    </div>
+    <section>
+      <div class="section-head"><h2 class="section-title">专辑</h2></div>
+      <div id="artistAlbumGrid" class="album-grid"></div>
+    </section>
+    <section>
+      <div class="section-head"><h2 class="section-title">全部曲目</h2></div>
+      <div class="card"><div id="artistTrackList" class="track-list"></div></div>
+    </section>
+  `;
+  $("backArtists").addEventListener("click", () => navigate("artists"));
+  $("playArtistAll").addEventListener("click", () => player.playList(trkRes.items, 0));
+  renderAlbumCards($("artistAlbumGrid"), albRes.items);
+  renderTrackList($("artistTrackList"), trkRes.items);
+}
+
+async function renderAlbums(root) {
+  root.innerHTML = `
+    <div class="page-head">
+      <h1 class="page-title">专辑</h1>
+      <div class="toolbar"><input type="text" id="albumSearchInput" placeholder="搜索专辑或艺人…" style="width:240px;" /></div>
+    </div>
+    <div id="albumGrid" class="album-grid"></div>
+  `;
+  const load = async (q = "") => {
+    const res = await apiFetch(`/api/library/albums?limit=200&q=${encodeURIComponent(q)}`);
+    renderAlbumCards($("albumGrid"), res.items);
+  };
+  $("albumSearchInput").addEventListener("input", (e) => load(e.target.value));
+  await load();
+}
+
+async function renderAlbumDetail(root, alb) {
+  const res = await apiFetch(`/api/library/tracks?album_artist=${encodeURIComponent(alb.album_artist)}&album=${encodeURIComponent(alb.album)}&limit=200`);
+  const tracks = res.items;
+  const hasHires = tracks.some((t) => t.quality_tier === "HIRES");
+  root.innerHTML = `
+    <div class="hero">
+      <div class="hero-cover">${alb.cover_url ? `<img src="${alb.cover_url}" alt="" />` : "♫"}</div>
+      <div class="hero-info">
+        <button class="btn btn-sm" id="backAlbums" type="button" style="align-self:flex-start;">← 返回专辑</button>
+        <h2>${esc(alb.album)}</h2>
+        <div class="hero-sub">${esc(alb.album_artist)}${alb.release_date ? ` · ${esc(alb.release_date)}` : ""} · ${tracks.length} 首</div>
+        <div>${hasHires ? `<span class="pill hires">Hi-Res Lossless</span>` : `<span class="pill lossless">Lossless</span>`}</div>
+        <div class="hero-actions"><button class="btn btn-primary" id="playAlbumAll" type="button">▶ 播放专辑</button></div>
+      </div>
+    </div>
+    <div class="card"><div id="albumTracks" class="track-list"></div></div>
+  `;
+  $("backAlbums").addEventListener("click", () => navigate("albums"));
+  $("playAlbumAll").addEventListener("click", () => player.playList(tracks, 0));
+  renderTrackList($("albumTracks"), tracks, { showAlbum: false });
+}
+
+async function renderTracks(root) {
+  let tier = "";
+  let q = "";
+  root.innerHTML = `
+    <div class="page-head">
+      <h1 class="page-title">全部歌曲</h1>
+      <div class="toolbar">
+        <input type="text" id="trackSearch" placeholder="搜索歌名 / 艺人 / 专辑…" style="width:260px;" />
+        <button class="btn btn-sm btn-primary" data-tier="" type="button">全部</button>
+        <button class="btn btn-sm" data-tier="HIRES" type="button">24-bit Hi-Res</button>
+        <button class="btn btn-sm" data-tier="LOSSLESS" type="button">无损</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <span class="page-sub" id="trackCountLabel">—</span>
+        <button class="btn btn-sm btn-primary" id="playFilteredBtn" type="button">▶ 播放当前列表</button>
+      </div>
+      <div id="allTracksList" class="track-list"></div>
+    </div>
+  `;
+  let currentItems = [];
+  const load = async () => {
+    const res = await apiFetch(`/api/library/tracks?limit=200&q=${encodeURIComponent(q)}&quality_tier=${encodeURIComponent(tier)}`);
+    currentItems = res.items;
+    $("trackCountLabel").textContent = `共 ${res.total} 首（当前显示 ${res.items.length} 首）`;
+    renderTrackList($("allTracksList"), res.items);
+  };
+  $("trackSearch").addEventListener("input", (e) => { q = e.target.value; load(); });
+  root.querySelectorAll("[data-tier]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      tier = btn.dataset.tier;
+      root.querySelectorAll("[data-tier]").forEach((b) => b.classList.toggle("btn-primary", b === btn));
+      load();
+    });
+  });
+  $("playFilteredBtn").addEventListener("click", () => player.playList(currentItems, 0));
+  await load();
+}
+
+async function renderFavorites(root) {
+  const res = await apiFetch("/api/me/favorites");
+  root.innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">我的收藏</h1>
+        <p class="page-sub">当前账号（${esc(state.user.display_name)}）专属收藏 · 共 ${res.items.length} 首</p>
+      </div>
+      ${res.items.length ? `<button class="btn btn-primary" id="playFavAll" type="button">▶ 播放全部收藏</button>` : ""}
+    </div>
+    <div class="card"><div id="favTrackList" class="track-list"></div></div>
+  `;
+  if (res.items.length) $("playFavAll").addEventListener("click", () => player.playList(res.items, 0));
+  renderTrackList($("favTrackList"), res.items);
+}
+
+// ---------------------------------------------------------------------------
+// Views: Discover & URL Import (Admin)
+// ---------------------------------------------------------------------------
+
+async function renderDiscover(root) {
+  root.innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">发现与链接导入</h1>
+        <p class="page-sub">搜索 Apple Music 目录或粘贴单曲 / 专辑 / 歌单 / 歌手链接一键入队（支持跨区 ISRC 自动补缺）</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">粘贴 Apple Music 链接导入</h3></div>
+      <div class="toolbar">
+        <input type="text" id="urlInput" class="grow" placeholder="https://music.apple.com/us/album/... 或 playlist / artist / song 链接" />
+        <button class="btn btn-primary" id="parseUrlBtn" type="button">解析链接</button>
+      </div>
+      <div id="urlPreviewBox"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">搜索 Apple Music 曲目</h3></div>
+      <div class="toolbar">
+        <input type="text" id="appleSearchInput" class="grow" placeholder="搜歌名或歌手，例如 周杰伦 七里香" />
+        <select id="appleSfSelect" style="width:120px;">
+          <option value="">自动区服</option>
+          <option value="US">美区 US</option>
+          <option value="TW">台区 TW</option>
+          <option value="HK">港区 HK</option>
+          <option value="CN">国区 CN</option>
+          <option value="JP">日区 JP</option>
+        </select>
+        <button class="btn btn-primary" id="appleSearchBtn" type="button">搜索</button>
+      </div>
+      <div id="appleSearchResults"></div>
+    </div>
+  `;
+
+  $("parseUrlBtn").addEventListener("click", async () => {
+    const url = $("urlInput").value.trim();
+    if (!url) return;
+    const box = $("urlPreviewBox");
+    box.innerHTML = `<div class="empty-state">正在解析 Apple Music 链接…</div>`;
+    try {
+      const res = await apiFetch("/api/apple/parse-url", { method: "POST", body: { url } });
+      if (res.kind === "artist") {
+        box.innerHTML = `
+          <div class="row-item">
+            <div class="row-item-main">
+              <div class="row-item-title">${esc(res.title)} <span class="pill neutral">${esc(res.storefront)}</span></div>
+              <div class="row-item-sub">${esc(res.subtitle)} · 艺人 ID: ${esc(res.artist_id)}</div>
+            </div>
+            <button class="btn btn-primary btn-sm" id="subFromUrlBtn" type="button">直接订阅该歌手</button>
+          </div>
+        `;
+        $("subFromUrlBtn").addEventListener("click", async () => {
+          await apiFetch("/api/subscriptions", { method: "POST", body: { artist_id: res.artist_id, name: res.title, preferred_storefront: res.storefront } });
+          toast(`已订阅「${res.title}」`, "ok");
+          navigate("subscriptions");
+        });
+        return;
+      }
+      const pendingItems = (res.items || []).filter((it) => !it.in_library);
+      box.innerHTML = `
+        <div class="row-item" style="margin-bottom:10px;">
+          <div class="row-item-main">
+            <div class="row-item-title">${esc(res.title)} <span class="pill neutral">${esc(res.storefront)} · ${esc(res.kind)}</span></div>
+            <div class="row-item-sub">${esc(res.subtitle)}（未入库 ${pendingItems.length} 首 / 已在库 ${(res.items || []).length - pendingItems.length} 首）</div>
+          </div>
+          <button class="btn btn-primary btn-sm" id="enqUrlAllBtn" type="button" ${pendingItems.length ? "" : "disabled"}>一键全部后台入队 (${pendingItems.length})</button>
+        </div>
+        <div id="urlTrackRows" style="display:flex;flex-direction:column;gap:6px;"></div>
+      `;
+      $("enqUrlAllBtn").addEventListener("click", async () => {
+        const enq = await apiFetch("/api/jobs/download", { method: "POST", body: { items: pendingItems } });
+        toast(`已后台入队 ${enq.queued} 首（跳过已存在 ${enq.skipped} 首）`, "ok");
+        pollJobBadge();
+      });
+      const rows = $("urlTrackRows");
+      (res.items || []).forEach((it) => {
+        const row = document.createElement("div");
+        row.className = "row-item";
+        row.innerHTML = `
+          <div class="row-item-main">
+            <div class="row-item-title">${esc(it.title)} ${it.in_library ? `<span class="pill ok">已在曲库</span>` : ""}</div>
+            <div class="row-item-sub">${esc(it.artist)} · ${esc(it.album)} · ${fmtDurationMs(it.duration_ms)}</div>
+          </div>
+          <div class="row-actions">
+            ${it.preview_url ? `<button class="btn btn-sm" data-prev type="button">试听</button>` : ""}
+            <button class="btn btn-sm btn-primary" data-dl type="button" ${it.in_library ? "disabled" : ""}>入队下载</button>
+          </div>
+        `;
+        if (it.preview_url) row.querySelector("[data-prev]").addEventListener("click", () => player.playPreview(it.preview_url, it));
+        row.querySelector("[data-dl]").addEventListener("click", async (e) => {
+          e.target.disabled = true;
+          await apiFetch("/api/jobs/download", { method: "POST", body: { items: [it] } });
+          toast(`已入队：${it.title}`, "ok");
+          pollJobBadge();
+        });
+        rows.appendChild(row);
+      });
+    } catch (err) {
+      box.innerHTML = `<div class="callout">${esc(err.message)}</div>`;
+    }
+  });
+
+  const runSearch = async () => {
+    const q = $("appleSearchInput").value.trim();
+    if (!q) return;
+    const sf = $("appleSfSelect").value;
+    const box = $("appleSearchResults");
+    box.innerHTML = `<div class="empty-state">正在搜索 Apple Music…</div>`;
+    try {
+      const res = await apiFetch(`/api/apple/search?q=${encodeURIComponent(q)}&type=songs&storefront=${encodeURIComponent(sf)}&limit=20`);
+      box.innerHTML = "";
+      if (!res.items.length) {
+        box.innerHTML = `<div class="empty-state">没有找到匹配曲目</div>`;
+        return;
+      }
+      res.items.forEach((it) => {
+        const row = document.createElement("div");
+        row.className = "row-item";
+        row.style.marginTop = "6px";
+        const traits = (it.audio_traits || []).includes("hi-res-lossless")
+          ? `<span class="pill hires">Hi-Res</span>`
+          : ((it.audio_traits || []).includes("lossless") ? `<span class="pill lossless">无损</span>` : "");
+        row.innerHTML = `
+          <div class="row-item-main">
+            <div class="row-item-title">${esc(it.title)} ${traits}</div>
+            <div class="row-item-sub">${esc(it.artist)} · ${esc(it.album)} · ${esc(it.storefront)} · ${fmtDurationMs(it.duration_ms)}</div>
+          </div>
+          <div class="row-actions">
+            ${it.preview_url ? `<button class="btn btn-sm" data-prev type="button">试听 30s</button>` : ""}
+            <button class="btn btn-sm btn-primary" data-dl type="button">后台下载</button>
+          </div>
+        `;
+        if (it.preview_url) row.querySelector("[data-prev]").addEventListener("click", () => player.playPreview(it.preview_url, it));
+        row.querySelector("[data-dl]").addEventListener("click", async (e) => {
+          e.target.disabled = true;
+          const r = await apiFetch("/api/jobs/download", { method: "POST", body: { items: [it] } });
+          toast(r.skipped ? "曲库已存在该曲目" : `已后台入队：${it.title}`, "ok");
+          pollJobBadge();
+        });
+        box.appendChild(row);
+      });
+    } catch (err) {
+      box.innerHTML = `<div class="callout">${esc(err.message)}</div>`;
+    }
+  };
+  $("appleSearchBtn").addEventListener("click", runSearch);
+  $("appleSearchInput").addEventListener("keydown", (e) => { if (e.key === "Enter") runSearch(); });
+}
+
+// ---------------------------------------------------------------------------
+// Views: Artist Subscriptions (Admin)
+// ---------------------------------------------------------------------------
+
+async function renderSubscriptions(root) {
+  const res = await apiFetch("/api/subscriptions");
+  root.innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">歌手订阅</h1>
+        <p class="page-sub">自动过滤 Live / 伴奏 / Kala / 纯音乐 / 原声带 OST / 非本歌手，一键全部交由后台队列下载</p>
+      </div>
+      <button class="btn btn-primary" id="enqAllSubsBtn" type="button">全部待下载后台入队</button>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">新增歌手订阅</h3></div>
+      <div class="toolbar">
+        <input type="text" id="subArtistQuery" class="grow" placeholder="搜索歌手，例如 周杰伦 / 林俊杰 / 陈奕迅" />
+        <select id="subPreferredSf" style="width:120px;">
+          <option value="">自动区服</option>
+          <option value="US">美区 US</option>
+          <option value="TW">台区 TW</option>
+          <option value="HK">港区 HK</option>
+          <option value="CN">国区 CN</option>
+          <option value="JP">日区 JP</option>
+        </select>
+        <button class="btn btn-primary" id="subArtistSearchBtn" type="button">搜索歌手</button>
+      </div>
+      <div class="check-row">
+        <label><input type="checkbox" id="subOptSingles" checked /> 含单曲</label>
+        <label><input type="checkbox" id="subOptSkipOst" checked /> 跳过原声带/OST</label>
+        <label><input type="checkbox" id="subOptArtistOnly" checked /> 仅含本歌手</label>
+      </div>
+      <div id="subSearchResults" style="display:flex;flex-direction:column;gap:6px;"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">已订阅歌手（${res.items.length}）</h3></div>
+      <div id="subListBox" style="display:flex;flex-direction:column;gap:8px;"></div>
+    </div>
+  `;
+
+  $("enqAllSubsBtn").addEventListener("click", async () => {
+    const r = await apiFetch("/api/subscriptions/enqueue-all", { method: "POST" });
+    toast(`全部后台入队：新入队 ${r.queued} 首，跳过已在库 ${r.skipped} 首`, "ok");
+    pollJobBadge();
+    renderSubscriptions(root);
+  });
+
+  const doArtistSearch = async () => {
+    const q = $("subArtistQuery").value.trim();
+    if (!q) return;
+    const sf = $("subPreferredSf").value;
+    const box = $("subSearchResults");
+    box.innerHTML = `<div class="empty-state">搜索中…</div>`;
+    try {
+      const r = await apiFetch(`/api/apple/search?q=${encodeURIComponent(q)}&type=artists&storefront=${encodeURIComponent(sf)}&limit=12`);
+      box.innerHTML = "";
+      if (!r.items.length) { box.innerHTML = `<div class="empty-state">未找到匹配歌手</div>`; return; }
+      r.items.forEach((ar) => {
+        const row = document.createElement("div");
+        row.className = "row-item";
+        row.innerHTML = `
+          <div class="row-item-main">
+            <div class="row-item-title">${esc(ar.name)} <span class="pill neutral">${esc(ar.storefront)} · ID ${esc(ar.artist_id)}</span></div>
+            <div class="row-item-sub">${esc(ar.genre || "Apple Music 艺人")}</div>
+          </div>
+          <button class="btn btn-primary btn-sm" type="button">订阅并同步目录</button>
+        `;
+        row.querySelector("button").addEventListener("click", async (e) => {
+          e.target.disabled = true;
+          e.target.textContent = "同步中…";
+          try {
+            const added = await apiFetch("/api/subscriptions", {
+              method: "POST",
+              body: {
+                artist_id: ar.artist_id,
+                name: ar.name,
+                preferred_storefront: $("subPreferredSf").value,
+                include_singles: $("subOptSingles").checked,
+                skip_soundtracks: $("subOptSkipOst").checked,
+                artist_match_only: $("subOptArtistOnly").checked,
+              },
+            });
+            toast(`已订阅「${ar.name}」：共 ${added.subscription.total} 首（待下载 ${added.subscription.pending}）`, "ok");
+            renderSubscriptions(root);
+          } catch (err) {
+            toast(err.message, "err");
+            e.target.disabled = false;
+            e.target.textContent = "订阅并同步目录";
+          }
+        });
+        box.appendChild(row);
+      });
+    } catch (err) {
+      box.innerHTML = `<div class="callout">${esc(err.message)}</div>`;
+    }
+  };
+  $("subArtistSearchBtn").addEventListener("click", doArtistSearch);
+  $("subArtistQuery").addEventListener("keydown", (e) => { if (e.key === "Enter") doArtistSearch(); });
+
+  const listBox = $("subListBox");
+  if (!res.items.length) {
+    listBox.innerHTML = `<div class="empty-state">尚未订阅任何歌手，从上方搜索开始吧。</div>`;
+    return;
+  }
+  res.items.forEach((s) => {
+    const row = document.createElement("div");
+    row.className = "row-item";
+    row.innerHTML = `
+      <div class="row-item-main">
+        <div class="row-item-title">
+          ${esc(s.name)}
+          ${s.preferred_storefront ? `<span class="pill neutral">${esc(s.preferred_storefront)}</span>` : ""}
+          ${s.skip_soundtracks ? `<span class="pill neutral">跳过 OST</span>` : ""}
+          ${s.artist_match_only ? `<span class="pill neutral">仅本歌手</span>` : ""}
+        </div>
+        <div class="row-item-sub">共 ${s.total} 首 · 待下载 ${s.pending} · 已入队 ${s.queued} · 已入库 ${s.imported}${s.skipped ? ` · 已过滤 ${s.skipped}` : ""}</div>
+      </div>
+      <div class="row-actions">
+        <button class="btn btn-primary btn-sm" data-enq type="button" ${s.pending ? "" : "disabled"}>后台入队 (${s.pending})</button>
+        <button class="btn btn-sm" data-sync type="button">同步新歌</button>
+        <button class="btn btn-sm btn-danger-ghost" data-del type="button">取消</button>
+      </div>
+    `;
+    row.querySelector("[data-enq]").addEventListener("click", async () => {
+      const r = await apiFetch(`/api/subscriptions/${encodeURIComponent(s.artist_id)}/enqueue`, { method: "POST" });
+      toast(`「${s.name}」后台入队 ${r.queued} 首（跳过已在库 ${r.skipped} 首）`, "ok");
+      pollJobBadge();
+      renderSubscriptions(root);
+    });
+    row.querySelector("[data-sync]").addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      e.target.textContent = "同步中…";
+      const r = await apiFetch(`/api/subscriptions/${encodeURIComponent(s.artist_id)}/sync`, { method: "POST" });
+      toast(`同步完成：新增 ${r.subscription.new_tracks || 0} 首`, "ok");
+      renderSubscriptions(root);
+    });
+    row.querySelector("[data-del]").addEventListener("click", async () => {
+      await apiFetch(`/api/subscriptions/${encodeURIComponent(s.artist_id)}`, { method: "DELETE" });
+      toast(`已取消订阅「${s.name}」`, "ok");
+      renderSubscriptions(root);
+    });
+    listBox.appendChild(row);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Views: Background Jobs Queue (Admin)
+// ---------------------------------------------------------------------------
+
+async function renderJobs(root) {
+  const draw = async () => {
+    const [sumRes, listRes] = await Promise.all([apiFetch("/api/jobs/summary"), apiFetch("/api/jobs?limit=120")]);
+    const sm = sumRes.summary;
+    const active = sm.queued + sm.running;
+    $("jobsBadge").textContent = String(active);
+    $("jobsBadge").classList.toggle("hidden", active === 0);
+
+    root.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">后台任务队列</h1>
+          <p class="page-sub">持久化运行在服务端，切换页面或关闭浏览器均不中断</p>
+        </div>
+        <div class="row-actions">
+          <button class="btn btn-sm" id="jobsRefreshBtn" type="button">刷新</button>
+          <button class="btn btn-sm" id="jobsClearBtn" type="button">清理已完成</button>
+        </div>
+      </div>
+      <div class="stats-grid">
+        <div class="stat-card"><div class="stat-label">下载中</div><div class="stat-value">${sm.running}</div></div>
+        <div class="stat-card"><div class="stat-label">排队中</div><div class="stat-value">${sm.queued}</div></div>
+        <div class="stat-card"><div class="stat-label">已完成</div><div class="stat-value">${sm.succeeded}</div></div>
+        <div class="stat-card"><div class="stat-label">失败</div><div class="stat-value">${sm.failed}</div></div>
+      </div>
+      <div class="card"><div id="jobsListBox" style="display:flex;flex-direction:column;gap:8px;"></div></div>
+    `;
+    $("jobsRefreshBtn").addEventListener("click", draw);
+    $("jobsClearBtn").addEventListener("click", async () => {
+      const r = await apiFetch("/api/jobs/finished", { method: "DELETE" });
+      toast(`已清理 ${r.removed} 条记录`, "ok");
+      draw();
+    });
+
+    const box = $("jobsListBox");
+    if (!listRes.items.length) {
+      box.innerHTML = `<div class="empty-state">暂无后台任务</div>`;
+      return;
+    }
+    listRes.items.forEach((j) => {
+      const p = j.payload || {};
+      const r = j.result || {};
+      const stCls = j.status === "succeeded" ? "ok" : (j.status === "failed" ? "danger" : (j.status === "running" ? "warn" : "neutral"));
+      const sfTag = r.source_storefront
+        ? `<span class="pill ${r.cross_region_fallback ? "warn" : "neutral"}">${esc(r.source_storefront)}${r.cross_region_fallback ? " 跨区补缺" : ""}</span>`
+        : "";
+      const row = document.createElement("div");
+      row.className = "row-item";
+      row.innerHTML = `
+        <div class="row-item-main">
+          <div class="row-item-title">
+            ${esc(p.title || j.id)}
+            <span class="pill ${stCls}">${esc(j.status)}</span>
+            ${sfTag}
+            ${r.quality_tier === "HIRES" ? `<span class="pill hires">Hi-Res</span>` : ""}
+          </div>
+          <div class="row-item-sub">${esc([p.artist, p.album].filter(Boolean).join(" · "))}${j.error ? ` — ${esc(j.error)}` : (r.file_path ? ` · ${esc(r.file_path)}` : "")}</div>
+        </div>
+        <div class="row-actions">
+          ${j.status === "failed" || j.status === "cancelled" ? `<button class="btn btn-sm" data-retry type="button">重试</button>` : ""}
+          ${j.status === "queued" ? `<button class="btn btn-sm btn-danger-ghost" data-cancel type="button">取消</button>` : ""}
+        </div>
+      `;
+      const retryBtn = row.querySelector("[data-retry]");
+      if (retryBtn) retryBtn.addEventListener("click", async () => { await apiFetch(`/api/jobs/${j.id}/retry`, { method: "POST" }); toast("已重新入队", "ok"); draw(); });
+      const cancelBtn = row.querySelector("[data-cancel]");
+      if (cancelBtn) cancelBtn.addEventListener("click", async () => { await apiFetch(`/api/jobs/${j.id}/cancel`, { method: "POST" }); toast("已取消", "ok"); draw(); });
+      box.appendChild(row);
+    });
+  };
+  await draw();
+  state.jobsTimer = setInterval(() => { if (state.view === "jobs") draw(); }, 4000);
+}
+
+// ---------------------------------------------------------------------------
+// Views: Multi-Region Accounts, Global Settings & Multi-User Admin
+// ---------------------------------------------------------------------------
+
+async function renderSettings(root) {
+  const [accRes, setRes, usrRes] = await Promise.all([
+    apiFetch("/api/accounts"),
+    apiFetch("/api/settings"),
+    apiFetch("/api/users"),
+  ]);
+  const s = setRes.settings;
+
+  root.innerHTML = `
+    <div class="page-head"><h1 class="page-title">设置、多区账号池与用户管理</h1></div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3 class="card-title">多区 Apple Music 账号池（${accRes.accounts.length}）</h3>
+      </div>
+      <div class="callout info">
+        支持同时绑定美区（US）、台区（TW）、港区（HK）、国区（CN）、日区（JP）等多个账号。下载遇到某区灰歌时会自动按 ISRC 切换其他区服补齐，且所有标签统一按设定语言写入。
+      </div>
+      <div class="toolbar">
+        <input type="text" id="newAccLabel" placeholder="账号别名，例如 美区主号 / 港区备用" style="flex:1;min-width:180px;" />
+        <select id="newAccSf" style="width:120px;">
+          <option value="">自动识别</option>
+          <option value="US">US 美区</option>
+          <option value="TW">TW 台区</option>
+          <option value="HK">HK 港区</option>
+          <option value="CN">CN 国区</option>
+          <option value="JP">JP 日区</option>
+        </select>
+        <input type="number" id="newAccLimit" value="500" min="50" max="3000" style="width:110px;" title="每日配额" />
+        <button class="btn btn-primary" id="addAccBtn" type="button">+ 新增区服账号</button>
+      </div>
+      <div id="accListBox" style="display:flex;flex-direction:column;gap:8px;"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3 class="card-title">下载、格式与元数据策略</h3>
+        <button class="btn btn-sm" id="setScanBtn" type="button">立即增量扫描 /music</button>
+      </div>
+      <div class="toolbar">
+        <label class="field" style="flex:1;min-width:170px;">
+          <span>输出音频格式</span>
+          <select id="cfgFormat">
+            <option value="flac" ${s.output_format === "flac" ? "selected" : ""}>FLAC（默认，通用 24-bit Hi-Res / 无损）</option>
+            <option value="alac" ${s.output_format === "alac" ? "selected" : ""}>原生 ALAC M4A（零转码苹果原盘）</option>
+          </select>
+        </label>
+        <label class="field" style="flex:1;min-width:170px;">
+          <span>标签语言偏好（与下载账号区解耦）</span>
+          <select id="cfgLang">
+            <option value="zh-Hans-CN" ${s.metadata_lang === "zh-Hans-CN" ? "selected" : ""}>简体中文 (zh-Hans-CN)</option>
+            <option value="zh-Hant-TW" ${s.metadata_lang === "zh-Hant-TW" ? "selected" : ""}>繁體中文 (zh-Hant-TW)</option>
+            <option value="en-US" ${s.metadata_lang === "en-US" ? "selected" : ""}>English (en-US)</option>
+            <option value="ja-JP" ${s.metadata_lang === "ja-JP" ? "selected" : ""}>日本語 (ja-JP)</option>
+          </select>
+        </label>
+        <label class="field" style="width:110px;">
+          <span>下载并发</span>
+          <input type="number" id="cfgConc" value="${s.concurrency}" min="1" max="4" />
+        </label>
+        <label class="field" style="width:110px;">
+          <span>防风控最小间隔(s)</span>
+          <input type="number" id="cfgTMin" value="${s.throttle_min_secs}" min="0" max="60" step="0.5" />
+        </label>
+        <label class="field" style="width:110px;">
+          <span>最大间隔(s)</span>
+          <input type="number" id="cfgTMax" value="${s.throttle_max_secs}" min="0" max="120" step="0.5" />
+        </label>
+      </div>
+      <div class="check-row">
+        <label><input type="checkbox" id="cfgWriteLrc" ${s.write_lrc ? "checked" : ""} /> 同时写出同名外置 .lrc 同步歌词（另自动内嵌歌词与封面）</label>
+      </div>
+      <div><button class="btn btn-primary" id="saveSettingsBtn" type="button">保存全局配置</button></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">多用户管理（${usrRes.users.length}）</h3></div>
+      <div class="toolbar">
+        <input type="text" id="newUsrName" placeholder="用户名" style="width:150px;" />
+        <input type="text" id="newUsrDisp" placeholder="显示名" style="width:140px;" />
+        <input type="password" id="newUsrPass" placeholder="初始密码（≥6位）" style="width:160px;" />
+        <select id="newUsrRole" style="width:120px;">
+          <option value="member">普通成员</option>
+          <option value="admin">管理员</option>
+        </select>
+        <button class="btn btn-primary" id="createUserBtn" type="button">+ 新增用户</button>
+      </div>
+      <div id="userListBox" style="display:flex;flex-direction:column;gap:8px;"></div>
+    </div>
+  `;
+
+  $("addAccBtn").addEventListener("click", async () => {
+    const label = $("newAccLabel").value.trim();
+    if (!label) { toast("请输入账号别名", "warn"); return; }
+    await apiFetch("/api/accounts", {
+      method: "POST",
+      body: { label, storefront: $("newAccSf").value, daily_limit: Number($("newAccLimit").value || 500) },
+    });
+    toast(`已添加账号「${label}」，请按提示完成 Hiro 登录`, "ok");
+    renderSettings(root);
+  });
+
+  const accBox = $("accListBox");
+  if (!accRes.accounts.length) {
+    accBox.innerHTML = `<div class="empty-state">尚未添加 Apple Music 账号。</div>`;
+  } else {
+    accRes.accounts.forEach((a) => {
+      const row = document.createElement("div");
+      row.className = "row-item";
+      row.innerHTML = `
+        <div class="row-item-main">
+          <div class="row-item-title">
+            ${esc(a.label)}
+            <span class="pill neutral">${esc(a.storefront || "待识别")}</span>
+            <span class="pill ${a.state_ready ? "ok" : "warn"}">${a.state_ready ? "会话就绪" : "待登录 Hiro"}</span>
+            ${a.in_cooldown ? `<span class="pill danger">冷却中 ${a.cooldown_remaining_secs}s</span>` : ""}
+          </div>
+          <div class="row-item-sub">
+            今日配额：${a.daily_used} / ${a.daily_limit} · 优先级 ${a.priority}
+            ${!a.state_ready ? `<br/>容器内登录命令：<span class="code-inline">hiro login --state ${esc(a.state_dir)}</span>` : ""}
+          </div>
+        </div>
+        <div class="row-actions">
+          ${a.in_cooldown ? `<button class="btn btn-sm" data-clear-cd type="button">解除冷却</button>` : ""}
+          <button class="btn btn-sm" data-toggle type="button">${a.enabled ? "停用" : "启用"}</button>
+          <button class="btn btn-sm btn-danger-ghost" data-del type="button">删除</button>
+        </div>
+      `;
+      const cdBtn = row.querySelector("[data-clear-cd]");
+      if (cdBtn) cdBtn.addEventListener("click", async () => { await apiFetch(`/api/accounts/${a.id}`, { method: "PATCH", body: { clear_cooldown: true } }); toast("已解除冷却", "ok"); renderSettings(root); });
+      row.querySelector("[data-toggle]").addEventListener("click", async () => { await apiFetch(`/api/accounts/${a.id}`, { method: "PATCH", body: { enabled: !a.enabled } }); renderSettings(root); });
+      row.querySelector("[data-del]").addEventListener("click", async () => { await apiFetch(`/api/accounts/${a.id}`, { method: "DELETE" }); toast("已移除账号", "ok"); renderSettings(root); });
+      accBox.appendChild(row);
+    });
+  }
+
+  $("setScanBtn").addEventListener("click", async () => {
+    toast("正在扫描 /music…", "ok");
+    const r = await apiFetch("/api/library/scan", { method: "POST" });
+    toast(`扫盘完成：共 ${r.scan.scanned} 首，新增/更新 ${r.scan.added_or_updated} 首`, "ok");
+  });
+
+  $("saveSettingsBtn").addEventListener("click", async () => {
+    await apiFetch("/api/settings", {
+      method: "PATCH",
+      body: {
+        output_format: $("cfgFormat").value,
+        metadata_lang: $("cfgLang").value,
+        write_lrc: $("cfgWriteLrc").checked,
+        concurrency: Number($("cfgConc").value || 2),
+        throttle_min_secs: Number($("cfgTMin").value || 2),
+        throttle_max_secs: Number($("cfgTMax").value || 5),
+      },
+    });
+    toast("全局配置已保存", "ok");
+  });
+
+  $("createUserBtn").addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/users", {
+        method: "POST",
+        body: {
+          username: $("newUsrName").value.trim(),
+          display_name: $("newUsrDisp").value.trim(),
+          password: $("newUsrPass").value,
+          role: $("newUsrRole").value,
+        },
+      });
+      toast("新用户创建成功", "ok");
+      renderSettings(root);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  const uBox = $("userListBox");
+  usrRes.users.forEach((u) => {
+    const isSelf = u.id === state.user.id;
+    const row = document.createElement("div");
+    row.className = "row-item";
+    row.innerHTML = `
+      <div class="row-item-main">
+        <div class="row-item-title">
+          ${esc(u.display_name)} <span class="code-inline">@${esc(u.username)}</span>
+          <span class="pill ${u.role === "admin" ? "hires" : "neutral"}">${u.role === "admin" ? "管理员" : "成员"}</span>
+          ${!u.is_active ? `<span class="pill danger">已停用</span>` : ""}
+          ${isSelf ? `<span class="pill ok">当前账号</span>` : ""}
+        </div>
+      </div>
+      <div class="row-actions">
+        ${!isSelf ? `<button class="btn btn-sm" data-toggle-act type="button">${u.is_active ? "停用" : "启用"}</button>` : ""}
+        ${!isSelf ? `<button class="btn btn-sm btn-danger-ghost" data-del type="button">删除</button>` : ""}
+      </div>
+    `;
+    const tBtn = row.querySelector("[data-toggle-act]");
+    if (tBtn) tBtn.addEventListener("click", async () => { await apiFetch(`/api/users/${u.id}`, { method: "PATCH", body: { is_active: !u.is_active } }); renderSettings(root); });
+    const dBtn = row.querySelector("[data-del]");
+    if (dBtn) dBtn.addEventListener("click", async () => { await apiFetch(`/api/users/${u.id}`, { method: "DELETE" }); toast("已删除用户", "ok"); renderSettings(root); });
+    uBox.appendChild(row);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Global Event Wiring & Boot
+// ---------------------------------------------------------------------------
+
+function bindGlobalEvents() {
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.addEventListener("click", () => navigate(btn.dataset.view));
+  });
+
+  $("themeToggleBtn").addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme");
+    const next = cur === "dark" ? "light" : (cur === "light" ? "" : "dark");
+    applyTheme(next);
+    toast(next ? `已切换为${next === "dark" ? "深色" : "浅色"}主题` : "已恢复跟随系统主题", "ok");
+  });
+
+  $("setupForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msg = $("setupMsg");
+    msg.textContent = "";
+    const p1 = $("setupPass").value;
+    const p2 = $("setupPass2").value;
+    if (p1 !== p2) { msg.textContent = "两次输入的密码不一致"; return; }
+    try {
+      const res = await apiFetch("/api/auth/setup", {
+        method: "POST",
+        body: { username: $("setupUser").value.trim(), display_name: $("setupDisplay").value.trim(), password: p1 },
+      });
+      toast("管理员初始化成功，欢迎使用 Sonora！", "ok");
+      enterApp(res.user);
+    } catch (err) {
+      msg.textContent = err.message;
+    }
+  });
+
+  $("loginForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msg = $("loginMsg");
+    msg.textContent = "";
+    try {
+      const res = await apiFetch("/api/auth/login", {
+        method: "POST",
+        body: { username: $("loginUser").value.trim(), password: $("loginPass").value },
+      });
+      enterApp(res.user);
+    } catch (err) {
+      msg.textContent = err.message;
+    }
+  });
+
+  // Self-service account/username/password modal
+  $("accountModalBtn").addEventListener("click", () => {
+    $("meUsername").value = state.user.username;
+    $("meDisplayName").value = state.user.display_name || "";
+    $("meCurrentPass").value = "";
+    $("meNewPass").value = "";
+    $("meMsg").textContent = "";
+    $("accountModal").classList.remove("hidden");
+  });
+  $("accountModalClose").addEventListener("click", () => $("accountModal").classList.add("hidden"));
+  $("logoutBtn").addEventListener("click", async () => {
+    await apiFetch("/api/auth/logout", { method: "POST" });
+    $("accountModal").classList.add("hidden");
+    state.user = null;
+    showAuthGate(false);
+  });
+  $("selfUpdateForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msg = $("meMsg");
+    msg.textContent = "";
+    msg.className = "form-msg";
+    try {
+      const res = await apiFetch("/api/auth/me", {
+        method: "PATCH",
+        body: {
+          username: $("meUsername").value.trim(),
+          display_name: $("meDisplayName").value.trim(),
+          current_password: $("meCurrentPass").value || null,
+          new_password: $("meNewPass").value || null,
+        },
+      });
+      state.user = res.user;
+      $("userDisplayName").textContent = res.user.display_name || res.user.username;
+      $("userAvatar").textContent = (res.user.display_name || res.user.username).slice(0, 1).toUpperCase();
+      msg.textContent = "账号信息已更新";
+      msg.className = "form-msg ok";
+      toast("用户名/密码更新成功", "ok");
+      setTimeout(() => $("accountModal").classList.add("hidden"), 600);
+    } catch (err) {
+      msg.textContent = err.message;
+    }
+  });
+}
+
+async function boot() {
+  const savedTheme = localStorage.getItem("sonora_theme");
+  if (savedTheme) applyTheme(savedTheme);
+  bindGlobalEvents();
+  try {
+    const st = await apiFetch("/api/auth/status");
+    if (st.needs_setup) showAuthGate(true);
+    else if (st.authenticated && st.user) enterApp(st.user);
+    else showAuthGate(false);
+  } catch (err) {
+    showAuthGate(false);
+    $("loginMsg").textContent = "无法连接 Sonora 服务：" + err.message;
+  }
+}
+
+boot();

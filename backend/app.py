@@ -10,13 +10,15 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend import __version__
 from backend.apple.account_pool import AccountPool, AccountPoolError
 from backend.apple.amp_client import AmpCatalogClient
 from backend.apple.hiro_runner import HiroRunner
+from backend.apple.subscriptions import SubscriptionError, SubscriptionService
 from backend.auth import SESSION_COOKIE_NAME, AuthError, AuthService
 from backend.config import SonoraConfig
 from backend.db import Database
@@ -25,6 +27,7 @@ from backend.pipeline.scanner import LibraryScanner
 from backend.workers.queue import JobQueueWorker
 
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +101,28 @@ class EnqueueDownloadRequest(BaseModel):
     priority: int = 100
 
 
+class AddSubscriptionRequest(BaseModel):
+    artist_id: str
+    name: str = ""
+    preferred_storefront: str = ""
+    include_singles: bool = True
+    skip_soundtracks: bool = True
+    artist_match_only: bool = True
+    sync_now: bool = True
+
+
+class UpdateSubscriptionRequest(BaseModel):
+    preferred_storefront: str | None = None
+    include_singles: bool | None = None
+    skip_soundtracks: bool | None = None
+    artist_match_only: bool | None = None
+    enabled: bool | None = None
+
+
+class ParseUrlRequest(BaseModel):
+    url: str
+
+
 # ---------------------------------------------------------------------------
 # App container & factory
 # ---------------------------------------------------------------------------
@@ -115,6 +140,7 @@ class SonoraRuntime:
         self.hiro = HiroRunner(cfg)
         self.scanner = LibraryScanner(self.db, cfg)
         self.queue = JobQueueWorker(self.db, cfg, self.pool, self.amp, self.hiro, self.scanner)
+        self.subs = SubscriptionService(self.db, self.pool, self.amp, self.queue)
 
 
 def _set_session_cookie(response: Response, token: str, cfg: SonoraConfig) -> None:
@@ -188,6 +214,10 @@ def create_app(cfg: SonoraConfig | None = None) -> FastAPI:
 
     @app.exception_handler(AccountPoolError)
     async def _acc_exc(_req: Request, exc: AccountPoolError):
+        return JSONResponse(status_code=exc.status, content={"ok": False, "error": {"code": exc.code, "message": exc.message}})
+
+    @app.exception_handler(SubscriptionError)
+    async def _sub_exc(_req: Request, exc: SubscriptionError):
         return JSONResponse(status_code=exc.status, content={"ok": False, "error": {"code": exc.code, "message": exc.message}})
 
     def get_optional_user(request: Request) -> dict[str, Any] | None:
@@ -653,5 +683,184 @@ def create_app(cfg: SonoraConfig | None = None) -> FastAPI:
         if not rt.queue.cancel_job(job_id):
             raise HTTPException(status_code=404, detail="任务不存在或无法取消")
         return {"ok": True, "job_id": job_id}
+
+    @app.get("/api/jobs/summary")
+    def jobs_summary(_admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        with rt.db.read() as conn:
+            counts = dict(conn.execute("SELECT status, COUNT(*) FROM jobs GROUP BY status").fetchall())
+        return {
+            "ok": True,
+            "summary": {
+                "queued": int(counts.get("queued", 0)),
+                "running": int(counts.get("running", 0)),
+                "succeeded": int(counts.get("succeeded", 0)),
+                "failed": int(counts.get("failed", 0)),
+                "cancelled": int(counts.get("cancelled", 0)),
+            },
+        }
+
+    @app.delete("/api/jobs/finished")
+    def clear_finished_jobs(_admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        with rt.db.write() as conn:
+            removed = conn.execute("DELETE FROM jobs WHERE status IN ('succeeded', 'cancelled')").rowcount
+        return {"ok": True, "removed": int(removed)}
+
+    # ---- Apple Music URL Parser & Artist Subscriptions (Admin) -----------
+
+    @app.post("/api/apple/parse-url")
+    def parse_apple_url(req: ParseUrlRequest, _admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        return {"ok": True, **rt.subs.parse_url(req.url)}
+
+    @app.get("/api/subscriptions")
+    def list_subscriptions(_admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        return {"ok": True, "items": rt.subs.list_subscriptions()}
+
+    @app.post("/api/subscriptions")
+    def add_subscription(req: AddSubscriptionRequest, _admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        res = rt.subs.add_subscription(
+            req.artist_id,
+            name=req.name,
+            preferred_storefront=req.preferred_storefront,
+            include_singles=req.include_singles,
+            skip_soundtracks=req.skip_soundtracks,
+            artist_match_only=req.artist_match_only,
+            sync_now=req.sync_now,
+        )
+        return {"ok": True, "subscription": res}
+
+    @app.patch("/api/subscriptions/{artist_id}")
+    def update_subscription(
+        artist_id: str,
+        req: UpdateSubscriptionRequest,
+        _admin: dict[str, Any] = Depends(require_admin),
+    ) -> dict[str, Any]:
+        updated = rt.subs.update_subscription(
+            artist_id,
+            preferred_storefront=req.preferred_storefront,
+            include_singles=req.include_singles,
+            skip_soundtracks=req.skip_soundtracks,
+            artist_match_only=req.artist_match_only,
+            enabled=req.enabled,
+        )
+        return {"ok": True, "subscription": updated}
+
+    @app.delete("/api/subscriptions/{artist_id}")
+    def delete_subscription(artist_id: str, _admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        rt.subs.remove_subscription(artist_id)
+        return {"ok": True, "removed": artist_id}
+
+    @app.post("/api/subscriptions/{artist_id}/sync")
+    def sync_subscription(
+        artist_id: str,
+        force: bool = Query(default=False),
+        _admin: dict[str, Any] = Depends(require_admin),
+    ) -> dict[str, Any]:
+        return {"ok": True, "subscription": rt.subs.sync_subscription(artist_id, force=force)}
+
+    @app.get("/api/subscriptions/{artist_id}/items")
+    def list_subscription_items(
+        artist_id: str,
+        state: str | None = Query(default=None),
+        limit: int = Query(default=500, ge=1, le=1000),
+        _admin: dict[str, Any] = Depends(require_admin),
+    ) -> dict[str, Any]:
+        return {"ok": True, "items": rt.subs.list_items(artist_id, state=state, limit=limit)}
+
+    @app.post("/api/subscriptions/{artist_id}/enqueue")
+    def enqueue_subscription(artist_id: str, admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        return {"ok": True, **rt.subs.enqueue_pending(artist_id=artist_id, user_id=admin["id"])}
+
+    @app.post("/api/subscriptions/enqueue-all")
+    def enqueue_all_subscriptions(admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        return {"ok": True, **rt.subs.enqueue_pending(artist_id=None, user_id=admin["id"])}
+
+    # ---- Per-User Favorites & Play History (Multi-User Isolated) ---------
+
+    @app.get("/api/me/favorites")
+    def get_my_favorites(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+        with rt.db.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.* FROM user_favorites f
+                JOIN tracks t ON t.id = f.track_id
+                WHERE f.user_id = ?
+                ORDER BY f.created_at DESC
+                """,
+                (user["id"],),
+            ).fetchall()
+        items = [_format_track_row(r) for r in rows]
+        return {"ok": True, "ids": [it["id"] for it in items], "items": items}
+
+    @app.post("/api/me/favorites/{track_id}")
+    def add_my_favorite(track_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+        import time as _time
+        with rt.db.write() as conn:
+            exists = conn.execute("SELECT id FROM tracks WHERE id = ?", (track_id,)).fetchone()
+            if not exists:
+                raise HTTPException(status_code=404, detail="曲目不存在")
+            conn.execute(
+                "INSERT OR IGNORE INTO user_favorites (user_id, track_id, created_at) VALUES (?, ?, ?)",
+                (user["id"], track_id, int(_time.time())),
+            )
+        return {"ok": True, "favorited": True, "track_id": track_id}
+
+    @app.delete("/api/me/favorites/{track_id}")
+    def remove_my_favorite(track_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+        with rt.db.write() as conn:
+            conn.execute(
+                "DELETE FROM user_favorites WHERE user_id = ? AND track_id = ?",
+                (user["id"], track_id),
+            )
+        return {"ok": True, "favorited": False, "track_id": track_id}
+
+    @app.post("/api/me/history/{track_id}")
+    def record_my_play(track_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+        import time as _time
+        with rt.db.write() as conn:
+            exists = conn.execute("SELECT id FROM tracks WHERE id = ?", (track_id,)).fetchone()
+            if not exists:
+                raise HTTPException(status_code=404, detail="曲目不存在")
+            conn.execute(
+                "INSERT INTO user_play_history (user_id, track_id, played_at) VALUES (?, ?, ?)",
+                (user["id"], track_id, int(_time.time())),
+            )
+        return {"ok": True, "track_id": track_id}
+
+    @app.get("/api/me/history")
+    def get_my_history(
+        limit: int = Query(default=30, ge=1, le=100),
+        user: dict[str, Any] = Depends(require_user),
+    ) -> dict[str, Any]:
+        with rt.db.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.*, MAX(h.played_at) AS last_played_at
+                FROM user_play_history h
+                JOIN tracks t ON t.id = h.track_id
+                WHERE h.user_id = ?
+                GROUP BY t.id
+                ORDER BY last_played_at DESC
+                LIMIT ?
+                """,
+                (user["id"], limit),
+            ).fetchall()
+        items = []
+        for r in rows:
+            item = _format_track_row(r)
+            item["last_played_at"] = int(r["last_played_at"])
+            items.append(item)
+        return {"ok": True, "items": items}
+
+    # ---- Frontend Static Assets & SPA Entry ------------------------------
+
+    if FRONTEND_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+    @app.get("/", include_in_schema=False)
+    def serve_index():
+        idx = FRONTEND_DIR / "index.html"
+        if idx.is_file():
+            return FileResponse(idx, media_type="text/html; charset=utf-8")
+        return HTMLResponse("<h1>Sonora API Ready</h1>")
 
     return app

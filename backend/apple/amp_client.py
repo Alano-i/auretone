@@ -20,6 +20,62 @@ AMP_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 MAX_AMP_BYTES = 8 * 1024 * 1024
 MAX_COVER_BYTES = 12 * 1024 * 1024
+ALLOWED_APPLE_HOSTS = ("music.apple.com", "itunes.apple.com")
+
+
+def parse_apple_music_url(url: str) -> dict[str, str]:
+    """Parse an Apple Music HTTPS URL into storefront, kind (song|album|playlist|artist), and resource ID."""
+    text = (url or "").strip()
+    parsed = urllib.parse.urlsplit(text)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not any(host == h or host.endswith("." + h) for h in ALLOWED_APPLE_HOSTS):
+        raise ValueError("请输入有效的 https://music.apple.com/... 链接")
+    if parsed.username or parsed.password:
+        raise ValueError("链接不允许包含凭据信息")
+
+    segs = [s for s in parsed.path.split("/") if s]
+    storefront = ""
+    if segs and re.match(r"^[A-Za-z]{2}$", segs[0]):
+        storefront = segs[0].upper()
+        segs = segs[1:]
+    if not segs:
+        raise ValueError("无法识别该 Apple Music 链接的资源类型")
+
+    qs = urllib.parse.parse_qs(parsed.query)
+    song_q = ""
+    for key in ("i", "trackId"):
+        vals = qs.get(key) or []
+        if vals:
+            digits = re.sub(r"\D", "", vals[0])
+            if digits:
+                song_q = digits
+                break
+
+    kind = segs[0].lower()
+    tail = segs[-1]
+    if kind == "album":
+        album_id = re.sub(r"\D", "", tail)
+        if not album_id:
+            raise ValueError("无法从专辑链接中提取专辑 ID")
+        if song_q:
+            return {"storefront": storefront, "kind": "song", "id": song_q, "album_id": album_id}
+        return {"storefront": storefront, "kind": "album", "id": album_id, "album_id": album_id}
+    if kind == "song":
+        sid = re.sub(r"\D", "", tail)
+        if not sid:
+            raise ValueError("无法从单曲链接中提取曲目 ID")
+        return {"storefront": storefront, "kind": "song", "id": sid, "album_id": ""}
+    if kind == "playlist":
+        pid = tail.strip()
+        if not pid or not re.match(r"^pl\.[A-Za-z0-9._-]+$", pid):
+            raise ValueError("无法从歌单链接中提取有效的 Apple Music 歌单 ID（pl.xxx）")
+        return {"storefront": storefront, "kind": "playlist", "id": pid, "album_id": ""}
+    if kind == "artist":
+        aid = re.sub(r"\D", "", tail)
+        if not aid:
+            raise ValueError("无法从歌手链接中提取歌手 ID")
+        return {"storefront": storefront, "kind": "artist", "id": aid, "album_id": ""}
+    raise ValueError(f"暂不支持的 Apple Music 链接类型：{kind}")
 
 
 def normalize_amp_song(song: dict[str, Any], storefront: str, lang: str) -> dict[str, Any] | None:
@@ -286,6 +342,92 @@ class AmpCatalogClient:
         if data and isinstance(data[0], dict):
             return normalize_amp_song(data[0], storefront.upper(), lang)
         return None
+
+    def artist_detail(self, artist_id: str, storefront: str, lang: str) -> dict[str, Any] | None:
+        cc = (storefront or "US").lower()
+        aid = re.sub(r"\D", "", str(artist_id or ""))
+        if not aid:
+            return None
+        parsed = self._get_json(f"/v1/catalog/{cc}/artists/{aid}", {"l": lang})
+        data = parsed.get("data") if isinstance(parsed.get("data"), list) else []
+        if not data or not isinstance(data[0], dict):
+            return None
+        attrs = data[0].get("attributes") if isinstance(data[0].get("attributes"), dict) else {}
+        art = attrs.get("artwork") if isinstance(attrs.get("artwork"), dict) else {}
+        genres = attrs.get("genreNames") if isinstance(attrs.get("genreNames"), list) else []
+        return {
+            "artist_id": aid,
+            "name": clean_one_line(attrs.get("name"), 200) or aid,
+            "genre": clean_one_line(genres[0] if genres else "", 80),
+            "cover_url": str(art.get("url") or "").replace("{w}", "600").replace("{h}", "600"),
+            "storefront": storefront.upper(),
+        }
+
+    def album_detail(self, album_id: str, storefront: str, lang: str) -> dict[str, Any] | None:
+        cc = (storefront or "US").lower()
+        cid = re.sub(r"\D", "", str(album_id or ""))
+        if not cid:
+            return None
+        parsed = self._get_json(f"/v1/catalog/{cc}/albums/{cid}", {"l": lang})
+        data = parsed.get("data") if isinstance(parsed.get("data"), list) else []
+        if not data or not isinstance(data[0], dict):
+            return None
+        attrs = data[0].get("attributes") if isinstance(data[0].get("attributes"), dict) else {}
+        art = attrs.get("artwork") if isinstance(attrs.get("artwork"), dict) else {}
+        rels = data[0].get("relationships") if isinstance(data[0].get("relationships"), dict) else {}
+        rel_tracks = ((rels.get("tracks") or {}).get("data")) if isinstance(rels.get("tracks"), dict) else None
+        if isinstance(rel_tracks, list) and rel_tracks:
+            tracks = [x for x in (normalize_amp_song(s, storefront.upper(), lang) for s in rel_tracks if isinstance(s, dict)) if x]
+        else:
+            tracks = self.album_tracks(cid, storefront, lang)
+        return {
+            "album_id": cid,
+            "title": clean_one_line(attrs.get("name"), 300),
+            "artist": clean_one_line(attrs.get("artistName"), 200),
+            "release_date": str(attrs.get("releaseDate") or "")[:10],
+            "cover_url": str(art.get("url") or "").replace("{w}", "600").replace("{h}", "600"),
+            "storefront": storefront.upper(),
+            "tracks": tracks,
+        }
+
+    def playlist_detail(self, playlist_id: str, storefront: str, lang: str, max_tracks: int = 300) -> dict[str, Any] | None:
+        cc = (storefront or "US").lower()
+        pid = (playlist_id or "").strip()
+        if not pid:
+            return None
+        parsed = self._get_json(f"/v1/catalog/{cc}/playlists/{urllib.parse.quote(pid)}", {"l": lang})
+        data = parsed.get("data") if isinstance(parsed.get("data"), list) else []
+        if not data or not isinstance(data[0], dict):
+            return None
+        attrs = data[0].get("attributes") if isinstance(data[0].get("attributes"), dict) else {}
+        art = attrs.get("artwork") if isinstance(attrs.get("artwork"), dict) else {}
+        tracks: list[dict[str, Any]] = []
+        offset = 0
+        while offset < max_tracks:
+            page = min(100, max_tracks - offset)
+            t_resp = self._get_json(
+                f"/v1/catalog/{cc}/playlists/{urllib.parse.quote(pid)}/tracks",
+                {"limit": str(page), "offset": str(offset), "l": lang},
+            )
+            tdata = t_resp.get("data") if isinstance(t_resp.get("data"), list) else []
+            if not tdata:
+                break
+            for song in tdata:
+                if isinstance(song, dict):
+                    norm = normalize_amp_song(song, storefront.upper(), lang)
+                    if norm:
+                        tracks.append(norm)
+            if not t_resp.get("next"):
+                break
+            offset += page
+        return {
+            "playlist_id": pid,
+            "title": clean_one_line(attrs.get("name"), 300),
+            "curator": clean_one_line(attrs.get("curatorName"), 200),
+            "cover_url": str(art.get("url") or "").replace("{w}", "600").replace("{h}", "600"),
+            "storefront": storefront.upper(),
+            "tracks": tracks,
+        }
 
     def lookup_songs_by_isrc(self, isrc: str, storefront: str, lang: str) -> list[dict[str, Any]]:
         """Cross-region ISRC lookup: locate the exact equivalent track in another Apple Music storefront."""

@@ -1,19 +1,35 @@
 # Sonora
 
-Self-hosted, multi-region Apple Music lossless library builder, artist subscription tracker, and lightweight web music player.
+**Sonora** 是一台自托管、专为 Apple Music 生态打造的个人无损音乐站（单 Docker 容器），集成了**多地区 Apple Music 账号池、跨区 ISRC 自动补缺、歌手订阅追更、链接整单导入、本地曲库接管与 Apple Music 质感网页播控（含同步滚动歌词）**。
 
-## Highlights (Phase 1)
-- **Multi-Region Apple Music Account Pool**: Connect multiple Apple Music accounts across storefronts (`US`, `TW`, `HK`, `CN`, `JP`, …) with independent Hiro state directories, per-account daily quotas, and automatic 429 cooldowns.
-- **ISRC Cross-Region Routing**: Automatically falls back to another available storefront in your pool by ISRC when a track is unavailable in the primary region.
-- **Language-Decoupled Metadata**: Always writes clean localized tags (`zh-Hans-CN` / `zh-Hant-TW` / original), ≤ 1.8 MiB embedded cover art, embedded synced lyrics, and sidecar `.lrc` files—regardless of account storefront.
-- **FLAC or Native ALAC**: Switchable between universal FLAC (preserving 24-bit Hi-Res) and zero-transcode ALAC M4A.
-- **Existing Library Takeover**: Non-destructively scans existing `/music` folders (`{initial}/{album_artist}/{album}/{artist} - {title}.{ext}`) and streams via HTTP Range.
-- **Multi-User Authentication**: Built-in `users` + `sessions` (`scrypt` salted password hashing, `HttpOnly` session cookies, `admin`/`member` roles, first-boot setup, and self-service username/password updates).
+## Phase 1 核心能力
+- **多地区 Apple Music 账号池**：同时绑定美区（`US`）、台区（`TW`）、港区（`HK`）、国区（`CN`）、日区（`JP`）等独立 Hiro 会话目录，自动探测 `storefront`，每个账号独立日配额（默认 500 首/天）与 HTTP 429 指数退避冷却。
+- **跨区 ISRC 自动补缺**：主区遇到版权灰歌 / 不可播时，自动按 `ISRC` 切换池内其他可用区服拉取无损原版，且不误罚原账号。
+- **标签语言解耦 + 完整元数据**：无论由哪个区下载，统一按设定语言（`zh-Hans-CN` / `zh-Hant-TW` / 原文）写入规范标签（遵循多艺人分隔）、自动压缩至 `≤ 1.8 MiB` 的高清封面、内嵌同步歌词及同名外置 `.lrc`（支持 Apple TTML → 标准 LRC 转换）。
+- **FLAC / 原生 ALAC 按需切换**：默认输出通用 FLAC（完整保留 24-bit/44.1–192kHz Hi-Res），设置页可随时切换为零转码原生 ALAC M4A。
+- **歌手订阅 + Apple Music 链接导入 + 持久化后台队列**：内置 Live / 伴奏 / Kala / 纯音乐 / 钢琴版 / 原声带 OST / 非本歌手过滤，支持直接粘贴 Apple Music 单曲/专辑/歌单/歌手链接；后台队列持久化在 SQLite 中，切页面或关闭浏览器不中断。
+- **原生多用户与安全认证**：内置 `users` + `sessions`（`scrypt` 加盐密码、`HttpOnly` 会话 Cookie、`admin` / `member` 角色隔离），首次启动引导创建管理员，前端支持自助修改用户名/显示名/密码，每位用户拥有独立的红心收藏与播放历史。
+- **Apple Music 质感 WebUI**：大封面墙、深浅色自适应、底部悬浮迷你播放器（HTTP Range 无损拖拽播放 + MediaSession 系统播控）与全屏毛玻璃同步滚动歌词（点击任意歌词跳转）。
 
-## Quick Start (Local Development)
+## 本地快速预览
 
 ```bash
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev]"
+./scripts/dev.sh
+# 浏览器打开 http://127.0.0.1:8780/ 首次初始化管理员即可体验
+```
+
+## 运行自动化测试
+
+```bash
 .venv/bin/pytest -v
+```
+
+## Docker 部署（群晖 NAS / Linux）
+
+复制 [docker-compose.example.yml](docker-compose.example.yml) 为 `docker-compose.yml`，配置好你的 `/music` 挂载目录与可选环境变量后启动：
+
+```bash
+docker compose up -d --build
 ```
