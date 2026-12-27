@@ -81,7 +81,12 @@ class AccountPool:
         if not clean_label:
             raise AccountPoolError("invalid_label", "请填写账号别名（例如：美区主号 / 港区备用）")
         aid = f"acc_{uuid.uuid4().hex[:12]}"
-        sdir = Path(state_dir).expanduser().resolve() if state_dir else (self.cfg.accounts_dir / aid).resolve()
+        if state_dir and state_dir.strip():
+            raw_sd = state_dir.strip()
+            p = Path(raw_sd).expanduser()
+            sdir = p.resolve() if p.is_absolute() else (self.cfg.accounts_dir / p).resolve()
+        else:
+            sdir = (self.cfg.accounts_dir / aid).resolve()
         sdir.mkdir(parents=True, exist_ok=True)
         sf = normalize_storefront(storefront) or detect_storefront_from_state_dir(sdir)
         prio = max(1, min(1000, int(priority)))
@@ -105,6 +110,33 @@ class AccountPool:
             )
             row = conn.execute("SELECT * FROM accounts WHERE id = ?", (aid,)).fetchone()
         return self._hydrate(row, now=now, today=today)
+
+    def discover_existing_state_dirs(self) -> list[dict[str, Any]]:
+        """Auto-register any subdirectories under accounts_dir that already contain a ready Hiro session.json."""
+        root = self.cfg.accounts_dir.resolve()
+        if not root.is_dir():
+            return []
+        with self.db.read() as conn:
+            known_dirs = {
+                str(Path(r["state_dir"]).resolve())
+                for r in conn.execute("SELECT state_dir FROM accounts").fetchall()
+            }
+        added: list[dict[str, Any]] = []
+        for sub in sorted(root.iterdir()):
+            if not sub.is_dir() or sub.name.startswith("."):
+                continue
+            resolved = str(sub.resolve())
+            if resolved in known_dirs or not is_state_ready(sub):
+                continue
+            sf = detect_storefront_from_state_dir(sub)
+            label = f"{sf} · {sub.name}" if sf else sub.name
+            try:
+                acc = self.add_account(label, storefront=sf, priority=50, daily_limit=500, state_dir=resolved)
+                added.append(acc)
+                known_dirs.add(resolved)
+            except AccountPoolError:
+                continue
+        return added
 
     def get_account(self, account_id: str) -> dict[str, Any] | None:
         now = int(time.time())

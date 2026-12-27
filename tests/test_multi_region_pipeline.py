@@ -367,3 +367,40 @@ def test_filter_rules_precision() -> None:
     assert is_soundtrack("Ghost Stories") is False
     assert artist_matches("周杰伦", "周杰伦 & 阿信") is True
     assert artist_matches("周杰伦", "เทิดศักดิ์ จันทร์ปาน") is False
+
+
+def test_auto_discover_existing_hiro_state_dirs(tmp_path: Path) -> None:
+    us_dir = tmp_path / "data" / "accounts" / "us-main"
+    us_dir.mkdir(parents=True, exist_ok=True)
+    (us_dir / "session.json").write_text(json.dumps({"storefront": "143441-1,31"}), encoding="utf-8")
+
+    cfg = SonoraConfig(
+        data_dir=tmp_path / "data",
+        music_dir=tmp_path / "music",
+        admin_user="admin",
+        admin_password="secret-password",
+        start_worker=False,
+    )
+    with TestClient(create_app(cfg)) as client:
+        assert client.post("/api/auth/login", json={"username": "admin", "password": "secret-password"}).status_code == 200
+        # Boot auto-discovered us-main automatically!
+        accs = client.get("/api/accounts").json()["accounts"]
+        assert len(accs) == 1
+        assert accs[0]["storefront"] == "US"
+        assert accs[0]["state_ready"] is True
+        assert accs[0]["label"] == "US · us-main"
+
+        # Drop a second region folder (hk-alt) later and trigger POST /api/accounts/discover
+        hk_dir = tmp_path / "data" / "accounts" / "hk-alt"
+        hk_dir.mkdir(parents=True, exist_ok=True)
+        (hk_dir / "session.json").write_text(json.dumps({"storefront": "143463-1,31"}), encoding="utf-8")
+        disc = client.post("/api/accounts/discover").json()
+        assert len(disc["discovered"]) == 1
+        assert disc["discovered"][0]["storefront"] == "HK"
+        assert len(disc["accounts"]) == 2
+
+        # Idempotent: calling discover again finds 0 new
+        disc2 = client.post("/api/accounts/discover").json()
+        assert disc2["discovered"] == []
+        assert len(disc2["accounts"]) == 2
+

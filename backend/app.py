@@ -136,6 +136,7 @@ class SonoraRuntime:
         self.auth = AuthService(self.db, cfg)
         self.auth.seed_from_env()
         self.pool = AccountPool(self.db, cfg)
+        self.pool.discover_existing_state_dirs()
         self.amp = AmpCatalogClient(cfg)
         self.hiro = HiroRunner(cfg)
         self.scanner = LibraryScanner(self.db, cfg)
@@ -576,7 +577,13 @@ def create_app(cfg: SonoraConfig | None = None) -> FastAPI:
 
     @app.get("/api/accounts")
     def list_accounts(_admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        rt.pool.discover_existing_state_dirs()
         return {"ok": True, "accounts": rt.pool.list_accounts()}
+
+    @app.post("/api/accounts/discover")
+    def discover_accounts(_admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        discovered = rt.pool.discover_existing_state_dirs()
+        return {"ok": True, "discovered": discovered, "accounts": rt.pool.list_accounts()}
 
     @app.post("/api/accounts")
     def add_account(req: AddAccountRequest, _admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:

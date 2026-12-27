@@ -2,7 +2,7 @@
  * Sonora Apple Music-style WebUI SPA controller.
  */
 
-import { SonoraPlayer, fmtDurationMs } from "/static/player.js?v=0.1.0";
+import { SonoraPlayer, fmtDurationMs } from "/static/player.js?v=0.1.1";
 
 const state = {
   user: null,
@@ -875,12 +875,13 @@ async function renderSettings(root) {
     <div class="card">
       <div class="card-head">
         <h3 class="card-title">多区 Apple Music 账号池（${accRes.accounts.length}）</h3>
+        <button class="btn btn-sm" id="discoverAccBtn" type="button">扫描已有会话目录</button>
       </div>
       <div class="callout info">
-        支持同时绑定美区（US）、台区（TW）、港区（HK）、国区（CN）、日区（JP）等多个账号。下载遇到某区灰歌时会自动按 ISRC 切换其他区服补齐，且所有标签统一按设定语言写入。
+        支持同时绑定美区（US）、台区（TW）、港区（HK）、国区（CN）、日区（JP）等多个账号。放入 <span class="code-inline">/data/accounts/&lt;目录名&gt;</span> 且含 <span class="code-inline">session.json</span> 的会话会自动识别；下载遇到某区灰歌时会自动按 ISRC 切换其他区服补齐。
       </div>
       <div class="toolbar">
-        <input type="text" id="newAccLabel" placeholder="账号别名，例如 美区主号 / 港区备用" style="flex:1;min-width:180px;" />
+        <input type="text" id="newAccLabel" placeholder="账号别名，例如 美区主号 / 港区备用" style="flex:1;min-width:170px;" />
         <select id="newAccSf" style="width:120px;">
           <option value="">自动识别</option>
           <option value="US">US 美区</option>
@@ -889,7 +890,8 @@ async function renderSettings(root) {
           <option value="CN">CN 国区</option>
           <option value="JP">JP 日区</option>
         </select>
-        <input type="number" id="newAccLimit" value="500" min="50" max="3000" style="width:110px;" title="每日配额" />
+        <input type="text" id="newAccStateDir" placeholder="会话目录（可选，如 /data/accounts/us-main）" style="flex:1;min-width:210px;" />
+        <input type="number" id="newAccLimit" value="500" min="50" max="3000" style="width:100px;" title="每日配额" />
         <button class="btn btn-primary" id="addAccBtn" type="button">+ 新增区服账号</button>
       </div>
       <div id="accListBox" style="display:flex;flex-direction:column;gap:8px;"></div>
@@ -952,15 +954,32 @@ async function renderSettings(root) {
     </div>
   `;
 
+  $("discoverAccBtn").addEventListener("click", async () => {
+    const r = await apiFetch("/api/accounts/discover", { method: "POST" });
+    const n = (r.discovered || []).length;
+    toast(n ? `自动发现并绑定了 ${n} 个已有 Hiro 会话账号` : "未发现新的未绑定会话目录", "ok");
+    renderSettings(root);
+  });
+
   $("addAccBtn").addEventListener("click", async () => {
     const label = $("newAccLabel").value.trim();
     if (!label) { toast("请输入账号别名", "warn"); return; }
-    await apiFetch("/api/accounts", {
-      method: "POST",
-      body: { label, storefront: $("newAccSf").value, daily_limit: Number($("newAccLimit").value || 500) },
-    });
-    toast(`已添加账号「${label}」，请按提示完成 Hiro 登录`, "ok");
-    renderSettings(root);
+    const sd = $("newAccStateDir").value.trim();
+    try {
+      await apiFetch("/api/accounts", {
+        method: "POST",
+        body: {
+          label,
+          storefront: $("newAccSf").value,
+          daily_limit: Number($("newAccLimit").value || 500),
+          state_dir: sd || null,
+        },
+      });
+      toast(`已添加账号「${label}」`, "ok");
+      renderSettings(root);
+    } catch (err) {
+      toast(err.message, "err");
+    }
   });
 
   const accBox = $("accListBox");
