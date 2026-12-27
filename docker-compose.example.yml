@@ -2,9 +2,6 @@ services:
   sonora:
     build:
       context: .
-      args:
-        # Optional: point to your Hiro package source if building an all-in-one image
-        HIRO_INSTALL_SPEC: ""
     image: sonora:0.1.0
     container_name: sonora
     restart: unless-stopped
@@ -22,7 +19,6 @@ services:
       SONORA_METADATA_LANG: "zh-Hans-CN"
       # flac (default, universal lossless/Hi-Res) or alac (zero-transcode Apple M4A)
       SONORA_OUTPUT_FORMAT: "flac"
-      # Optional: override path to hiro CLI binary
       SONORA_HIRO_BIN: "hiro"
     volumes:
       - ./data:/data

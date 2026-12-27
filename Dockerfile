@@ -1,33 +1,39 @@
 FROM python:3.12-slim
 
+ARG HIRO_REF=66683851702b6b3660b2b15ea63a2a1fa48b213a
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HOME=/data \
     SONORA_DATA_DIR=/data \
     SONORA_MUSIC_DIR=/music \
     SONORA_BIND=0.0.0.0 \
     SONORA_PORT=8780
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ffmpeg \
       ca-certificates \
       curl \
+      ffmpeg \
+      git \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
-
-# Optional: install Hiro CLI at build time if a wheel/git source is supplied via build arg.
-ARG HIRO_INSTALL_SPEC=""
-RUN if [ -n "$HIRO_INSTALL_SPEC" ]; then pip install --no-cache-dir "$HIRO_INSTALL_SPEC"; fi
+RUN pip install --no-cache-dir -r /app/requirements.txt \
+    && pip install --no-cache-dir "git+https://github.com/SyngUp/Hiro.git@${HIRO_REF}"
 
 COPY backend /app/backend
 COPY frontend /app/frontend
 
-RUN useradd -m -u 10001 sonora && mkdir -p /data /music && chown -R 10001:10001 /data /app
-USER 10001:10001
+RUN useradd --uid 10001 --home-dir /data --no-create-home --shell /usr/sbin/nologin sonora \
+    && mkdir -p /data /music \
+    && chown -R 10001:10001 /data /app
 
+USER 10001:10001
+VOLUME ["/data", "/music"]
 EXPOSE 8780
+
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD curl -fsS http://127.0.0.1:8780/api/health || exit 1
 
