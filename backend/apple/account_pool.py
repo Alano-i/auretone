@@ -1,0 +1,251 @@
+"""Multi-region Apple Music account pool with per-account daily quotas and 429 cooldowns."""
+
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from backend.apple.storefronts import detect_storefront_from_state_dir, is_state_ready, normalize_storefront
+from backend.config import SonoraConfig
+from backend.db import Database
+
+
+class AccountPoolError(Exception):
+    def __init__(self, code: str, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+def _today_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+class AccountPool:
+    def __init__(self, db: Database, cfg: SonoraConfig) -> None:
+        self.db = db
+        self.cfg = cfg
+
+    def _hydrate(self, row: Any, *, now: int, today: str) -> dict[str, Any]:
+        state_dir = Path(row["state_dir"])
+        ready = is_state_ready(state_dir)
+        detected = detect_storefront_from_state_dir(state_dir)
+        storefront = detected or str(row["storefront"] or "").upper()
+        daily_used = int(row["daily_used"]) if str(row["daily_reset_date"] or "") == today else 0
+        daily_limit = max(1, int(row["daily_limit"] or 500))
+        cooldown_until = int(row["cooldown_until"] or 0)
+        cooldown_left = max(0, cooldown_until - now)
+        try:
+            region_tags = json.loads(row["region_tags"] or "[]")
+            if not isinstance(region_tags, list):
+                region_tags = []
+        except Exception:
+            region_tags = []
+        return {
+            "id": row["id"],
+            "label": row["label"],
+            "storefront": storefront,
+            "detected_storefront": detected,
+            "state_dir": str(state_dir),
+            "state_ready": ready,
+            "enabled": bool(row["enabled"]),
+            "priority": int(row["priority"]),
+            "region_tags": region_tags,
+            "daily_limit": daily_limit,
+            "daily_used": daily_used,
+            "daily_remaining": max(0, daily_limit - daily_used),
+            "in_cooldown": cooldown_left > 0,
+            "cooldown_remaining_secs": cooldown_left,
+            "consecutive_errors": int(row["consecutive_errors"] or 0),
+            "last_error": str(row["last_error"] or ""),
+            "created_at": int(row["created_at"]),
+            "updated_at": int(row["updated_at"]),
+        }
+
+    def add_account(
+        self,
+        label: str,
+        *,
+        storefront: str = "",
+        priority: int = 100,
+        daily_limit: int = 500,
+        region_tags: list[str] | None = None,
+        state_dir: str | None = None,
+    ) -> dict[str, Any]:
+        clean_label = (label or "").strip()[:80]
+        if not clean_label:
+            raise AccountPoolError("invalid_label", "请填写账号别名（例如：美区主号 / 港区备用）")
+        aid = f"acc_{uuid.uuid4().hex[:12]}"
+        sdir = Path(state_dir).expanduser().resolve() if state_dir else (self.cfg.accounts_dir / aid).resolve()
+        sdir.mkdir(parents=True, exist_ok=True)
+        sf = normalize_storefront(storefront) or detect_storefront_from_state_dir(sdir)
+        prio = max(1, min(1000, int(priority)))
+        limit = max(1, min(5000, int(daily_limit)))
+        tags = [str(t).strip()[:32] for t in (region_tags or []) if str(t).strip()][:10]
+        now = int(time.time())
+        today = _today_str()
+        with self.db.write() as conn:
+            dup = conn.execute("SELECT id FROM accounts WHERE state_dir = ?", (str(sdir),)).fetchone()
+            if dup:
+                raise AccountPoolError("duplicate_state_dir", "该 Hiro state 目录已绑定其他账号", 409)
+            conn.execute(
+                """
+                INSERT INTO accounts (
+                    id, label, storefront, state_dir, enabled, priority, region_tags,
+                    daily_limit, daily_used, daily_reset_date, cooldown_until,
+                    consecutive_errors, last_error, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, 0, ?, 0, 0, '', ?, ?)
+                """,
+                (aid, clean_label, sf, str(sdir), prio, json.dumps(tags, ensure_ascii=False), limit, today, now, now),
+            )
+            row = conn.execute("SELECT * FROM accounts WHERE id = ?", (aid,)).fetchone()
+        return self._hydrate(row, now=now, today=today)
+
+    def get_account(self, account_id: str) -> dict[str, Any] | None:
+        now = int(time.time())
+        today = _today_str()
+        with self.db.read() as conn:
+            row = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        return self._hydrate(row, now=now, today=today) if row else None
+
+    def list_accounts(self) -> list[dict[str, Any]]:
+        now = int(time.time())
+        today = _today_str()
+        with self.db.read() as conn:
+            rows = conn.execute("SELECT * FROM accounts ORDER BY priority ASC, created_at ASC").fetchall()
+        out = [self._hydrate(r, now=now, today=today) for r in rows]
+        # Persist any newly detected storefronts lazily
+        updates = [(a["storefront"], a["id"]) for a in out if a["detected_storefront"] and a["detected_storefront"] != ""]
+        if updates:
+            with self.db.write() as conn:
+                for sf, aid in updates:
+                    conn.execute("UPDATE accounts SET storefront = ? WHERE id = ? AND storefront != ?", (sf, aid, sf))
+        return out
+
+    def update_account(
+        self,
+        account_id: str,
+        *,
+        label: str | None = None,
+        storefront: str | None = None,
+        enabled: bool | None = None,
+        priority: int | None = None,
+        daily_limit: int | None = None,
+        region_tags: list[str] | None = None,
+        clear_cooldown: bool = False,
+    ) -> dict[str, Any]:
+        now = int(time.time())
+        today = _today_str()
+        with self.db.write() as conn:
+            row = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            if not row:
+                raise AccountPoolError("not_found", "账号不存在", 404)
+            new_label = row["label"] if label is None else ((label or "").strip()[:80] or row["label"])
+            new_sf = row["storefront"] if storefront is None else (normalize_storefront(storefront) or row["storefront"])
+            new_en = row["enabled"] if enabled is None else (1 if enabled else 0)
+            new_prio = row["priority"] if priority is None else max(1, min(1000, int(priority)))
+            new_limit = row["daily_limit"] if daily_limit is None else max(1, min(5000, int(daily_limit)))
+            new_tags = row["region_tags"] if region_tags is None else json.dumps(
+                [str(t).strip()[:32] for t in region_tags if str(t).strip()][:10], ensure_ascii=False
+            )
+            new_cd = 0 if clear_cooldown else row["cooldown_until"]
+            new_errs = 0 if clear_cooldown else row["consecutive_errors"]
+            new_lerr = "" if clear_cooldown else row["last_error"]
+            conn.execute(
+                """
+                UPDATE accounts SET
+                    label = ?, storefront = ?, enabled = ?, priority = ?, daily_limit = ?,
+                    region_tags = ?, cooldown_until = ?, consecutive_errors = ?, last_error = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_label, new_sf, new_en, new_prio, new_limit, new_tags, new_cd, new_errs, new_lerr, now, account_id),
+            )
+            updated = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        return self._hydrate(updated, now=now, today=today)
+
+    def delete_account(self, account_id: str) -> None:
+        with self.db.write() as conn:
+            changed = conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,)).rowcount
+        if not changed:
+            raise AccountPoolError("not_found", "账号不存在", 404)
+
+    def select_candidates(
+        self,
+        *,
+        preferred_storefront: str = "",
+        exclude_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return healthy, ready, quota-available accounts ordered by storefront match, priority, and usage."""
+        pref = normalize_storefront(preferred_storefront)
+        excluded = exclude_ids or set()
+        accounts = self.list_accounts()
+        eligible = [
+            a
+            for a in accounts
+            if a["id"] not in excluded
+            and a["enabled"]
+            and a["state_ready"]
+            and not a["in_cooldown"]
+            and a["daily_remaining"] > 0
+            and a["storefront"]
+        ]
+        eligible.sort(
+            key=lambda a: (
+                0 if (pref and a["storefront"] == pref) else 1,
+                a["priority"],
+                a["daily_used"],
+                a["id"],
+            )
+        )
+        return eligible
+
+    def default_storefront(self) -> str:
+        cands = self.select_candidates()
+        if cands:
+            return cands[0]["storefront"]
+        for acc in self.list_accounts():
+            if acc["storefront"]:
+                return acc["storefront"]
+        return "US"
+
+    def record_success(self, account_id: str) -> None:
+        now = int(time.time())
+        today = _today_str()
+        with self.db.write() as conn:
+            row = conn.execute(
+                "SELECT daily_used, daily_reset_date FROM accounts WHERE id = ?", (account_id,)
+            ).fetchone()
+            if not row:
+                return
+            used = (int(row["daily_used"] or 0) + 1) if str(row["daily_reset_date"] or "") == today else 1
+            conn.execute(
+                "UPDATE accounts SET daily_used = ?, daily_reset_date = ?, consecutive_errors = 0, last_error = '', updated_at = ? "
+                "WHERE id = ?",
+                (used, today, now, account_id),
+            )
+
+    def record_failure(self, account_id: str, error_msg: str, *, rate_limited: bool = False) -> None:
+        now = int(time.time())
+        with self.db.write() as conn:
+            row = conn.execute(
+                "SELECT consecutive_errors FROM accounts WHERE id = ?", (account_id,)
+            ).fetchone()
+            if not row:
+                return
+            errs = int(row["consecutive_errors"] or 0) + 1
+            cooldown_secs = 0
+            if rate_limited:
+                cooldown_secs = 300 if errs <= 1 else (900 if errs == 2 else 3600)
+            elif errs >= 3:
+                cooldown_secs = 300 if errs == 3 else 900
+            cooldown_until = (now + cooldown_secs) if cooldown_secs > 0 else 0
+            conn.execute(
+                "UPDATE accounts SET consecutive_errors = ?, cooldown_until = MAX(cooldown_until, ?), last_error = ?, updated_at = ? "
+                "WHERE id = ?",
+                (errs, cooldown_until, (error_msg or "")[:300], now, account_id),
+            )

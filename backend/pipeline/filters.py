@@ -1,0 +1,155 @@
+"""Track/album filtering, normalization, and FN-compliant path builders."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from pathlib import Path
+
+LIVE_WORDS = ("live", "演唱会", "演唱會", "concert", "巡演", "unplugged", "不插电", "不插電")
+NON_STUDIO_WORDS = (
+    "伴奏",
+    "instrumental",
+    "karaoke",
+    "ktv",
+    "卡拉",
+    "纯音乐",
+    "純音樂",
+    "piano version",
+    "钢琴版",
+    "鋼琴版",
+    "demo",
+    "翻唱",
+)
+KALA_RE = re.compile(r"(?<![a-z])kala(?![a-z])")
+REMIX_WORDS = ("remix", "dj版", "dj 版")
+SOUNDTRACK_WORDS = (
+    "原声带",
+    "原聲帶",
+    "电影原声",
+    "電影原聲",
+    "影视原声",
+    "影視原聲",
+    "电视原声",
+    "電視原聲",
+    "配乐",
+    "配樂",
+    "soundtrack",
+    "original motion picture",
+    "original score",
+    "motion picture",
+)
+OST_RE = re.compile(r"(?<![a-z])ost(?![a-z])")
+ARTIST_NORM_RE = re.compile(r"[\s·•・\-\u3000()（）\[\]【】'\"`]+")
+FILENAME_BAD_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
+CJK_RE = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+
+# Minimal GB2312 pinyin initial boundaries for fast CJK A-Z directory bucketing (no external dependency).
+_PINYIN_BOUNDARIES = (
+    (0xB0A1, "A"), (0xB0C5, "B"), (0xB2C1, "C"), (0xB4EE, "D"), (0xB6EA, "E"),
+    (0xB7A2, "F"), (0xB8C1, "G"), (0xB9FE, "H"), (0xBBF7, "J"), (0xBFA6, "K"),
+    (0xC0AC, "L"), (0xC2E8, "M"), (0xC4C3, "N"), (0xC5B6, "O"), (0xC5BE, "P"),
+    (0xC6DA, "Q"), (0xC8BB, "R"), (0xC8F6, "S"), (0xCBFA, "T"), (0xCDDA, "W"),
+    (0xCEF4, "X"), (0xD1B9, "Y"), (0xD4D1, "Z"),
+)
+
+
+def clean_one_line(raw: object, max_chars: int = 300) -> str:
+    return re.sub(r"\s+", " ", str(raw or "")).strip()[:max_chars]
+
+
+def has_cjk(raw: object) -> bool:
+    return bool(CJK_RE.search(str(raw or "")))
+
+
+def normalize_title(raw: object) -> str:
+    text = unicodedata.normalize("NFKC", str(raw or ""))
+    text = text.replace("（", "(").replace("）", ")").replace("【", "[").replace("】", "]")
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def normalize_artist_token(raw: object) -> str:
+    text = unicodedata.normalize("NFKC", str(raw or ""))
+    return ARTIST_NORM_RE.sub("", text.strip().lower())
+
+
+def is_non_studio(text: str) -> bool:
+    low = (text or "").lower()
+    return any(w in low for w in LIVE_WORDS) or any(w in low for w in NON_STUDIO_WORDS) or bool(KALA_RE.search(low))
+
+
+def is_remix(text: str) -> bool:
+    low = (text or "").lower()
+    return any(w in low for w in REMIX_WORDS)
+
+
+def is_soundtrack(text: str) -> bool:
+    low = (text or "").lower()
+    return any(w in low for w in SOUNDTRACK_WORDS) or bool(OST_RE.search(low))
+
+
+def artist_matches(sub_name: str, track_artist: str) -> bool:
+    target = normalize_artist_token(sub_name)
+    if not target or target.isdigit():
+        return True
+    actual = normalize_artist_token(track_artist)
+    if not actual:
+        return False
+    return target in actual or actual in target
+
+
+def sanitize_path_segment(raw: object, fallback: str = "Unknown", max_chars: int = 120) -> str:
+    text = clean_one_line(raw, max_chars)
+    text = FILENAME_BAD_RE.sub("_", text).strip(" .")
+    if text in ("", ".", ".."):
+        return fallback
+    return text[:max_chars]
+
+
+def compute_initial(name: str) -> str:
+    text = clean_one_line(name, 100)
+    if not text:
+        return "#"
+    ch = text[0]
+    if ch.isascii() and ch.isalpha():
+        return ch.upper()
+    if ch.isdigit():
+        return "#"
+    try:
+        gb = ch.encode("gbk")
+        if len(gb) == 2:
+            code = (gb[0] << 8) + gb[1]
+            if 0xB0A1 <= code <= 0xD7F9:
+                letter = "A"
+                for boundary, initial in _PINYIN_BOUNDARIES:
+                    if code >= boundary:
+                        letter = initial
+                    else:
+                        break
+                return letter
+    except Exception:
+        pass
+    decomp = unicodedata.normalize("NFKD", ch)
+    for c in decomp:
+        if c.isascii() and c.isalpha():
+            return c.upper()
+    return "#"
+
+
+def build_target_relpath(
+    *,
+    artist: str,
+    album_artist: str,
+    album: str,
+    title: str,
+    ext: str,
+) -> Path:
+    """Build `{initial}/{album_artist}/{album}/{artist} - {title}.{ext}` matching FN/Yuki default layout."""
+    aa = sanitize_path_segment(album_artist or artist, "Unknown Artist")
+    alb = sanitize_path_segment(album, "Singles")
+    art = sanitize_path_segment(artist or album_artist, "Unknown Artist", max_chars=80)
+    ttl = sanitize_path_segment(title, "Untitled", max_chars=100)
+    clean_ext = ext.lstrip(".").lower() or "flac"
+    initial = compute_initial(aa)
+    filename = sanitize_path_segment(f"{art} - {ttl}", "track", max_chars=150) + f".{clean_ext}"
+    return Path(initial) / aa / alb / filename

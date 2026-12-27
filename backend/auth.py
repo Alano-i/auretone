@@ -1,0 +1,319 @@
+"""Multi-user authentication and session management (scrypt + HttpOnly cookie)."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import re
+import secrets
+import time
+import uuid
+from typing import Any
+
+from backend.config import SonoraConfig
+from backend.db import Database
+
+USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,31}$")
+MIN_PASSWORD_LEN = 6
+MAX_PASSWORD_LEN = 128
+SESSION_COOKIE_NAME = "sonora_session"
+
+
+class AuthError(Exception):
+    def __init__(self, code: str, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    n, r, p = 2**14, 8, 1
+    derived = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32)
+    return f"scrypt${n}${r}${p}${base64.b64encode(salt).decode('ascii')}${base64.b64encode(derived).decode('ascii')}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        algo, n_s, r_s, p_s, salt_b64, dk_b64 = stored.split("$", 5)
+        if algo != "scrypt":
+            return False
+        salt = base64.b64decode(salt_b64.encode("ascii"))
+        expected = base64.b64decode(dk_b64.encode("ascii"))
+        derived = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=int(n_s),
+            r=int(r_s),
+            p=int(p_s),
+            dklen=len(expected),
+        )
+        return hmac.compare_digest(derived, expected)
+    except Exception:
+        return False
+
+
+def hash_session_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def validate_username(username: str) -> str:
+    cleaned = (username or "").strip()
+    if not USERNAME_RE.match(cleaned):
+        raise AuthError("invalid_username", "用户名需为 2–32 位字母、数字、点、下划线或短横线，且以字母或数字开头", 400)
+    return cleaned
+
+
+def validate_password(password: str) -> str:
+    pw = str(password or "")
+    if len(pw) < MIN_PASSWORD_LEN or len(pw) > MAX_PASSWORD_LEN:
+        raise AuthError("invalid_password", f"密码长度需在 {MIN_PASSWORD_LEN}–{MAX_PASSWORD_LEN} 个字符之间", 400)
+    return pw
+
+
+def _public_user(row: Any) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "username": row["username"],
+        "display_name": row["display_name"] or row["username"],
+        "role": row["role"],
+        "is_active": bool(row["is_active"]),
+        "created_at": int(row["created_at"]),
+        "updated_at": int(row["updated_at"]),
+    }
+
+
+class AuthService:
+    def __init__(self, db: Database, cfg: SonoraConfig) -> None:
+        self.db = db
+        self.cfg = cfg
+
+    def needs_setup(self) -> bool:
+        with self.db.read() as conn:
+            count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        return int(count) == 0
+
+    def seed_from_env(self) -> bool:
+        if not self.needs_setup():
+            return False
+        if not self.cfg.admin_user or not self.cfg.admin_password:
+            return False
+        self.setup_first_admin(self.cfg.admin_user, self.cfg.admin_password, self.cfg.admin_user)
+        return True
+
+    def setup_first_admin(self, username: str, password: str, display_name: str = "") -> dict[str, Any]:
+        uname = validate_username(username)
+        pw = validate_password(password)
+        dname = (display_name or uname).strip()[:64] or uname
+        now = int(time.time())
+        uid = f"usr_{uuid.uuid4().hex[:16]}"
+        with self.db.write() as conn:
+            count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            if int(count) > 0:
+                raise AuthError("already_initialized", "系统已初始化管理员账号，请直接登录", 409)
+            conn.execute(
+                "INSERT INTO users (id, username, display_name, password_hash, role, is_active, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, 'admin', 1, ?, ?)",
+                (uid, uname, dname, hash_password(pw), now, now),
+            )
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+        return _public_user(row)
+
+    def create_session(self, user_id: str, user_agent: str = "") -> str:
+        raw_token = secrets.token_urlsafe(32)
+        tok_hash = hash_session_token(raw_token)
+        now = int(time.time())
+        expires_at = now + self.cfg.session_ttl_days * 86400
+        with self.db.write() as conn:
+            conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+            conn.execute(
+                "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen_at, user_agent) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (tok_hash, user_id, now, expires_at, now, (user_agent or "")[:200]),
+            )
+        return raw_token
+
+    def login(self, username: str, password: str, user_agent: str = "") -> tuple[dict[str, Any], str]:
+        uname = (username or "").strip()
+        pw = str(password or "")
+        if not uname or not pw:
+            raise AuthError("invalid_credentials", "请输入用户名和密码", 401)
+        with self.db.read() as conn:
+            row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
+        if not row or not verify_password(pw, row["password_hash"]):
+            raise AuthError("invalid_credentials", "用户名或密码错误", 401)
+        if not row["is_active"]:
+            raise AuthError("account_disabled", "该账号已被停用，请联系管理员", 403)
+        token = self.create_session(row["id"], user_agent)
+        return _public_user(row), token
+
+    def authenticate_token(self, raw_token: str | None) -> dict[str, Any] | None:
+        if not raw_token:
+            return None
+        tok_hash = hash_session_token(raw_token)
+        now = int(time.time())
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT u.*, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id "
+                "WHERE s.token_hash = ?",
+                (tok_hash,),
+            ).fetchone()
+        if not row or int(row["expires_at"]) <= now or not row["is_active"]:
+            return None
+        return _public_user(row)
+
+    def logout(self, raw_token: str | None) -> None:
+        if not raw_token:
+            return
+        tok_hash = hash_session_token(raw_token)
+        with self.db.write() as conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (tok_hash,))
+
+    def update_self(
+        self,
+        user_id: str,
+        *,
+        current_password: str | None = None,
+        new_username: str | None = None,
+        new_display_name: str | None = None,
+        new_password: str | None = None,
+        current_token: str | None = None,
+    ) -> dict[str, Any]:
+        now = int(time.time())
+        with self.db.write() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not row:
+                raise AuthError("not_found", "用户不存在", 404)
+
+            changing_creds = bool(
+                (new_username is not None and new_username.strip().lower() != row["username"].lower())
+                or (new_password is not None and new_password != "")
+            )
+            if changing_creds:
+                if not current_password or not verify_password(current_password, row["password_hash"]):
+                    raise AuthError("invalid_credentials", "修改用户名或密码需要验证当前密码", 401)
+
+            final_username = row["username"]
+            if new_username is not None and new_username.strip():
+                candidate = validate_username(new_username)
+                conflict = conn.execute(
+                    "SELECT id FROM users WHERE username = ? AND id != ?", (candidate, user_id)
+                ).fetchone()
+                if conflict:
+                    raise AuthError("username_taken", "该用户名已被占用", 409)
+                final_username = candidate
+
+            final_display = row["display_name"]
+            if new_display_name is not None:
+                final_display = new_display_name.strip()[:64] or final_username
+
+            final_hash = row["password_hash"]
+            pw_changed = False
+            if new_password is not None and new_password != "":
+                final_hash = hash_password(validate_password(new_password))
+                pw_changed = True
+
+            conn.execute(
+                "UPDATE users SET username = ?, display_name = ?, password_hash = ?, updated_at = ? WHERE id = ?",
+                (final_username, final_display, final_hash, now, user_id),
+            )
+            if pw_changed:
+                keep_hash = hash_session_token(current_token) if current_token else ""
+                if keep_hash:
+                    conn.execute(
+                        "DELETE FROM sessions WHERE user_id = ? AND token_hash != ?", (user_id, keep_hash)
+                    )
+                else:
+                    conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            updated = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return _public_user(updated)
+
+    # ---- Admin multi-user management -------------------------------------
+
+    def list_users(self) -> list[dict[str, Any]]:
+        with self.db.read() as conn:
+            rows = conn.execute("SELECT * FROM users ORDER BY created_at ASC").fetchall()
+        return [_public_user(r) for r in rows]
+
+    def create_user(self, username: str, password: str, *, display_name: str = "", role: str = "member") -> dict[str, Any]:
+        uname = validate_username(username)
+        pw = validate_password(password)
+        if role not in ("admin", "member"):
+            raise AuthError("invalid_role", "角色仅支持 admin 或 member", 400)
+        dname = (display_name or uname).strip()[:64] or uname
+        now = int(time.time())
+        uid = f"usr_{uuid.uuid4().hex[:16]}"
+        with self.db.write() as conn:
+            exists = conn.execute("SELECT id FROM users WHERE username = ?", (uname,)).fetchone()
+            if exists:
+                raise AuthError("username_taken", "该用户名已存在", 409)
+            conn.execute(
+                "INSERT INTO users (id, username, display_name, password_hash, role, is_active, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+                (uid, uname, dname, hash_password(pw), role, now, now),
+            )
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+        return _public_user(row)
+
+    def update_user_admin(
+        self,
+        target_user_id: str,
+        *,
+        display_name: str | None = None,
+        role: str | None = None,
+        is_active: bool | None = None,
+        reset_password: str | None = None,
+    ) -> dict[str, Any]:
+        now = int(time.time())
+        with self.db.write() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (target_user_id,)).fetchone()
+            if not row:
+                raise AuthError("not_found", "用户不存在", 404)
+
+            new_role = row["role"] if role is None else role
+            if new_role not in ("admin", "member"):
+                raise AuthError("invalid_role", "角色仅支持 admin 或 member", 400)
+            new_active = bool(row["is_active"]) if is_active is None else bool(is_active)
+
+            # Prevent locking out the last active admin
+            if row["role"] == "admin" and row["is_active"] and (new_role != "admin" or not new_active):
+                other_admins = conn.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?",
+                    (target_user_id,),
+                ).fetchone()[0]
+                if int(other_admins) == 0:
+                    raise AuthError("last_admin", "系统至少需要保留一位启用中的管理员", 400)
+
+            new_display = row["display_name"] if display_name is None else (display_name.strip()[:64] or row["username"])
+            new_hash = row["password_hash"]
+            revoke_sessions = not new_active
+            if reset_password is not None and reset_password != "":
+                new_hash = hash_password(validate_password(reset_password))
+                revoke_sessions = True
+
+            conn.execute(
+                "UPDATE users SET display_name = ?, role = ?, is_active = ?, password_hash = ?, updated_at = ? WHERE id = ?",
+                (new_display, new_role, 1 if new_active else 0, new_hash, now, target_user_id),
+            )
+            if revoke_sessions:
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
+            updated = conn.execute("SELECT * FROM users WHERE id = ?", (target_user_id,)).fetchone()
+        return _public_user(updated)
+
+    def delete_user(self, target_user_id: str, *, actor_user_id: str) -> None:
+        if target_user_id == actor_user_id:
+            raise AuthError("cannot_delete_self", "不能删除当前正在登录的账号", 400)
+        with self.db.write() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (target_user_id,)).fetchone()
+            if not row:
+                raise AuthError("not_found", "用户不存在", 404)
+            if row["role"] == "admin" and row["is_active"]:
+                other_admins = conn.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?",
+                    (target_user_id,),
+                ).fetchone()[0]
+                if int(other_admins) == 0:
+                    raise AuthError("last_admin", "不能删除最后一位管理员", 400)
+            conn.execute("DELETE FROM users WHERE id = ?", (target_user_id,))

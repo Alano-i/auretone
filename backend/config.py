@@ -1,0 +1,98 @@
+"""Runtime configuration for Sonora."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        val = int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        val = default
+    return max(lo, min(hi, val))
+
+
+def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+    try:
+        val = float(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        val = default
+    return max(lo, min(hi, val))
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+@dataclass
+class SonoraConfig:
+    data_dir: Path = field(default_factory=lambda: Path(os.environ.get("SONORA_DATA_DIR") or "./data").expanduser().resolve())
+    music_dir: Path = field(default_factory=lambda: Path(os.environ.get("SONORA_MUSIC_DIR") or "./music").expanduser().resolve())
+    bind: str = field(default_factory=lambda: os.environ.get("SONORA_BIND") or "0.0.0.0")
+    port: int = field(default_factory=lambda: _env_int("SONORA_PORT", 8780, 1, 65535))
+
+    # Auth / sessions
+    admin_user: str = field(default_factory=lambda: (os.environ.get("SONORA_ADMIN_USER") or "").strip())
+    admin_password: str = field(default_factory=lambda: os.environ.get("SONORA_ADMIN_PASSWORD") or "")
+    session_ttl_days: int = field(default_factory=lambda: _env_int("SONORA_SESSION_TTL_DAYS", 30, 1, 365))
+    cookie_secure: bool = field(default_factory=lambda: _env_bool("SONORA_COOKIE_SECURE", False))
+
+    # Audio & metadata defaults (can also be overridden in DB settings)
+    default_output_format: str = field(
+        default_factory=lambda: (os.environ.get("SONORA_OUTPUT_FORMAT") or "flac").strip().lower()
+    )
+    default_metadata_lang: str = field(
+        default_factory=lambda: (os.environ.get("SONORA_METADATA_LANG") or "zh-Hans-CN").strip() or "zh-Hans-CN"
+    )
+    default_write_lrc: bool = field(default_factory=lambda: _env_bool("SONORA_WRITE_LRC", True))
+    default_concurrency: int = field(default_factory=lambda: _env_int("SONORA_CONCURRENCY", 2, 1, 4))
+    default_throttle_min_secs: float = field(default_factory=lambda: _env_float("SONORA_THROTTLE_MIN_SECS", 2.0, 0.0, 60.0))
+    default_throttle_max_secs: float = field(default_factory=lambda: _env_float("SONORA_THROTTLE_MAX_SECS", 5.0, 0.0, 120.0))
+
+    # External binaries & Apple catalog endpoints
+    hiro_bin: str = field(default_factory=lambda: (os.environ.get("SONORA_HIRO_BIN") or "hiro").strip() or "hiro")
+    ffmpeg_bin: str = field(default_factory=lambda: (os.environ.get("SONORA_FFMPEG_BIN") or "ffmpeg").strip() or "ffmpeg")
+    amp_api_base: str = field(
+        default_factory=lambda: (os.environ.get("SONORA_AMP_API_BASE") or "https://amp-api.music.apple.com").rstrip("/")
+    )
+    amp_web_base: str = field(
+        default_factory=lambda: (os.environ.get("SONORA_AMP_WEB_BASE") or "https://music.apple.com").rstrip("/")
+    )
+    amp_token_override: str = field(default_factory=lambda: (os.environ.get("SONORA_AMP_TOKEN") or "").strip())
+    job_timeout_secs: float = field(default_factory=lambda: _env_float("SONORA_JOB_TIMEOUT_SECS", 600.0, 15.0, 3600.0))
+    start_worker: bool = field(default_factory=lambda: _env_bool("SONORA_START_WORKER", True))
+
+    def __post_init__(self) -> None:
+        if self.default_output_format not in ("flac", "alac"):
+            self.default_output_format = "flac"
+        if self.default_throttle_max_secs < self.default_throttle_min_secs:
+            self.default_throttle_max_secs = self.default_throttle_min_secs
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "sonora.db"
+
+    @property
+    def accounts_dir(self) -> Path:
+        return self.data_dir / "accounts"
+
+    @property
+    def staging_dir(self) -> Path:
+        return self.data_dir / "staging"
+
+    @property
+    def covers_dir(self) -> Path:
+        return self.data_dir / "covers"
+
+    def ensure_dirs(self) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.music_dir.mkdir(parents=True, exist_ok=True)
+        self.accounts_dir.mkdir(parents=True, exist_ok=True)
+        self.staging_dir.mkdir(parents=True, exist_ok=True)
+        self.covers_dir.mkdir(parents=True, exist_ok=True)
