@@ -143,7 +143,7 @@ def test_index_head_links_and_meta(client: TestClient) -> None:
         {"name": "apple-mobile-web-app-capable", "content": "yes"},
         {"name": "mobile-web-app-capable", "content": "yes"},
         {"name": "apple-mobile-web-app-title", "content": "Auretone"},
-        {"name": "apple-mobile-web-app-status-bar-style", "content": "black-translucent"},
+        {"name": "apple-mobile-web-app-status-bar-style", "content": "default"},
     ):
         assert expected in metas
 
