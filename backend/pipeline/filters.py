@@ -18,27 +18,46 @@ LIVE_CJK_WORDS = ("演唱会", "演唱會", "巡演", "不插电", "不插電")
 # "Live Your Life") will still match and is intentionally kept as-is.
 LIVE_WORD_RE = re.compile(rf"{_LB}(?:live|concerts?|unplugged){_RB}")
 
-# Tour markers: require live/venue/region/year context around "tour" / "ツアー"
-# so studio titles like "Tour", "Tour de France", "Grand Tour", "Tourist",
-# "Detour", "Contour", and "Tourniquet" are not skipped.
+# Tour markers: require explicit, immediately adjacent live/venue/year context
+# around "tour" / "ツアー" (no unbounded ".*?" wildcards) so ambiguous studio
+# titles like "Magical Mystery Tour", "Tour de France", "Tour in My Head",
+# "Grand Tour", and remaster editions are never mistakenly skipped.
 _TOUR = rf"(?:{_LB}tour{_RB}|ツアー)"
+_TOUR_RE = re.compile(_TOUR)
 _YEAR = r"(?<!\d)(?:19|20)\d{2}(?!\d)"
+_REMASTER_WORD = rf"{_LB}(?:remaster(?:ed)?|reissue){_RB}"
+# Strip remaster/reissue annotations before checking tour-year adjacency so
+# "(Remastered in 2009)", "Tour (2009 Remaster)", "Tour (2009) Remaster", and
+# "2009 Remaster - Tour de France" do not trigger Rule B.
+# Trade-off: "Tour 2012 - Remastered" still matches Rule B because "2012" is
+# attached directly to "Tour" rather than to "Remastered".
+_REMASTER_NOTE_RE = re.compile(
+    rf"[(\[][^()\[\]]*{_REMASTER_WORD}[^()\[\]]*[)\]]"
+    rf"|[(\[]\s*{_YEAR}\s*[)\]]\s*{_REMASTER_WORD}"
+    rf"|(?:{_YEAR}\s+)?{_REMASTER_WORD}(?:\s+(?:in\s+)?{_YEAR})?"
+)
 _TOUR_PREFIX = (
     rf"(?:{_LB}(?:world|dome|arena|stadium|hall|asia|asian|japan|korea|china|taiwan|"
     rf"national|global|live|concert|budokan|theater|theatre){_RB}[\s・\-/]*"
     r"|(?:ワールド|ドーム|アリーナ|スタジアム|ホール|アジア|ジャパン|日本|全国|ライブ|ライヴ|コンサート|単独)[\s・\-/]*)"
 )
-_TOUR_SUFFIX_CTX = (
-    rf"(?:{_LB}in{_RB}(?:\s+\S|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af])"
-    rf"|{_LB}(?:final|encore|dome|arena|stadium|hall|budokan|"
-    rf"seoul|tokyo|osaka|japan|asia|taipei){_RB}"
-    r"|@\s*\S|ファイナル|アンコール|ドーム|アリーナ|スタジアム|ホール|武道館|東京|大阪|日本|台北)"
+_TOUR_SEP = r"[\s:\-–—/~〜·•・()\[\]'\"「」『』]+"
+_TOUR_SEP_OPT = r"[\s:\-–—/~〜·•・()\[\]'\"「」『』]*"
+_TOUR_PLACE = (
+    rf"(?:{_LB}(?:seoul|tokyo|osaka|nagoya|fukuoka|sapporo|yokohama|japan|korea|asia|"
+    rf"taipei|hong\s+kong|macau|shanghai|beijing|guangzhou|singapore|bangkok|"
+    rf"london|paris|new\s+york|budokan|dome|arena|stadium){_RB}"
+    r"|東京|大阪|名古屋|福岡|札幌|横浜|日本|韓国|台北|香港|澳門|上海|北京|広州|武道館|ドーム|アリーナ|スタジアム)"
+)
+_TOUR_SUFFIX = (
+    rf"(?:{_TOUR_SEP}{_LB}(?:(?:the\s+)?final(?!\s+(?:mix|cut|edit|version){_RB})|encore){_RB}"
+    rf"|{_TOUR_SEP_OPT}(?:ファイナル|アンコール)"
+    rf"|{_TOUR_SEP_OPT}(?:{_LB}(?:in|at){_RB}|@)\s*{_TOUR_PLACE})"
 )
 TOUR_LIVE_RE = re.compile(
     rf"{_TOUR_PREFIX}{_TOUR}"
-    rf"|{_TOUR}[\s:\-–—/~〜()\[\]'\"「」『』]*{_YEAR}(?!\s*(?:remaster|reissue))"
-    rf"|{_YEAR}.*?{_TOUR}"
-    rf"|{_TOUR}.*?{_TOUR_SUFFIX_CTX}"
+    rf"|{_TOUR}{_TOUR_SEP_OPT}{_YEAR}"
+    rf"|{_TOUR}{_TOUR_SUFFIX}"
 )
 
 NON_STUDIO_WORDS = (
@@ -122,12 +141,18 @@ def normalize_artist_token(raw: object) -> str:
     return ARTIST_NORM_RE.sub("", text.strip().lower())
 
 
+def _has_live_tour(low: str) -> bool:
+    if not _TOUR_RE.search(low):
+        return False
+    return bool(TOUR_LIVE_RE.search(_REMASTER_NOTE_RE.sub(" ", low)))
+
+
 def is_non_studio(text: str) -> bool:
     low = normalize_title(text)
     return (
         any(w in low for w in LIVE_CJK_WORDS)
         or bool(LIVE_WORD_RE.search(low))
-        or bool(TOUR_LIVE_RE.search(low))
+        or _has_live_tour(low)
         or any(w in low for w in NON_STUDIO_WORDS)
         or bool(KALA_RE.search(low))
     )
