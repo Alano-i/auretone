@@ -44,7 +44,86 @@ class JobQueueWorker:
         self._executor: ThreadPoolExecutor | None = None
         self._active_lock = threading.Lock()
         self._active_jobs: set[str] = set()
+        self._live_lock = threading.Lock()
+        self._live_progress: dict[str, dict[str, Any]] = {}
+        self._cover_cache_lock = threading.Lock()
+        self._cover_cache: dict[str, tuple[bytes, str]] = {}
+        self._batch_counter_lock = threading.Lock()
+        self._completed_since_pause = 0
         self._recover_interrupted_jobs()
+
+    def _set_live(self, job_id: str, **fields: Any) -> None:
+        with self._live_lock:
+            cur = self._live_progress.setdefault(job_id, {"started_monotonic": time.monotonic()})
+            cur.update(fields)
+
+    def _clear_live(self, job_id: str) -> None:
+        with self._live_lock:
+            self._live_progress.pop(job_id, None)
+
+    def _snapshot_live(self, job_id: str) -> dict[str, Any] | None:
+        with self._live_lock:
+            entry = dict(self._live_progress.get(job_id) or {})
+        if not entry:
+            return None
+        bytes_dl = 0
+        work_dir = entry.get("work_dir")
+        if work_dir:
+            wpath = Path(work_dir)
+            if wpath.is_dir():
+                try:
+                    for p in wpath.rglob("*"):
+                        if p.is_file():
+                            sz = p.stat().st_size
+                            if sz > bytes_dl:
+                                bytes_dl = sz
+                except OSError:
+                    pass
+        elapsed = round(max(0.0, time.monotonic() - float(entry.get("started_monotonic") or time.monotonic())), 1)
+        return {
+            "stage": entry.get("stage", "downloading"),
+            "stage_label": entry.get("stage_label", "准备中"),
+            "percent": int(entry.get("percent", 10)),
+            "storefront": entry.get("storefront", ""),
+            "bytes_downloaded": bytes_dl,
+            "elapsed_secs": elapsed,
+        }
+
+    def _get_or_fetch_cover(self, cover_url: str, hiro_cover_bytes: bytes) -> tuple[bytes, str]:
+        url = (cover_url or "").strip()
+        if url:
+            with self._cover_cache_lock:
+                hit = self._cover_cache.get(url)
+            if hit:
+                return hit
+        raw = hiro_cover_bytes
+        if not raw and url:
+            try:
+                raw = self.amp.fetch_cover(url)
+            except Exception:
+                raw = b""
+        if not raw:
+            return b"", "image/jpeg"
+        try:
+            prepared = prepare_cover_bytes(raw)
+        except Exception:
+            return b"", "image/jpeg"
+        if url and prepared[0]:
+            with self._cover_cache_lock:
+                self._cover_cache[url] = prepared
+                if len(self._cover_cache) > 128:
+                    first_key = next(iter(self._cover_cache))
+                    self._cover_cache.pop(first_key, None)
+        return prepared
+
+    @staticmethod
+    def _choose_quality_chain(meta: dict[str, Any]) -> tuple[str, ...]:
+        traits = meta.get("audio_traits")
+        if isinstance(traits, list) and traits:
+            low_traits = {str(t).strip().lower() for t in traits if t}
+            if not any(t in low_traits for t in ("hi-res-lossless", "hi_res_lossless", "hires")):
+                return ("alac", "aac")
+        return ("hi-res", "alac", "aac")
 
     def _recover_interrupted_jobs(self) -> None:
         now = int(time.time())
@@ -151,25 +230,26 @@ class JobQueueWorker:
                 result = json.loads(r["result_json"] or "{}")
             except Exception:
                 result = {}
-            out.append(
-                {
-                    "id": r["id"],
-                    "kind": r["kind"],
-                    "status": r["status"],
-                    "priority": int(r["priority"]),
-                    "account_id": r["account_id"],
-                    "payload": payload,
-                    "result": result,
-                    "error": r["error"],
-                    "attempts": int(r["attempts"]),
-                    "max_attempts": int(r["max_attempts"]),
-                    "scheduled_at": int(r["scheduled_at"]),
-                    "started_at": int(r["started_at"]),
-                    "finished_at": int(r["finished_at"]),
-                    "created_at": int(r["created_at"]),
-                    "updated_at": int(r["updated_at"]),
-                }
-            )
+            item_dict: dict[str, Any] = {
+                "id": r["id"],
+                "kind": r["kind"],
+                "status": r["status"],
+                "priority": int(r["priority"]),
+                "account_id": r["account_id"],
+                "payload": payload,
+                "result": result,
+                "error": r["error"],
+                "attempts": int(r["attempts"]),
+                "max_attempts": int(r["max_attempts"]),
+                "scheduled_at": int(r["scheduled_at"]),
+                "started_at": int(r["started_at"]),
+                "finished_at": int(r["finished_at"]),
+                "created_at": int(r["created_at"]),
+                "updated_at": int(r["updated_at"]),
+            }
+            if r["status"] == "running":
+                item_dict["live"] = self._snapshot_live(str(r["id"]))
+            out.append(item_dict)
         return out
 
     def retry_job(self, job_id: str) -> bool:
@@ -258,7 +338,9 @@ class JobQueueWorker:
         metadata_lang = str(settings.get("metadata_lang") or self.cfg.default_metadata_lang)
         write_lrc = bool(settings.get("write_lrc", True))
 
+        job_started = time.monotonic()
         work_dir = self.cfg.staging_dir / job_id
+        self._set_live(job_id, stage="preparing", stage_label="准备任务", percent=5, work_dir=str(work_dir))
         try:
             # Deduplicate again just before downloading
             existing = self.find_existing_track(payload)
@@ -295,11 +377,22 @@ class JobQueueWorker:
                     tried_storefronts.append(f"{sf}:no_isrc_match")
                     continue
                 tried_storefronts.append(sf)
+                q_meta = alt_song if (alt_song and alt_song.get("audio_traits")) else canonical_meta
+                q_chain = self._choose_quality_chain(q_meta)
+                self._set_live(
+                    job_id,
+                    stage="downloading",
+                    stage_label=f"Hiro 下载解密中（{q_chain[0]}）",
+                    percent=25,
+                    storefront=sf,
+                    work_dir=str(work_dir / f"hiro-{sf.lower()}"),
+                )
                 try:
                     dl_result = self.hiro.download_track(
                         target_url,
                         Path(acc["state_dir"]),
                         work_dir / f"hiro-{sf.lower()}",
+                        quality_chain=q_chain,
                     )
                     winning_acc = acc
                     self.pool.record_success(acc["id"])
@@ -324,6 +417,14 @@ class JobQueueWorker:
                 raise RuntimeError(f"{last_error}（已尝试区服：{', '.join(tried_storefronts) or '无'}）")
 
             # Transcode / remux according to user's FLAC vs ALAC preference
+            self._set_live(
+                job_id,
+                stage="transcoding",
+                stage_label=f"转封装 {output_format.upper()}",
+                percent=68,
+                storefront=winning_acc["storefront"],
+                work_dir=str(work_dir / "out"),
+            )
             processed = transcode_or_remux(
                 dl_result.audio_path,
                 work_dir / "out",
@@ -333,17 +434,12 @@ class JobQueueWorker:
                 timeout_secs=min(self.cfg.job_timeout_secs, 300.0),
             )
 
-            # Fetch & safely compress cover art (<= 1.8 MiB)
-            cover_bytes = b""
-            cover_mime = "image/jpeg"
-            cover_url = str(canonical_meta.get("cover_url") or "").strip()
-            if cover_url:
-                try:
-                    raw_cover = self.amp.fetch_cover(cover_url)
-                    if raw_cover:
-                        cover_bytes, cover_mime = prepare_cover_bytes(raw_cover)
-                except Exception:
-                    cover_bytes = b""
+            # Reuse cached album cover or Hiro sidecar cover (eliminates duplicate CDN fetches & Pillow runs)
+            self._set_live(job_id, stage="tagging", stage_label="写入中文标签、封面与歌词", percent=84)
+            cover_bytes, cover_mime = self._get_or_fetch_cover(
+                str(canonical_meta.get("cover_url") or ""),
+                dl_result.cover_bytes,
+            )
 
             canonical_meta["source_storefront"] = winning_acc["storefront"]
             write_tags_and_cover(
@@ -354,6 +450,7 @@ class JobQueueWorker:
                 lyrics_lrc=dl_result.lyrics_lrc,
             )
 
+            self._set_live(job_id, stage="installing", stage_label="原子落盘并更新曲库", percent=94)
             rel_dest = build_target_relpath(
                 artist=clean_one_line(canonical_meta.get("artist"), 200),
                 album_artist=clean_one_line(canonical_meta.get("album_artist") or canonical_meta.get("artist"), 200),
@@ -373,6 +470,7 @@ class JobQueueWorker:
                 "action": "imported",
                 "track_id": indexed["id"],
                 "file_path": indexed["file_path"],
+                "file_size": int(indexed["file_size"]),
                 "codec": indexed["codec"],
                 "bit_depth": indexed["bit_depth"],
                 "sample_rate": indexed["sample_rate"],
@@ -383,6 +481,7 @@ class JobQueueWorker:
                 "tried_storefronts": tried_storefronts,
                 "has_cover": indexed["has_cover"],
                 "has_lrc": bool(lrc_written is not None),
+                "elapsed_secs": round(max(0.1, time.monotonic() - job_started), 1),
             }
             self._mark_succeeded(job_id, winning_acc["id"], res)
             return {"ok": True, **res}
@@ -390,6 +489,7 @@ class JobQueueWorker:
             self._mark_failed(job_id, clean_one_line(exc, 500))
             return {"ok": False, "error": clean_one_line(exc, 500)}
         finally:
+            self._clear_live(job_id)
             shutil.rmtree(work_dir, ignore_errors=True)
 
     def _mark_succeeded(self, job_id: str, account_id: str, result: dict[str, Any]) -> None:
@@ -415,8 +515,8 @@ class JobQueueWorker:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
-        conc = max(1, min(4, int(self.current_settings().get("concurrency") or self.cfg.default_concurrency)))
-        self._executor = ThreadPoolExecutor(max_workers=conc, thread_name_prefix="auretone-dl")
+        # Keep max_workers=4 so changing concurrency (1-4) in settings takes effect live without container restart.
+        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="auretone-dl")
         self._thread = threading.Thread(target=self._loop, name="auretone-queue", daemon=True)
         self._thread.start()
 
@@ -430,12 +530,22 @@ class JobQueueWorker:
 
     def _run_and_release(self, job_id: str) -> None:
         try:
-            self.process_job(job_id)
+            outcome = self.process_job(job_id)
             settings = self.current_settings()
             lo = float(settings.get("throttle_min_secs") or 0.0)
             hi = max(lo, float(settings.get("throttle_max_secs") or lo))
             if hi > 0 and not self._stop.is_set():
                 self._stop.wait(random.uniform(lo, hi))
+            elif outcome.get("ok") and outcome.get("action") == "imported":
+                # Batch-level anti-throttle (mirrors Yuki): zero per-track drag, gentle 8-12s breather every 50 downloads.
+                should_pause = False
+                with self._batch_counter_lock:
+                    self._completed_since_pause += 1
+                    if self._completed_since_pause >= 50:
+                        self._completed_since_pause = 0
+                        should_pause = True
+                if should_pause and not self._stop.is_set():
+                    self._stop.wait(random.uniform(8.0, 12.0))
         finally:
             with self._active_lock:
                 self._active_jobs.discard(job_id)

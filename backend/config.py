@@ -51,9 +51,9 @@ class AuretoneConfig:
         default_factory=lambda: (os.environ.get("AURETONE_METADATA_LANG") or "zh-Hans-CN").strip() or "zh-Hans-CN"
     )
     default_write_lrc: bool = field(default_factory=lambda: _env_bool("AURETONE_WRITE_LRC", True))
-    default_concurrency: int = field(default_factory=lambda: _env_int("AURETONE_CONCURRENCY", 2, 1, 4))
-    default_throttle_min_secs: float = field(default_factory=lambda: _env_float("AURETONE_THROTTLE_MIN_SECS", 2.0, 0.0, 60.0))
-    default_throttle_max_secs: float = field(default_factory=lambda: _env_float("AURETONE_THROTTLE_MAX_SECS", 5.0, 0.0, 120.0))
+    default_concurrency: int = field(default_factory=lambda: _env_int("AURETONE_CONCURRENCY", 3, 1, 4))
+    default_throttle_min_secs: float = field(default_factory=lambda: _env_float("AURETONE_THROTTLE_MIN_SECS", 0.0, 0.0, 60.0))
+    default_throttle_max_secs: float = field(default_factory=lambda: _env_float("AURETONE_THROTTLE_MAX_SECS", 0.0, 0.0, 120.0))
 
     # External binaries & Apple catalog endpoints
     hiro_bin: str = field(default_factory=lambda: (os.environ.get("AURETONE_HIRO_BIN") or "hiro").strip() or "hiro")

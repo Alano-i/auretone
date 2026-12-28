@@ -18,6 +18,7 @@ class HiroDownloadResult:
     audio_path: Path
     effective_quality: str
     lyrics_lrc: str = ""
+    cover_bytes: bytes = b""
 
 
 class HiroError(Exception):
@@ -63,6 +64,17 @@ class HiroRunner:
                 if converted:
                     return converted
         return ""
+
+    @staticmethod
+    def _extract_sidecar_cover(work_dir: Path) -> bytes:
+        for ext in ("*.jpg", "*.jpeg", "*.png"):
+            for img_path in sorted(work_dir.rglob(ext)):
+                if img_path.is_file() and 1024 <= img_path.stat().st_size <= 12 * 1024 * 1024:
+                    try:
+                        return img_path.read_bytes()
+                    except OSError:
+                        continue
+        return b""
 
     def download_track(
         self,
@@ -118,7 +130,8 @@ class HiroRunner:
 
             if chosen is not None:
                 lrc = self._extract_sidecar_lyrics(work_dir)
-                return HiroDownloadResult(audio_path=chosen, effective_quality=q, lyrics_lrc=lrc)
+                cov = self._extract_sidecar_cover(work_dir)
+                return HiroDownloadResult(audio_path=chosen, effective_quality=q, lyrics_lrc=lrc, cover_bytes=cov)
 
             combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
             low = combined.lower()

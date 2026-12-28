@@ -147,7 +147,7 @@ def transcode_or_remux(
             "-c:a",
             "flac",
             "-compression_level",
-            "5",
+            "2",
             "-map_metadata",
             "0",
             str(dst),

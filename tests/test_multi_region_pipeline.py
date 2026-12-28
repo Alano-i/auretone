@@ -404,3 +404,80 @@ def test_auto_discover_existing_hiro_state_dirs(tmp_path: Path) -> None:
         assert disc2["discovered"] == []
         assert len(disc2["accounts"]) == 2
 
+
+def test_speed_optimizations_skip_hires_for_lossless_and_cache_album_cover(tmp_path: Path, monkeypatch) -> None:
+    os.chmod(FAKE_HIRO, 0o755)
+    amp_srv = FakeAmpServer()
+    try:
+        src_alac = tmp_path / "alac.m4a"
+        _generate_english_alac(src_alac)
+        rules_file = tmp_path / "rules.json"
+        # If Hiro is erroneously called with --quality hi-res on a lossless-only track, fail loudly!
+        rules_file.write_text(
+            json.dumps([{"quality": "hi-res", "action": "unavailable"}]),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("FAKE_HIRO_AUDIO_FILE", str(src_alac))
+        monkeypatch.setenv("FAKE_HIRO_RULES", str(rules_file))
+
+        cfg = AuretoneConfig(
+            data_dir=tmp_path / "data",
+            music_dir=tmp_path / "music",
+            admin_user="admin",
+            admin_password="secret-password",
+            hiro_bin=str(FAKE_HIRO),
+            amp_api_base=amp_srv.base,
+            amp_token_override="fake-jwt",
+            start_worker=False,
+        )
+        us_dir = cfg.accounts_dir / "us-main"
+        us_dir.mkdir(parents=True, exist_ok=True)
+        (us_dir / "session.json").write_text(json.dumps({"storefront": "143441-1,31"}), encoding="utf-8")
+
+        app = create_app(cfg)
+        rt = app.state.rt
+        cover_url = f"{amp_srv.base}/cover.jpg"
+
+        enq = rt.queue.enqueue_batch(
+            [
+                {
+                    "title": "演员",
+                    "artist": "薛之谦",
+                    "artists": ["薛之谦"],
+                    "album": "绅士",
+                    "album_artist": "薛之谦",
+                    "isrc": "CNX00001",
+                    "storefront": "US",
+                    "audio_traits": ["lossless"],
+                    "view_url": "https://music.apple.com/us/album/shenshi/1?i=11",
+                    "cover_url": cover_url,
+                },
+                {
+                    "title": "绅士",
+                    "artist": "薛之谦",
+                    "artists": ["薛之谦"],
+                    "album": "绅士",
+                    "album_artist": "薛之谦",
+                    "isrc": "CNX00002",
+                    "storefront": "US",
+                    "audio_traits": ["lossless"],
+                    "view_url": "https://music.apple.com/us/album/shenshi/1?i=12",
+                    "cover_url": cover_url,
+                },
+            ]
+        )
+        assert enq["queued"] == 2
+        r1 = rt.queue.process_job(enq["job_ids"][0])
+        r2 = rt.queue.process_job(enq["job_ids"][1])
+        assert r1["ok"] is True, r1
+        assert r2["ok"] is True, r2
+        # Both completed with file_size and elapsed_secs populated
+        assert r1["file_size"] > 0 and r1["elapsed_secs"] > 0
+        assert r2["file_size"] > 0 and r2["elapsed_secs"] > 0
+        # Album cover was fetched from HTTP CDN ONLY ONCE across both tracks!
+        cover_hits = [req for req in amp_srv.requests if req[0] == "/cover.jpg"]
+        assert len(cover_hits) == 1
+    finally:
+        amp_srv.close()
+
+

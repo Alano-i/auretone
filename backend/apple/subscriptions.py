@@ -455,6 +455,12 @@ class SubscriptionService:
             if len(parts) == 3 and parts[0] == "am":
                 sf = parts[1]
             sf = sf or str(r["sub_sf"] or "") or self.pool.default_storefront()
+            try:
+                traits = json.loads(r["audio_traits_json"] or "[]")
+                if not isinstance(traits, list):
+                    traits = []
+            except Exception:
+                traits = []
             payloads.append(
                 {
                     "ref_id": ref,
@@ -469,6 +475,7 @@ class SubscriptionService:
                     "track_no": int(r["track_no"]),
                     "disc_no": int(r["disc_no"]),
                     "duration_ms": int(r["duration_ms"]),
+                    "audio_traits": traits,
                     "cover_url": r["cover_url"],
                     "view_url": r["view_url"],
                     "storefront": sf,

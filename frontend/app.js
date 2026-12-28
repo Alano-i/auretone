@@ -2,7 +2,7 @@
  * Auretone Apple Music-style WebUI SPA controller.
  */
 
-import { AuretonePlayer, fmtDurationMs } from "/static/player.js?v=0.1.2";
+import { AuretonePlayer, fmtDurationMs } from "/static/player.js?v=0.1.3";
 
 const state = {
   user: null,
@@ -210,7 +210,7 @@ function navigate(view, param = null) {
   state.view = view;
   state.viewParam = param;
   if (state.jobsTimer) {
-    clearInterval(state.jobsTimer);
+    clearTimeout(state.jobsTimer);
     state.jobsTimer = null;
   }
   document.querySelectorAll(".nav-item").forEach((b) => {
@@ -784,10 +784,18 @@ async function renderSubscriptions(root) {
 // ---------------------------------------------------------------------------
 
 async function renderJobs(root) {
+  let pollDelay = 4000;
+  const scheduleNext = () => {
+    if (state.jobsTimer) { clearTimeout(state.jobsTimer); state.jobsTimer = null; }
+    if (state.view === "jobs") {
+      state.jobsTimer = setTimeout(() => { if (state.view === "jobs") draw(); }, pollDelay);
+    }
+  };
   const draw = async () => {
     const [sumRes, listRes] = await Promise.all([apiFetch("/api/jobs/summary"), apiFetch("/api/jobs?limit=120")]);
     const sm = sumRes.summary;
     const active = sm.queued + sm.running;
+    pollDelay = active > 0 ? 2000 : 8000;
     $("jobsBadge").textContent = String(active);
     $("jobsBadge").classList.toggle("hidden", active === 0);
 
@@ -795,7 +803,7 @@ async function renderJobs(root) {
       <div class="page-head">
         <div>
           <h1 class="page-title">后台任务队列</h1>
-          <p class="page-sub">持久化运行在服务端，切换页面或关闭浏览器均不中断</p>
+          <p class="page-sub">持久化运行在服务端，切换页面或关闭浏览器均不中断（有活跃任务时每 2 秒实时刷新进度）</p>
         </div>
         <div class="row-actions">
           <button class="btn btn-sm" id="jobsRefreshBtn" type="button">刷新</button>
@@ -820,26 +828,54 @@ async function renderJobs(root) {
     const box = $("jobsListBox");
     if (!listRes.items.length) {
       box.innerHTML = `<div class="empty-state">暂无后台任务</div>`;
+      scheduleNext();
       return;
     }
     listRes.items.forEach((j) => {
       const p = j.payload || {};
       const r = j.result || {};
+      const live = j.live || null;
       const stCls = j.status === "succeeded" ? "ok" : (j.status === "failed" ? "danger" : (j.status === "running" ? "warn" : "neutral"));
+      const stLabel = j.status === "running" ? "下载中" : (j.status === "queued" ? "排队中" : (j.status === "succeeded" ? "已完成" : (j.status === "failed" ? "失败" : "已取消")));
       const sfTag = r.source_storefront
         ? `<span class="pill ${r.cross_region_fallback ? "warn" : "neutral"}">${esc(r.source_storefront)}${r.cross_region_fallback ? " 跨区补缺" : ""}</span>`
-        : "";
+        : (live && live.storefront ? `<span class="pill neutral">${esc(live.storefront)}</span>` : "");
+      const specTag = r.quality_tier === "HIRES"
+        ? `<span class="pill hires">Hi-Res ${r.bit_depth || 24}bit/${r.sample_rate ? `${(r.sample_rate / 1000).toFixed(r.sample_rate % 1000 ? 1 : 0)}kHz` : ""}</span>`
+        : (r.quality_tier === "LOSSLESS" ? `<span class="pill lossless">${esc((r.codec || "FLAC").toUpperCase())}</span>` : "");
+      const sizeTag = r.file_size ? `<span class="pill neutral">${esc(fmtBytes(r.file_size))}</span>` : "";
+      const timeTag = r.elapsed_secs ? `<span class="pill neutral">${esc(r.elapsed_secs)}s</span>` : "";
+
+      let liveHtml = "";
+      if (j.status === "running" && live) {
+        const pct = Math.max(5, Math.min(100, Number(live.percent || 15)));
+        const dlBytes = Number(live.bytes_downloaded || 0);
+        liveHtml = `
+          <div class="job-progress-wrap">
+            <div class="job-progress-bar"><div class="job-progress-fill" style="width:${pct}%"></div></div>
+            <div class="job-progress-meta">
+              <span>${esc(live.stage_label || "处理中")} (${pct}%)</span>
+              ${dlBytes > 0 ? `<span>当前体积：${esc(fmtBytes(dlBytes))}</span>` : ""}
+              <span>已耗时 ${esc(live.elapsed_secs || 0)}s</span>
+            </div>
+          </div>
+        `;
+      }
+
       const row = document.createElement("div");
       row.className = "row-item";
       row.innerHTML = `
         <div class="row-item-main">
           <div class="row-item-title">
             ${esc(p.title || j.id)}
-            <span class="pill ${stCls}">${esc(j.status)}</span>
+            <span class="pill ${stCls}">${stLabel}</span>
             ${sfTag}
-            ${r.quality_tier === "HIRES" ? `<span class="pill hires">Hi-Res</span>` : ""}
+            ${specTag}
+            ${sizeTag}
+            ${timeTag}
           </div>
           <div class="row-item-sub">${esc([p.artist, p.album].filter(Boolean).join(" · "))}${j.error ? ` — ${esc(j.error)}` : (r.file_path ? ` · ${esc(r.file_path)}` : "")}</div>
+          ${liveHtml}
         </div>
         <div class="row-actions">
           ${j.status === "failed" || j.status === "cancelled" ? `<button class="btn btn-sm" data-retry type="button">重试</button>` : ""}
@@ -852,9 +888,9 @@ async function renderJobs(root) {
       if (cancelBtn) cancelBtn.addEventListener("click", async () => { await apiFetch(`/api/jobs/${j.id}/cancel`, { method: "POST" }); toast("已取消", "ok"); draw(); });
       box.appendChild(row);
     });
+    scheduleNext();
   };
   await draw();
-  state.jobsTimer = setInterval(() => { if (state.view === "jobs") draw(); }, 4000);
 }
 
 // ---------------------------------------------------------------------------
