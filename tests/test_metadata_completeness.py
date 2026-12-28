@@ -874,3 +874,27 @@ def test_enrichment_fills_track_numbers_only_from_the_same_disc(tmp_path: Path) 
     disc2, none = (FLAC(str(tmp_path / "music" / f"{n}.flac")) for n in ("disc2", "none"))
     assert "tracknumber" not in disc2 and disc2["discnumber"] == ["2"]
     assert (none["tracknumber"], none["discnumber"]) == (["5"], ["1"])
+
+
+def test_apple_upgrade_matching_rejects_substring_and_duration_mismatch(tmp_path: Path) -> None:
+    _make_plain_flac(tmp_path / "music" / "love.flac")
+    write_tags_and_cover(tmp_path / "music" / "love.flac", meta={"title": "爱", "artist": "莫文蔚", "album": "爱"})
+    client = _library(tmp_path)
+    tid = _scan(client)["爱"]["id"]
+
+    # Substring title ("简单爱") and wrong-duration ("爱" with 4min vs 0.25s) must be rejected
+    client.app.state.rt.amp.search_songs = lambda *_a, **_k: [
+        _catalog_song("1", "简单爱", duration_ms=250),
+        _catalog_song("2", "爱", duration_ms=240_000),
+        _catalog_song("3", "爱 (Live)", duration_ms=250),
+    ]
+    res = client.app.state.rt.audit.match_apple_upgrades([tid], storefront="US")
+    assert len(res) == 1 and res[0]["matched"] is False
+
+    # Same title with feat. suffix and compatible duration matches strictly
+    client.app.state.rt.amp.search_songs = lambda *_a, **_k: [
+        _catalog_song("4", "爱 (feat. 张洪量)", duration_ms=250),
+    ]
+    res_ok = client.app.state.rt.audit.match_apple_upgrades([tid], storefront="US")
+    assert len(res_ok) == 1 and res_ok[0]["matched"] is True and res_ok[0]["match_by"] == "search_strict"
+    assert res_ok[0]["candidate"]["apple_song_id"] == "4"

@@ -455,16 +455,34 @@ class LibraryAuditService:
                 if best is None and title:
                     cands = self.amp.search_songs(f"{title} {artist}".strip(), sf, lang, limit=8)
                     tnorm = normalize_title(title)
+                    here = int(row.get("duration_ms") or 0)
+
+                    def _same_upgrade_song(cand: dict[str, Any], *, exact_title: bool) -> bool:
+                        cand_title = str(cand.get("title") or "")
+                        there = int(cand.get("duration_ms") or 0)
+                        title_ok = (
+                            normalize_title(cand_title) == tnorm
+                            if exact_title
+                            else strip_title_credits(cand_title) == strip_title_credits(tnorm)
+                        )
+                        return (
+                            title_ok
+                            and artist_matches(artist, str(cand.get("artist") or ""))
+                            and (here <= 0 or there <= 0 or abs(here - there) <= MATCH_DURATION_TOLERANCE_MS)
+                            and is_non_studio(cand_title) == is_non_studio(tnorm)
+                            and is_remix(cand_title) == is_remix(tnorm)
+                        )
+
                     for c in cands:
-                        if normalize_title(c.get("title")) == tnorm and artist_matches(artist, str(c.get("artist") or "")):
+                        if _same_upgrade_song(c, exact_title=True):
                             best = c
                             match_by = "search_exact"
                             break
                     if best is None:
                         for c in cands:
-                            if tnorm in normalize_title(c.get("title")) and artist_matches(artist, str(c.get("artist") or "")):
+                            if _same_upgrade_song(c, exact_title=False):
                                 best = c
-                                match_by = "search_fuzzy"
+                                match_by = "search_strict"
                                 break
             except Exception:
                 best = None
