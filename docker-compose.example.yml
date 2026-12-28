@@ -1,8 +1,9 @@
 services:
   auretone:
-    build:
-      context: .
-    image: auretone:0.1.5
+    image: ghcr.io/anlostyle/auretone:latest
+    # 如需自行本地构建，可注释掉上方 image 并取消下方 build 注释：
+    # build:
+    #   context: .
     container_name: auretone
     restart: unless-stopped
     ports:
@@ -11,13 +12,12 @@ services:
       TZ: "Asia/Shanghai"
       AURETONE_DATA_DIR: "/data"
       AURETONE_MUSIC_DIR: "/music"
-      # Optional: pre-seed the initial admin account on first boot.
-      # Leave empty to create the first admin account interactively in the WebUI.
+      # 可选：首次启动预置管理员账号；留空则在 WebUI 首次打开时交互创建
       AURETONE_ADMIN_USER: ""
       AURETONE_ADMIN_PASSWORD: ""
-      # Preferred metadata language regardless of which region account downloads the audio
+      # 元数据语言偏好（与下载所用 Apple Music 账号地区解耦）
       AURETONE_METADATA_LANG: "zh-Hans-CN"
-      # flac (default, universal lossless/Hi-Res) or alac (zero-transcode Apple M4A)
+      # flac（默认，通用 24-bit Hi-Res / 无损）或 alac（零转码苹果 M4A 原盘）
       AURETONE_OUTPUT_FORMAT: "flac"
       AURETONE_HIRO_BIN: "hiro"
     volumes:

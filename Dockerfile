@@ -1,5 +1,8 @@
 FROM python:3.12-slim
 
+LABEL org.opencontainers.image.source="https://github.com/anlostyle/auretone" \
+      org.opencontainers.image.description="Auretone — Self-hosted multi-region Apple Music lossless music server"
+
 ARG HIRO_REF=66683851702b6b3660b2b15ea63a2a1fa48b213a
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

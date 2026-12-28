@@ -26,10 +26,32 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/pytest -v
 ```
 
-## Docker 部署（群晖 NAS / Linux）
+## Docker 一键部署（群晖 NAS / 飞牛 / Linux，支持 amd64 & arm64）
 
-复制 [docker-compose.example.yml](docker-compose.example.yml) 为 `docker-compose.yml`，配置好你的 `/music` 挂载目录与可选环境变量后启动：
+无需克隆仓库或本地构建，直接拉取 GHCR 预构建双架构镜像 **`ghcr.io/anlostyle/auretone:latest`**（参考 [docker-compose.example.yml](docker-compose.example.yml)）：
+
+```yaml
+services:
+  auretone:
+    image: ghcr.io/anlostyle/auretone:latest
+    container_name: auretone
+    restart: unless-stopped
+    ports:
+      - "8780:8780"
+    environment:
+      TZ: "Asia/Shanghai"
+      AURETONE_METADATA_LANG: "zh-Hans-CN"
+      AURETONE_OUTPUT_FORMAT: "flac"
+    volumes:
+      - ./data:/data
+      - /path/to/your/music:/music
+```
+
+保存为 `docker-compose.yml` 后启动：
 
 ```bash
-docker compose up -d --build
+docker compose up -d
+# 浏览器打开 http://<你的设备IP>:8780/ 首次初始化管理员即可使用
 ```
+
+> 如需从源码自行构建镜像，克隆本仓库后运行 `docker compose up -d --build` 即可。
