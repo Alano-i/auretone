@@ -159,3 +159,67 @@ def test_read_only_api_token_rbac_and_revocation(tmp_path: Path) -> None:
         assert admin_cli.delete(f"/api/api-tokens/{tok_id}").status_code == 200
         assert bot_cli.get("/api/jobs", headers=hdrs).status_code == 401
 
+
+def test_library_write_api_token_and_legacy_schema_migration(tmp_path: Path) -> None:
+    import sqlite3
+
+    # Pre-seed a v0.1.4 SQLite DB whose api_tokens CHECK constraint only allows 'read_only'
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db_file = data_dir / "auretone.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.executescript(
+        """
+        CREATE TABLE users (
+            id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            display_name TEXT NOT NULL DEFAULT '', password_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'member', is_active INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE api_tokens (
+            id TEXT PRIMARY KEY, label TEXT NOT NULL, token_prefix TEXT NOT NULL,
+            token_hash TEXT NOT NULL UNIQUE,
+            scope TEXT NOT NULL DEFAULT 'read_only' CHECK (scope IN ('read_only')),
+            created_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            last_used_at INTEGER NOT NULL DEFAULT 0, revoked_at INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+        """
+    )
+    conn.close()
+
+    cfg = AuretoneConfig(
+        data_dir=data_dir,
+        music_dir=tmp_path / "music",
+        admin_user="admin",
+        admin_password="admin-password",
+        start_worker=False,
+    )
+    app = create_app(cfg)
+    with TestClient(app) as admin_cli, TestClient(app) as bot_cli:
+        assert admin_cli.post("/api/auth/login", json={"username": "admin", "password": "admin-password"}).status_code == 200
+
+        # Creating a library_write token succeeds after automatic schema migration!
+        created = admin_cli.post("/api/api-tokens", json={"label": "音乐管家建库", "scope": "library_write"})
+        assert created.status_code == 200, created.text
+        raw_rw = created.json()["raw_token"]
+        assert raw_rw.startswith("at_rw_")
+        hdrs = {"Authorization": f"Bearer {raw_rw}"}
+
+        # Allowed: read observability + library scan + download enqueue + clear finished jobs
+        assert bot_cli.get("/api/jobs/summary", headers=hdrs).status_code == 200
+        assert bot_cli.post("/api/library/scan", headers=hdrs).status_code == 200
+        enq = bot_cli.post("/api/jobs/download", json={"items": [{"title": "七里香", "artist": "周杰伦"}]}, headers=hdrs)
+        assert enq.status_code == 200 and enq.json()["queued"] == 1
+        assert bot_cli.delete("/api/jobs/finished", headers=hdrs).status_code == 200
+
+        # Strictly forbidden (403): users, api-tokens, account pool mutations, global settings, self credential changes
+        assert bot_cli.get("/api/users", headers=hdrs).status_code == 403
+        assert bot_cli.post("/api/users", json={"username": "x", "password": "password123"}, headers=hdrs).status_code == 403
+        assert bot_cli.get("/api/api-tokens", headers=hdrs).status_code == 403
+        assert bot_cli.post("/api/api-tokens", json={"label": "escalate", "scope": "library_write"}, headers=hdrs).status_code == 403
+        assert bot_cli.post("/api/accounts", json={"label": "hijack"}, headers=hdrs).status_code == 403
+        assert bot_cli.patch("/api/settings", json={"output_format": "alac"}, headers=hdrs).status_code == 403
+        assert bot_cli.patch("/api/auth/me", json={"display_name": "hacked"}, headers=hdrs).status_code == 403
+
+

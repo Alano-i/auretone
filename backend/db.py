@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     label TEXT NOT NULL,
     token_prefix TEXT NOT NULL,
     token_hash TEXT NOT NULL UNIQUE,
-    scope TEXT NOT NULL DEFAULT 'read_only' CHECK (scope IN ('read_only')),
+    scope TEXT NOT NULL DEFAULT 'read_only' CHECK (scope IN ('read_only', 'library_write')),
     created_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     last_used_at INTEGER NOT NULL DEFAULT 0,
     revoked_at INTEGER NOT NULL DEFAULT 0,
@@ -213,6 +213,33 @@ class Database:
     def init_schema(self) -> None:
         with self.write() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Upgrade legacy v0.1.4 api_tokens CHECK constraint so 'library_write' scope is allowed.
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'api_tokens'"
+            ).fetchone()
+            if row and row["sql"] and "'library_write'" not in row["sql"]:
+                conn.executescript(
+                    """
+                    CREATE TABLE api_tokens_v2 (
+                        id TEXT PRIMARY KEY,
+                        label TEXT NOT NULL,
+                        token_prefix TEXT NOT NULL,
+                        token_hash TEXT NOT NULL UNIQUE,
+                        scope TEXT NOT NULL DEFAULT 'read_only' CHECK (scope IN ('read_only', 'library_write')),
+                        created_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        last_used_at INTEGER NOT NULL DEFAULT 0,
+                        revoked_at INTEGER NOT NULL DEFAULT 0,
+                        created_at INTEGER NOT NULL
+                    );
+                    INSERT INTO api_tokens_v2
+                        (id, label, token_prefix, token_hash, scope, created_by_user_id, last_used_at, revoked_at, created_at)
+                    SELECT id, label, token_prefix, token_hash, scope, created_by_user_id, last_used_at, revoked_at, created_at
+                    FROM api_tokens;
+                    DROP TABLE api_tokens;
+                    ALTER TABLE api_tokens_v2 RENAME TO api_tokens;
+                    CREATE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens(token_hash);
+                    """
+                )
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:

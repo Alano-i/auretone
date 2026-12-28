@@ -125,6 +125,7 @@ class ParseUrlRequest(BaseModel):
 
 class CreateApiTokenRequest(BaseModel):
     label: str
+    scope: str = "read_only"
 
 
 # ---------------------------------------------------------------------------
@@ -234,8 +235,8 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             tok = auth_hdr[7:].strip()
             principal = rt.auth.authenticate_api_token(tok)
             if principal:
-                # Hard guardrail: read_only API tokens are strictly restricted to GET/HEAD requests.
-                if request.method.upper() not in ("GET", "HEAD"):
+                # Hard guardrail: read_only API tokens (at_ro_) are strictly restricted to GET/HEAD requests.
+                if principal.get("scope") == "read_only" and request.method.upper() not in ("GET", "HEAD"):
                     raise AuthError("forbidden", "只读 API 令牌（at_ro_）禁止执行任何写入或变更操作", 403)
                 return principal
         return None
@@ -246,14 +247,21 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         return user
 
     def require_admin(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+        """Human admin session ONLY (never API tokens): users, tokens, accounts mutation, global settings."""
         if user.get("role") != "admin" or user.get("is_api_token"):
-            raise AuthError("forbidden", "仅管理员可执行此操作", 403)
+            raise AuthError("forbidden", "仅管理员会话可执行此敏感操作（API 令牌无权访问）", 403)
         return user
 
     def require_observer(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
-        """Allow admin sessions OR read_only API tokens (at_ro_) on GET observability routes."""
-        if user.get("role") not in ("admin", "read_only"):
-            raise AuthError("forbidden", "仅管理员或只读巡检令牌可访问此接口", 403)
+        """Allow admin sessions OR at_ro_ / at_rw_ API tokens on GET observability routes."""
+        if user.get("role") not in ("admin", "read_only", "library_write"):
+            raise AuthError("forbidden", "仅管理员或巡检/建库令牌可访问此接口", 403)
+        return user
+
+    def require_library_writer(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+        """Allow admin sessions OR at_rw_ (library_write) API tokens for downloads, subscriptions, and scans."""
+        if user.get("role") not in ("admin", "library_write"):
+            raise AuthError("forbidden", "需要管理员会话或受控建库读写令牌（at_rw_）", 403)
         return user
 
     # ---- Health & Auth ---------------------------------------------------
@@ -307,6 +315,8 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         request: Request,
         user: dict[str, Any] = Depends(require_user),
     ) -> dict[str, Any]:
+        if user.get("is_api_token"):
+            raise AuthError("forbidden", "API 令牌不能修改用户凭据", 403)
         updated = rt.auth.update_self(
             user["id"],
             current_password=req.current_password,
@@ -356,7 +366,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
 
     @app.post("/api/api-tokens")
     def create_api_token(req: CreateApiTokenRequest, admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
-        meta, raw_token = rt.auth.create_read_only_token(req.label, created_by_user_id=admin["id"])
+        meta, raw_token = rt.auth.create_api_token(req.label, created_by_user_id=admin["id"], scope=req.scope)
         return {"ok": True, "token": meta, "raw_token": raw_token}
 
     @app.delete("/api/api-tokens/{token_id}")
@@ -390,7 +400,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         }
 
     @app.post("/api/library/scan")
-    def library_scan(_admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    def library_scan(_writer: dict[str, Any] = Depends(require_library_writer)) -> dict[str, Any]:
         summary = rt.scanner.scan()
         return {"ok": True, "scan": summary}
 
@@ -690,7 +700,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         type: str = Query(default="songs"),
         storefront: str = Query(default=""),
         limit: int = Query(default=15, ge=1, le=25),
-        _admin: dict[str, Any] = Depends(require_admin),
+        _obs: dict[str, Any] = Depends(require_observer),
     ) -> dict[str, Any]:
         sf = (storefront or rt.pool.default_storefront()).upper()
         lang = str(rt.queue.current_settings().get("metadata_lang") or rt.cfg.default_metadata_lang)
@@ -711,19 +721,19 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     @app.post("/api/jobs/download")
     def enqueue_downloads(
         req: EnqueueDownloadRequest,
-        admin: dict[str, Any] = Depends(require_admin),
+        writer: dict[str, Any] = Depends(require_library_writer),
     ) -> dict[str, Any]:
-        res = rt.queue.enqueue_batch(req.items, user_id=admin["id"], priority=req.priority)
+        res = rt.queue.enqueue_batch(req.items, user_id=writer["id"], priority=req.priority)
         return {"ok": True, **res}
 
     @app.post("/api/jobs/{job_id}/retry")
-    def retry_job(job_id: str, _admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    def retry_job(job_id: str, _writer: dict[str, Any] = Depends(require_library_writer)) -> dict[str, Any]:
         if not rt.queue.retry_job(job_id):
             raise HTTPException(status_code=404, detail="任务不存在或不可重试")
         return {"ok": True, "job_id": job_id}
 
     @app.post("/api/jobs/{job_id}/cancel")
-    def cancel_job(job_id: str, _admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    def cancel_job(job_id: str, _writer: dict[str, Any] = Depends(require_library_writer)) -> dict[str, Any]:
         if not rt.queue.cancel_job(job_id):
             raise HTTPException(status_code=404, detail="任务不存在或无法取消")
         return {"ok": True, "job_id": job_id}
@@ -744,15 +754,15 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         }
 
     @app.delete("/api/jobs/finished")
-    def clear_finished_jobs(_admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    def clear_finished_jobs(_writer: dict[str, Any] = Depends(require_library_writer)) -> dict[str, Any]:
         with rt.db.write() as conn:
             removed = conn.execute("DELETE FROM jobs WHERE status IN ('succeeded', 'cancelled')").rowcount
         return {"ok": True, "removed": int(removed)}
 
-    # ---- Apple Music URL Parser & Artist Subscriptions (Admin) -----------
+    # ---- Apple Music URL Parser & Artist Subscriptions -------------------
 
     @app.post("/api/apple/parse-url")
-    def parse_apple_url(req: ParseUrlRequest, _admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    def parse_apple_url(req: ParseUrlRequest, _writer: dict[str, Any] = Depends(require_library_writer)) -> dict[str, Any]:
         return {"ok": True, **rt.subs.parse_url(req.url)}
 
     @app.get("/api/subscriptions")
@@ -760,7 +770,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         return {"ok": True, "items": rt.subs.list_subscriptions()}
 
     @app.post("/api/subscriptions")
-    def add_subscription(req: AddSubscriptionRequest, _admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    def add_subscription(req: AddSubscriptionRequest, _writer: dict[str, Any] = Depends(require_library_writer)) -> dict[str, Any]:
         res = rt.subs.add_subscription(
             req.artist_id,
             name=req.name,
@@ -776,7 +786,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     def update_subscription(
         artist_id: str,
         req: UpdateSubscriptionRequest,
-        _admin: dict[str, Any] = Depends(require_admin),
+        _writer: dict[str, Any] = Depends(require_library_writer),
     ) -> dict[str, Any]:
         updated = rt.subs.update_subscription(
             artist_id,
@@ -789,7 +799,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         return {"ok": True, "subscription": updated}
 
     @app.delete("/api/subscriptions/{artist_id}")
-    def delete_subscription(artist_id: str, _admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    def delete_subscription(artist_id: str, _writer: dict[str, Any] = Depends(require_library_writer)) -> dict[str, Any]:
         rt.subs.remove_subscription(artist_id)
         return {"ok": True, "removed": artist_id}
 
@@ -797,7 +807,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     def sync_subscription(
         artist_id: str,
         force: bool = Query(default=False),
-        _admin: dict[str, Any] = Depends(require_admin),
+        _writer: dict[str, Any] = Depends(require_library_writer),
     ) -> dict[str, Any]:
         return {"ok": True, "subscription": rt.subs.sync_subscription(artist_id, force=force)}
 
@@ -811,12 +821,12 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         return {"ok": True, "items": rt.subs.list_items(artist_id, state=state, limit=limit)}
 
     @app.post("/api/subscriptions/{artist_id}/enqueue")
-    def enqueue_subscription(artist_id: str, admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
-        return {"ok": True, **rt.subs.enqueue_pending(artist_id=artist_id, user_id=admin["id"])}
+    def enqueue_subscription(artist_id: str, writer: dict[str, Any] = Depends(require_library_writer)) -> dict[str, Any]:
+        return {"ok": True, **rt.subs.enqueue_pending(artist_id=artist_id, user_id=writer["id"])}
 
     @app.post("/api/subscriptions/enqueue-all")
-    def enqueue_all_subscriptions(admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
-        return {"ok": True, **rt.subs.enqueue_pending(artist_id=None, user_id=admin["id"])}
+    def enqueue_all_subscriptions(writer: dict[str, Any] = Depends(require_library_writer)) -> dict[str, Any]:
+        return {"ok": True, **rt.subs.enqueue_pending(artist_id=None, user_id=writer["id"])}
 
     # ---- Per-User Favorites & Play History (Multi-User Isolated) ---------
 

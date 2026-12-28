@@ -19,6 +19,8 @@ MIN_PASSWORD_LEN = 6
 MAX_PASSWORD_LEN = 128
 SESSION_COOKIE_NAME = "auretone_session"
 RO_TOKEN_PREFIX = "at_ro_"
+RW_TOKEN_PREFIX = "at_rw_"
+VALID_TOKEN_SCOPES = {"read_only", "library_write"}
 
 
 class AuthError(Exception):
@@ -335,11 +337,21 @@ class AuthService:
             "created_at": int(row["created_at"]),
         }
 
-    def create_read_only_token(self, label: str, *, created_by_user_id: str) -> tuple[dict[str, Any], str]:
+    def create_api_token(
+        self,
+        label: str,
+        *,
+        created_by_user_id: str,
+        scope: str = "read_only",
+    ) -> tuple[dict[str, Any], str]:
         clean_label = (label or "").strip()[:80]
         if not clean_label:
-            raise AuthError("invalid_label", "请填写令牌用途说明（例如：音乐管家只读巡检）", 400)
-        raw_token = RO_TOKEN_PREFIX + secrets.token_urlsafe(32)
+            raise AuthError("invalid_label", "请填写令牌用途说明（例如：音乐管家建库令牌）", 400)
+        clean_scope = (scope or "read_only").strip().lower()
+        if clean_scope not in VALID_TOKEN_SCOPES:
+            raise AuthError("invalid_scope", "令牌权限仅支持 read_only 或 library_write", 400)
+        prefix = RW_TOKEN_PREFIX if clean_scope == "library_write" else RO_TOKEN_PREFIX
+        raw_token = prefix + secrets.token_urlsafe(32)
         tok_hash = hash_session_token(raw_token)
         tok_prefix = raw_token[:12] + "…"
         tid = f"tok_{uuid.uuid4().hex[:14]}"
@@ -348,12 +360,15 @@ class AuthService:
             conn.execute(
                 """
                 INSERT INTO api_tokens (id, label, token_prefix, token_hash, scope, created_by_user_id, last_used_at, revoked_at, created_at)
-                VALUES (?, ?, ?, ?, 'read_only', ?, 0, 0, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)
                 """,
-                (tid, clean_label, tok_prefix, tok_hash, created_by_user_id, now),
+                (tid, clean_label, tok_prefix, tok_hash, clean_scope, created_by_user_id, now),
             )
             row = conn.execute("SELECT * FROM api_tokens WHERE id = ?", (tid,)).fetchone()
         return self._public_api_token(row), raw_token
+
+    def create_read_only_token(self, label: str, *, created_by_user_id: str) -> tuple[dict[str, Any], str]:
+        return self.create_api_token(label, created_by_user_id=created_by_user_id, scope="read_only")
 
     def list_api_tokens(self) -> list[dict[str, Any]]:
         with self.db.read() as conn:
@@ -372,7 +387,7 @@ class AuthService:
 
     def authenticate_api_token(self, raw_token: str | None) -> dict[str, Any] | None:
         tok = (raw_token or "").strip()
-        if not tok or not tok.startswith(RO_TOKEN_PREFIX):
+        if not tok or not (tok.startswith(RO_TOKEN_PREFIX) or tok.startswith(RW_TOKEN_PREFIX)):
             return None
         tok_hash = hash_session_token(tok)
         with self.db.read() as conn:
@@ -389,12 +404,13 @@ class AuthService:
                     conn.execute("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (now, row["id"]))
             except Exception:
                 pass
+        scope = str(row["scope"] or "read_only")
         return {
             "id": f"tok:{row['id']}",
             "username": f"token:{row['label']}",
             "display_name": row["label"],
-            "role": "read_only",
-            "scope": row["scope"],
+            "role": "library_write" if scope == "library_write" else "read_only",
+            "scope": scope,
             "is_active": True,
             "is_api_token": True,
         }

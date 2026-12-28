@@ -2,7 +2,7 @@
  * Auretone Apple Music-style WebUI SPA controller.
  */
 
-import { AuretonePlayer, fmtDurationMs } from "/static/player.js?v=0.1.4";
+import { AuretonePlayer, fmtDurationMs } from "/static/player.js?v=0.1.5";
 
 const state = {
   user: null,
@@ -991,13 +991,17 @@ async function renderSettings(root) {
     </div>
 
     <div class="card">
-      <div class="card-head"><h3 class="card-title">只读 API 令牌（外部 Bot / 巡检接入 · ${(tokRes.tokens || []).filter((t) => !t.is_revoked).length} 有效）</h3></div>
+      <div class="card-head"><h3 class="card-title">外部 API 令牌（Bot 巡检 / 建库接入 · ${(tokRes.tokens || []).filter((t) => !t.is_revoked).length} 有效）</h3></div>
       <div class="callout info">
-        只读令牌（前缀 <span class="code-inline">at_ro_</span>）仅允许调用 <span class="code-inline">GET</span> 巡检接口（曲库统计、曲目、下载队列、歌手订阅、多区账号配额），服务端强制禁止任何写入/删除/改密操作。明文仅在签发时展示一次，请妥善保存至本机 <span class="code-inline">0600</span> 隔离文件。
+        支持两档最小权限令牌：<span class="code-inline">at_ro_</span>（只读巡检，仅限 GET）与 <span class="code-inline">at_rw_</span>（受控建库读写：可搜歌、订阅、入队下载、重试与扫盘，但永久禁止碰用户、令牌、多区账号池与全局设置）。明文仅签发瞬间展示一次。
       </div>
       <div class="toolbar">
-        <input type="text" id="newTokLabel" placeholder="令牌用途，例如 音乐管家只读巡检" style="flex:1;min-width:200px;" />
-        <button class="btn btn-primary" id="createTokBtn" type="button">+ 签发只读令牌</button>
+        <input type="text" id="newTokLabel" placeholder="令牌用途，例如 音乐管家建库令牌" style="flex:1;min-width:180px;" />
+        <select id="newTokScope" style="width:190px;">
+          <option value="read_only">只读巡检 (at_ro_)</option>
+          <option value="library_write">受控建库读写 (at_rw_)</option>
+        </select>
+        <button class="btn btn-primary" id="createTokBtn" type="button">+ 签发令牌</button>
       </div>
       <div id="newTokRevealBox" class="hidden"></div>
       <div id="tokListBox" style="display:flex;flex-direction:column;gap:8px;"></div>
@@ -1132,15 +1136,17 @@ async function renderSettings(root) {
   });
 
   $("createTokBtn").addEventListener("click", async () => {
-    const label = $("newTokLabel").value.trim() || "只读巡检令牌";
+    const scope = $("newTokScope").value || "read_only";
+    const label = $("newTokLabel").value.trim() || (scope === "library_write" ? "建库读写令牌" : "只读巡检令牌");
     try {
-      const res = await apiFetch("/api/api-tokens", { method: "POST", body: { label } });
+      const res = await apiFetch("/api/api-tokens", { method: "POST", body: { label, scope } });
       const raw = res.raw_token || "";
+      const scopeLabel = scope === "library_write" ? "受控建库读写 (at_rw_)" : "只读巡检 (at_ro_)";
       const box = $("newTokRevealBox");
       box.classList.remove("hidden");
       box.innerHTML = `
         <div class="callout info">
-          <div style="font-weight:650;margin-bottom:6px;">新签发的只读令牌（明文仅展示这一次，刷新后不可再查看）：</div>
+          <div style="font-weight:650;margin-bottom:6px;">新签发的 ${esc(scopeLabel)} 令牌（明文仅展示这一次，刷新后不可再查看）：</div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
             <span class="code-inline" style="word-break:break-all;padding:6px 10px;">${esc(raw)}</span>
             <button class="btn btn-sm btn-primary" id="copyRawTokBtn" type="button">复制令牌</button>
@@ -1148,9 +1154,9 @@ async function renderSettings(root) {
         </div>
       `;
       $("copyRawTokBtn").addEventListener("click", async () => {
-        try { await navigator.clipboard.writeText(raw); toast("已复制只读令牌到剪贴板", "ok"); } catch (_) { toast("请手动选中上方令牌复制", "warn"); }
+        try { await navigator.clipboard.writeText(raw); toast("已复制令牌到剪贴板", "ok"); } catch (_) { toast("请手动选中上方令牌复制", "warn"); }
       });
-      toast("只读令牌已签发", "ok");
+      toast("API 令牌已签发", "ok");
       // Refresh token list without clearing the one-time reveal box
       const refreshed = await apiFetch("/api/api-tokens");
       renderTokenList(refreshed.tokens || []);
@@ -1163,17 +1169,18 @@ async function renderSettings(root) {
     const tBox = $("tokListBox");
     tBox.innerHTML = "";
     if (!tokens.length) {
-      tBox.innerHTML = `<div class="empty-state">尚未签发只读 API 令牌。</div>`;
+      tBox.innerHTML = `<div class="empty-state">尚未签发外部 API 令牌。</div>`;
       return;
     }
     tokens.forEach((t) => {
       const row = document.createElement("div");
       row.className = "row-item";
+      const isRw = t.scope === "library_write";
       row.innerHTML = `
         <div class="row-item-main">
           <div class="row-item-title">
             ${esc(t.label)} <span class="code-inline">${esc(t.token_prefix)}</span>
-            <span class="pill ${t.is_revoked ? "danger" : "ok"}">${t.is_revoked ? "已吊销" : "只读有效"}</span>
+            <span class="pill ${t.is_revoked ? "danger" : (isRw ? "hires" : "ok")}">${t.is_revoked ? "已吊销" : (isRw ? "建库读写有效" : "只读有效")}</span>
           </div>
           <div class="row-item-sub">权限：${esc(t.scope)} · ${t.last_used_at ? `最近使用：${new Date(t.last_used_at * 1000).toLocaleString()}` : "尚未使用"}</div>
         </div>
