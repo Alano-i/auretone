@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import shutil
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -17,7 +18,14 @@ from backend.apple.account_pool import AccountPool
 from backend.apple.amp_client import AmpCatalogClient
 from backend.config import AuretoneConfig
 from backend.db import EMBEDDED_LYRICS_UNKNOWN, Database
-from backend.pipeline.audio import normalize_lyrics_text, prepare_cover_bytes, probe_audio_file, write_tags_and_cover
+from backend.pipeline.audio import (
+    atomic_write_tags_and_cover,
+    maybe_simplify_lyrics,
+    normalize_lyrics_text,
+    prepare_cover_bytes,
+    probe_audio_file,
+    simplify_chinese_lyrics,
+)
 from backend.pipeline.filters import (
     artist_matches,
     build_target_relpath,
@@ -148,6 +156,7 @@ class LibraryAuditService:
         self.amp = amp
         self.scanner = scanner
         self.queue = queue
+        self._simplify_lock = threading.Lock()
 
     def _load_all_tracks(self) -> list[dict[str, Any]]:
         with self.db.read() as conn:
@@ -606,8 +615,8 @@ class LibraryAuditService:
             "apple_song_id": row["apple_song_id"],
             "source_storefront": row["source_storefront"],
         }
-        # Write tags directly into source FLAC/M4A while preserving existing cover & lyrics
-        write_tags_and_cover(
+        # Atomically rewrite tags into source FLAC/M4A while preserving existing cover & lyrics
+        atomic_write_tags_and_cover(
             cur_path,
             meta=meta,
             cover_bytes=probed.get("cover_bytes") or None,
@@ -717,7 +726,14 @@ class LibraryAuditService:
         hits = [c for c in self.amp.search_songs(f"{tags['title']} {artist}", sf, lang, limit=8) if same_song(c)]
         return min(hits, key=rank) if hits else None
 
-    def _prepare_enrichment(self, row: dict[str, Any], sf: str, lang: str) -> dict[str, Any] | None:
+    def _prepare_enrichment(
+        self,
+        row: dict[str, Any],
+        sf: str,
+        lang: str,
+        *,
+        simplify_lyrics: bool = False,
+    ) -> dict[str, Any] | None:
         """Read a track's file and fetch what it lacks. Runs concurrently; nothing is written here."""
         path = resolve_music_file(self.cfg.music_dir, row["file_path"])
         if not path:
@@ -726,7 +742,10 @@ class LibraryAuditService:
         sidecar_lyrics = ""
         if not probed["has_embedded_lyrics"] and probed["has_lrc"]:
             sidecar = path.with_suffix(".lrc").read_text(encoding="utf-8", errors="replace")
-            sidecar_lyrics = normalize_lyrics_text(sidecar)
+            sidecar_lyrics = maybe_simplify_lyrics(
+                normalize_lyrics_text(sidecar),
+                enabled=simplify_lyrics,
+            )
         has_lyrics = probed["has_embedded_lyrics"] or bool(sidecar_lyrics)
         song, cover, lookup_failed = None, (b"", ""), False
         if _missing_fields({**probed, "has_embedded_lyrics": has_lyrics}):
@@ -779,7 +798,9 @@ class LibraryAuditService:
         if not clean_ids:
             raise AuditError("empty_selection", "请选择需要补齐元数据的曲目")
         sf = (storefront or self.pool.default_storefront() or "US").upper()
-        lang = str(self.queue.current_settings().get("metadata_lang") or self.cfg.default_metadata_lang)
+        cur_settings = self.queue.current_settings()
+        lang = str(cur_settings.get("metadata_lang") or self.cfg.default_metadata_lang)
+        simplify_lyrics = bool(cur_settings.get("simplify_lyrics", False))
         with self.db.read() as conn:
             found = conn.execute(f"SELECT * FROM tracks WHERE id IN ({','.join('?' * len(clean_ids))})", clean_ids).fetchall()
         by_id = {r["id"]: dict(r) for r in found}
@@ -794,7 +815,7 @@ class LibraryAuditService:
 
         def _prepare(row: dict[str, Any]) -> dict[str, Any] | Exception | None:
             try:
-                return self._prepare_enrichment(row, sf, lang)
+                return self._prepare_enrichment(row, sf, lang, simplify_lyrics=simplify_lyrics)
             except Exception as exc:  # one unreadable file must not abort the batch
                 return exc
 
@@ -816,7 +837,7 @@ class LibraryAuditService:
                     errors.append({"track_id": tid, "reason": f"暂不支持写入 {plan['path'].suffix} 标签，可改用洗版替换"})
                 else:
                     try:
-                        write_tags_and_cover(
+                        atomic_write_tags_and_cover(
                             plan["path"],
                             meta=tags,
                             cover_bytes=cover_bytes or None,  # without a new one, the existing cover stays untouched
@@ -855,3 +876,110 @@ class LibraryAuditService:
             "lookup_failed_ids": lookup_failed,
             "errors": errors,
         }
+
+    def simplify_library_lyrics(
+        self,
+        track_ids: list[str] | None = None,
+        *,
+        after_id: str = "",
+        max_writes: int = 80,
+    ) -> dict[str, Any]:
+        """Convert Traditional Chinese embedded (and sidecar .lrc) lyrics of existing tracks to Simplified Chinese atomically."""
+        if not self._simplify_lock.acquire(blocking=False):
+            raise AuditError("already_running", "存量歌词繁转简正在运行中，请稍候", 409)
+        try:
+            write_cap = max(1, min(500, int(max_writes or 80)))
+            clean_ids = list(dict.fromkeys(str(tid).strip() for tid in (track_ids or []) if str(tid).strip()))[:500]
+            with self.db.read() as conn:
+                if clean_ids:
+                    rows = [
+                        dict(r)
+                        for r in conn.execute(
+                            f"SELECT id, file_path, lrc_path FROM tracks WHERE id IN ({','.join('?' * len(clean_ids))}) ORDER BY id ASC",
+                            clean_ids,
+                        ).fetchall()
+                    ]
+                else:
+                    cursor = (after_id or "").strip()
+                    rows = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT id, file_path, lrc_path FROM tracks WHERE has_lyrics = 1 AND id > ? ORDER BY id ASC",
+                            (cursor,),
+                        ).fetchall()
+                    ]
+
+            scanned = 0
+            converted = 0
+            sidecars_converted = 0
+            unchanged = 0
+            errors: list[dict[str, str]] = []
+            has_more = False
+            next_after_id = ""
+
+            for idx, row in enumerate(rows):
+                tid = row["id"]
+                path = resolve_music_file(self.cfg.music_dir, row["file_path"])
+                if not path:
+                    continue
+                scanned += 1
+                try:
+                    probed = probe_audio_file(path, self.cfg.music_dir)
+                    orig_emb = str(probed.get("embedded_lyrics") or "")
+
+                    cand_rel = str(Path(row["file_path"]).with_suffix(".lrc"))
+                    sidecar = resolve_music_file(self.cfg.music_dir, row.get("lrc_path") or "") or resolve_music_file(
+                        self.cfg.music_dir, cand_rel
+                    )
+
+                    sidecar_changed = False
+                    orig_sidecar = ""
+                    if sidecar and sidecar.stat().st_size > 0:
+                        orig_sidecar = sidecar.read_text(encoding="utf-8", errors="replace")
+                        new_sidecar = simplify_chinese_lyrics(orig_sidecar)
+                        if new_sidecar != orig_sidecar:
+                            tmp_lrc = sidecar.parent / f".auretone.{uuid.uuid4().hex}.lrc.part"
+                            try:
+                                tmp_lrc.write_text(new_sidecar, encoding="utf-8")
+                                tmp_lrc.replace(sidecar)
+                            finally:
+                                if tmp_lrc.exists():
+                                    tmp_lrc.unlink(missing_ok=True)
+                            sidecar_changed = True
+                            sidecars_converted += 1
+
+                    source_for_emb = orig_emb if orig_emb.strip() else normalize_lyrics_text(orig_sidecar)
+                    new_emb = simplify_chinese_lyrics(source_for_emb) if source_for_emb.strip() else ""
+                    emb_changed = bool(new_emb and new_emb != orig_emb)
+
+                    if emb_changed:
+                        if path.suffix.lower() not in TAGGABLE_EXTENSIONS:
+                            errors.append({"track_id": tid, "reason": f"暂不支持写入 {path.suffix} 内嵌标签"})
+                            continue
+                        atomic_write_tags_and_cover(path, meta={}, lyrics_lrc=new_emb)
+                        self.scanner.index_single_file(path)
+                        converted += 1
+                    elif sidecar_changed:
+                        self.scanner.index_single_file(path)
+                        converted += 1
+                    else:
+                        unchanged += 1
+                except Exception as exc:  # noqa: BLE001
+                    errors.append({"track_id": tid, "reason": clean_one_line(exc, 200)})
+
+                if not clean_ids and converted >= write_cap and idx + 1 < len(rows):
+                    has_more = True
+                    next_after_id = tid
+                    break
+
+            return {
+                "scanned": scanned,
+                "converted": converted,
+                "sidecars_converted": sidecars_converted,
+                "unchanged": unchanged,
+                "errors": errors,
+                "has_more": has_more,
+                "next_after_id": next_after_id,
+            }
+        finally:
+            self._simplify_lock.release()

@@ -136,6 +136,7 @@ class SubmitTwoFactorRequest(BaseModel):
 class UpdateSettingsRequest(BaseModel):
     output_format: str | None = None
     metadata_lang: str | None = None
+    simplify_lyrics: bool | None = None
     write_lrc: bool | None = None
     concurrency: int | None = None
     throttle_min_secs: float | None = None
@@ -223,6 +224,12 @@ class AuditUpgradeRequest(BaseModel):
 
 class AuditTrashRequest(BaseModel):
     track_ids: list[str]
+
+
+class SimplifyLyricsRequest(BaseModel):
+    track_ids: list[str] = Field(default_factory=list, max_length=500)
+    after_id: str = Field(default="", max_length=64)
+    max_writes: int = Field(default=80, ge=1, le=500)
 
 
 class EditTrackRequest(BaseModel):
@@ -1005,6 +1012,18 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         res = rt.audit.enrich_tracks_metadata(req.track_ids, storefront=req.storefront)
         return {"ok": True, **res}
 
+    @app.post("/api/audit/simplify-lyrics")
+    def audit_simplify_lyrics(
+        req: SimplifyLyricsRequest,
+        _admin: dict[str, Any] = Depends(require_admin),
+    ) -> dict[str, Any]:
+        res = rt.audit.simplify_library_lyrics(
+            req.track_ids or None,
+            after_id=req.after_id,
+            max_writes=req.max_writes,
+        )
+        return {"ok": True, **res}
+
     @app.get("/api/library/tracks/{track_id}/lyrics")
     def library_track_lyrics(track_id: str, _user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
         with rt.db.read() as conn:
@@ -1237,6 +1256,8 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             rt.db.set_setting("output_format", fmt)
         if req.metadata_lang is not None and req.metadata_lang.strip():
             rt.db.set_setting("metadata_lang", req.metadata_lang.strip()[:32])
+        if req.simplify_lyrics is not None:
+            rt.db.set_setting("simplify_lyrics", bool(req.simplify_lyrics))
         if req.write_lrc is not None:
             rt.db.set_setting("write_lrc", bool(req.write_lrc))
         if req.concurrency is not None:

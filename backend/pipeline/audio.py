@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import Any
 from mutagen import File as MutagenFile
 from mutagen.flac import FLAC, Picture
 from mutagen.mp4 import MP4, MP4Cover
+from opencc import OpenCC
 from PIL import Image
 
 from backend.pipeline.filters import clean_one_line, compute_initial, normalize_artist_token, normalize_title
@@ -23,6 +25,13 @@ from backend.pipeline.filters import clean_one_line, compute_initial, normalize_
 AUDIO_EXTENSIONS = {".flac", ".m4a", ".mp4", ".mp3", ".wav", ".ogg", ".opus", ".aac"}
 LOSSLESS_CODECS = {"flac", "alac", "wav", "pcm", "aiff"}
 MAX_EMBEDDED_COVER_BYTES = 1_800_000  # Keep safely under FN-02 2 MiB ceiling
+_JA_KANA_RE = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f]")
+_KO_HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]")
+_ZH_FUNCTION_CHAR_RE = re.compile(r"[的了在是我你妳他她它不這这那們们着著過过把被讓让給给卻却與与於于嗎吗呢吧啊]")
+_LRC_STAMP_STRIP_RE = re.compile(r"\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]")
+_HK_VARIANT_TABLE = str.maketrans({"衞": "卫", "粧": "妆", "邨": "村", "滙": "汇", "峯": "峰", "羣": "群", "裏": "里", "線": "线", "麪": "面"})
+_OPENCC_LOCK = threading.Lock()
+_OPENCC_TW2S: OpenCC | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -109,6 +118,64 @@ def normalize_lyrics_text(raw: str) -> str:
     cleaned_lines = [line.rstrip() for line in text.splitlines()]
     joined = "\n".join(cleaned_lines).strip()
     return (joined + "\n") if joined else ""
+
+
+def _get_opencc_tw2s() -> OpenCC:
+    global _OPENCC_TW2S
+    if _OPENCC_TW2S is None:
+        with _OPENCC_LOCK:
+            if _OPENCC_TW2S is None:
+                _OPENCC_TW2S = OpenCC("tw2s")
+    return _OPENCC_TW2S
+
+
+def simplify_chinese_lyrics(raw: str) -> str:
+    """Convert Traditional Chinese lyrics to Simplified Chinese line-by-line while preserving LRC timestamps, line endings, and Japanese/Korean lyrics."""
+    if not raw or not raw.strip():
+        return raw
+
+    parts: list[tuple[str, str]] = []
+    content_lines = 0
+    kana_lines = 0
+    for full_line in raw.splitlines(keepends=True):
+        body = full_line.rstrip("\r\n")
+        ending = full_line[len(body) :]
+        parts.append((body, ending))
+        lyric_body = _LRC_STAMP_STRIP_RE.sub("", body).strip()
+        if lyric_body and not (lyric_body.startswith("[") and lyric_body.endswith("]")):
+            content_lines += 1
+            if _JA_KANA_RE.search(lyric_body):
+                kana_lines += 1
+
+    mostly_japanese = content_lines >= 3 and (kana_lines / content_lines) >= 0.55
+    converter = _get_opencc_tw2s()
+    out_chunks: list[str] = []
+    any_changed = False
+
+    for body, ending in parts:
+        if (
+            not body
+            or _JA_KANA_RE.search(body)
+            or _KO_HANGUL_RE.search(body)
+            or (mostly_japanese and not _ZH_FUNCTION_CHAR_RE.search(body))
+        ):
+            out_chunks.append(body + ending)
+            continue
+        had_rare_go = "\U00020bb6" in body
+        converted = converter.convert(body.translate(_HK_VARIANT_TABLE))
+        if not had_rare_go and "\U00020bb6" in converted:
+            converted = converted.replace("\U00020bb6", "嗰")
+        if converted != body:
+            any_changed = True
+        out_chunks.append(converted + ending)
+
+    return "".join(out_chunks) if any_changed else raw
+
+
+def maybe_simplify_lyrics(raw: str, *, enabled: bool = False) -> str:
+    if not raw or not enabled:
+        return raw
+    return simplify_chinese_lyrics(raw)
 
 
 # ---------------------------------------------------------------------------
@@ -350,6 +417,35 @@ def write_tags_and_cover(
     raise ValueError(f"暂不支持写入该音频格式标签：{ext}")
 
 
+def atomic_write_tags_and_cover(
+    audio_path: Path,
+    *,
+    meta: dict[str, Any],
+    cover_bytes: bytes | None = None,
+    cover_mime: str = "image/jpeg",
+    lyrics_lrc: str = "",
+) -> None:
+    """Atomically rewrite tags/cover/lyrics via a hidden same-directory temp copy so active readers or crashes never corrupt audio."""
+    ext = audio_path.suffix.lower()
+    tmp_audio = audio_path.parent / f".auretone.{uuid.uuid4().hex}{ext}"
+    try:
+        shutil.copy2(str(audio_path), str(tmp_audio))
+        write_tags_and_cover(
+            tmp_audio,
+            meta=meta,
+            cover_bytes=cover_bytes,
+            cover_mime=cover_mime,
+            lyrics_lrc=lyrics_lrc,
+        )
+        os.replace(str(tmp_audio), str(audio_path))
+    finally:
+        if tmp_audio.exists():
+            try:
+                tmp_audio.unlink()
+            except OSError:
+                pass
+
+
 # ---------------------------------------------------------------------------
 # Atomic FN-01 file installation
 # ---------------------------------------------------------------------------
@@ -537,9 +633,15 @@ def probe_audio_file(path: Path, music_root: Path) -> dict[str, Any]:
     else:
         quality_tier = "UNKNOWN"
 
+    music_root_resolved = music_root.resolve()
     sidecar_lrc = path.with_suffix(".lrc")
-    has_lrc = sidecar_lrc.is_file() and sidecar_lrc.stat().st_size > 0
-    lrc_rel = str(sidecar_lrc.resolve().relative_to(music_root.resolve())) if has_lrc else ""
+    resolved_lrc = sidecar_lrc.resolve() if sidecar_lrc.is_file() else None
+    has_lrc = bool(
+        resolved_lrc
+        and resolved_lrc.is_relative_to(music_root_resolved)
+        and resolved_lrc.stat().st_size > 0
+    )
+    lrc_rel = str(resolved_lrc.relative_to(music_root_resolved)) if (has_lrc and resolved_lrc) else ""
 
     norm_lyrics = normalize_lyrics_text(lyrics)
     has_embedded_lyrics = bool(norm_lyrics.strip())

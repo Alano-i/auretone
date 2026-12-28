@@ -19,7 +19,13 @@ from backend.apple.amp_client import AmpCatalogClient, parse_apple_music_url
 from backend.apple.hiro_runner import HiroDownloadResult, HiroError, HiroRunner
 from backend.config import AuretoneConfig
 from backend.db import Database
-from backend.pipeline.audio import atomic_install_track, prepare_cover_bytes, transcode_or_remux, write_tags_and_cover
+from backend.pipeline.audio import (
+    atomic_install_track,
+    maybe_simplify_lyrics,
+    prepare_cover_bytes,
+    transcode_or_remux,
+    write_tags_and_cover,
+)
 from backend.pipeline.filters import (
     build_target_relpath,
     clean_one_line,
@@ -267,6 +273,7 @@ class JobQueueWorker:
         return {
             "output_format": self.cfg.default_output_format,
             "metadata_lang": self.cfg.default_metadata_lang,
+            "simplify_lyrics": self.cfg.default_simplify_lyrics,
             "write_lrc": self.cfg.default_write_lrc,
             "concurrency": self.cfg.default_concurrency,
             "throttle_min_secs": self.cfg.default_throttle_min_secs,
@@ -650,6 +657,7 @@ class JobQueueWorker:
         if output_format not in ("flac", "alac"):
             output_format = "flac"
         metadata_lang = str(settings.get("metadata_lang") or self.cfg.default_metadata_lang)
+        simplify_lyrics = bool(settings.get("simplify_lyrics", False))
         write_lrc = bool(settings.get("write_lrc"))
 
         job_started = time.monotonic()
@@ -733,6 +741,12 @@ class JobQueueWorker:
 
             if dl_result is None or winning_acc is None:
                 raise RuntimeError(f"{last_error}（已尝试区服：{', '.join(tried_storefronts) or '无'}）")
+
+            if dl_result.lyrics_lrc:
+                dl_result.lyrics_lrc = maybe_simplify_lyrics(
+                    dl_result.lyrics_lrc,
+                    enabled=simplify_lyrics,
+                )
 
             fetched = True
             return FetchedSource(

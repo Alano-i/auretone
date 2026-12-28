@@ -51,6 +51,7 @@ class AuretoneConfig:
     default_metadata_lang: str = field(
         default_factory=lambda: (os.environ.get("AURETONE_METADATA_LANG") or "zh-Hans-CN").strip() or "zh-Hans-CN"
     )
+    default_simplify_lyrics: bool = field(default_factory=lambda: _env_bool("AURETONE_SIMPLIFY_LYRICS", False))
     default_write_lrc: bool = field(default_factory=lambda: _env_bool("AURETONE_WRITE_LRC", False))
     default_concurrency: int = field(default_factory=lambda: _env_int("AURETONE_CONCURRENCY", 3, 1, 4))
     default_throttle_min_secs: float = field(default_factory=lambda: _env_float("AURETONE_THROTTLE_MIN_SECS", 0.0, 0.0, 60.0))
