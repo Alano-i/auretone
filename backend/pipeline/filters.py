@@ -6,7 +6,41 @@ import re
 import unicodedata
 from pathlib import Path
 
-LIVE_WORDS = ("live", "演唱会", "演唱會", "concert", "巡演", "unplugged", "不插电", "不插電")
+# Latin letters (including accented) + combining diacritics for word boundaries.
+# Digits, punctuation, and CJK characters count as boundaries.
+_LATIN = r"a-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u1e00-\u1eff\u0300-\u036f"
+_LB = rf"(?<![{_LATIN}])"
+_RB = rf"(?![{_LATIN}])"
+
+LIVE_CJK_WORDS = ("演唱会", "演唱會", "巡演", "不插电", "不插電")
+# Whole-word Latin live markers (evaluated after NFKC + lowercase).
+# Known trade-off: "live" used as a verb in studio titles (e.g. "Long Live",
+# "Live Your Life") will still match and is intentionally kept as-is.
+LIVE_WORD_RE = re.compile(rf"{_LB}(?:live|concerts?|unplugged){_RB}")
+
+# Tour markers: require live/venue/region/year context around "tour" / "ツアー"
+# so studio titles like "Tour", "Tour de France", "Grand Tour", "Tourist",
+# "Detour", "Contour", and "Tourniquet" are not skipped.
+_TOUR = rf"(?:{_LB}tour{_RB}|ツアー)"
+_YEAR = r"(?<!\d)(?:19|20)\d{2}(?!\d)"
+_TOUR_PREFIX = (
+    rf"(?:{_LB}(?:world|dome|arena|stadium|hall|asia|asian|japan|korea|china|taiwan|"
+    rf"national|global|live|concert|budokan|theater|theatre){_RB}[\s・\-/]*"
+    r"|(?:ワールド|ドーム|アリーナ|スタジアム|ホール|アジア|ジャパン|日本|全国|ライブ|ライヴ|コンサート|単独)[\s・\-/]*)"
+)
+_TOUR_SUFFIX_CTX = (
+    rf"(?:{_LB}in{_RB}(?:\s+\S|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af])"
+    rf"|{_LB}(?:final|encore|dome|arena|stadium|hall|budokan|"
+    rf"seoul|tokyo|osaka|japan|asia|taipei){_RB}"
+    r"|@\s*\S|ファイナル|アンコール|ドーム|アリーナ|スタジアム|ホール|武道館|東京|大阪|日本|台北)"
+)
+TOUR_LIVE_RE = re.compile(
+    rf"{_TOUR_PREFIX}{_TOUR}"
+    rf"|{_TOUR}[\s:\-–—/~〜()\[\]'\"「」『』]*{_YEAR}(?!\s*(?:remaster|reissue))"
+    rf"|{_YEAR}.*?{_TOUR}"
+    rf"|{_TOUR}.*?{_TOUR_SUFFIX_CTX}"
+)
+
 NON_STUDIO_WORDS = (
     "伴奏",
     "instrumental",
@@ -21,7 +55,7 @@ NON_STUDIO_WORDS = (
     "demo",
     "翻唱",
 )
-KALA_RE = re.compile(r"(?<![a-z])kala(?![a-z])")
+KALA_RE = re.compile(rf"{_LB}kala{_RB}")
 REMIX_WORDS = ("remix", "dj版", "dj 版")
 SOUNDTRACK_WORDS = (
     "原声带",
@@ -89,8 +123,14 @@ def normalize_artist_token(raw: object) -> str:
 
 
 def is_non_studio(text: str) -> bool:
-    low = (text or "").lower()
-    return any(w in low for w in LIVE_WORDS) or any(w in low for w in NON_STUDIO_WORDS) or bool(KALA_RE.search(low))
+    low = normalize_title(text)
+    return (
+        any(w in low for w in LIVE_CJK_WORDS)
+        or bool(LIVE_WORD_RE.search(low))
+        or bool(TOUR_LIVE_RE.search(low))
+        or any(w in low for w in NON_STUDIO_WORDS)
+        or bool(KALA_RE.search(low))
+    )
 
 
 def is_remix(text: str) -> bool:
