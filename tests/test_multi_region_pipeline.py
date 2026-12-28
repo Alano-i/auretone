@@ -360,6 +360,8 @@ def test_multi_region_isrc_fallback_flac_and_alac_pipeline(tmp_path: Path, monke
 
 
 def test_filter_rules_precision() -> None:
+    from backend.pipeline.filters import sanitize_path_segment
+
     assert is_non_studio("轨迹 (Kala)") is True
     assert is_non_studio("Kalashnikov") is False
     assert is_soundtrack("不能说的秘密电影原声带") is True
@@ -367,6 +369,10 @@ def test_filter_rules_precision() -> None:
     assert is_soundtrack("Ghost Stories") is False
     assert artist_matches("周杰伦", "周杰伦 & 阿信") is True
     assert artist_matches("周杰伦", "เทิดศักดิ์ จันทร์ปาน") is False
+    assert sanitize_path_segment("Do You Ever Shine? - EP") == "Do You Ever Shine - EP"
+    assert sanitize_path_segment('"微光"') == "微光"
+    assert sanitize_path_segment("i/O") == "i O"
+    assert sanitize_path_segment("seen 11:23 pm") == "seen 11 23 pm"
 
 
 def test_auto_discover_existing_hiro_state_dirs(tmp_path: Path) -> None:

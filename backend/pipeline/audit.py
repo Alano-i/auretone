@@ -242,16 +242,38 @@ class LibraryAuditService:
                 )
 
             ext = Path(t["file_path"]).suffix or ".flac"
-            expected = str(
-                build_target_relpath(
-                    artist=t["artist"],
-                    album_artist=t["album_artist"] or t["artist"],
-                    album=t["album"],
-                    title=t["title"],
-                    ext=ext,
-                )
+            expected_path = build_target_relpath(
+                artist=t["artist"],
+                album_artist=t["album_artist"] or t["artist"],
+                album=t["album"],
+                title=t["title"],
+                ext=ext,
             )
-            if expected != t["file_path"]:
+            cur_parts = Path(t["file_path"]).parts
+            exp_parts = expected_path.parts
+            # If our minimal GB2312 table falls back to '#' for a rare CJK char (e.g. 喆) while disk already has A-Z, respect disk initial.
+            if (
+                len(cur_parts) == 4
+                and len(exp_parts) == 4
+                and exp_parts[0] == "#"
+                and len(cur_parts[0]) == 1
+                and cur_parts[0].isalpha()
+            ):
+                expected_path = Path(cur_parts[0]) / exp_parts[1] / exp_parts[2] / exp_parts[3]
+            expected = str(expected_path)
+            # Ignore trivial whitespace-before-paren or long-filename truncation noise
+            norm_cur = re.sub(r"\s+", " ", t["file_path"]).replace(" )", ")").strip()
+            norm_exp = re.sub(r"\s+", " ", expected).replace(" )", ")").strip()
+            same_short = (
+                len(cur_parts) == 4
+                and len(exp_parts) == 4
+                and cur_parts[0] == exp_parts[0]
+                and (cur_parts[1][:60] == exp_parts[1][:60])
+                and (cur_parts[2][:60] == exp_parts[2][:60])
+                and (cur_parts[3][:60] == exp_parts[3][:60])
+                and (len(cur_parts[1]) > 75 or len(cur_parts[2]) > 75 or len(cur_parts[3]) > 100)
+            )
+            if norm_exp != norm_cur and not same_short:
                 path_mismatches.append(
                     {
                         "id": t["id"],

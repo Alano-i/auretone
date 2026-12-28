@@ -41,7 +41,8 @@ SOUNDTRACK_WORDS = (
 )
 OST_RE = re.compile(r"(?<![a-z])ost(?![a-z])")
 ARTIST_NORM_RE = re.compile(r"[\s·•・\-\u3000()（）\[\]【】'\"`]+")
-FILENAME_BAD_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
+FILENAME_STRIP_RE = re.compile(r'[?*"<>|\x00-\x1f]+')
+FILENAME_SPACE_RE = re.compile(r'[\\/:]+')
 CJK_RE = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 
 # Minimal GB2312 pinyin initial boundaries for fast CJK A-Z directory bucketing (no external dependency).
@@ -99,11 +100,13 @@ def artist_matches(sub_name: str, track_artist: str) -> bool:
 
 
 def sanitize_path_segment(raw: object, fallback: str = "Unknown", max_chars: int = 120) -> str:
-    text = clean_one_line(raw, max_chars)
-    text = FILENAME_BAD_RE.sub("_", text).strip(" .")
+    text = clean_one_line(raw, max_chars * 2)
+    text = FILENAME_STRIP_RE.sub("", text)
+    text = FILENAME_SPACE_RE.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip(" .")
     if text in ("", ".", ".."):
         return fallback
-    return text[:max_chars]
+    return text[:max_chars].strip(" .") or fallback
 
 
 def compute_initial(name: str) -> str:
