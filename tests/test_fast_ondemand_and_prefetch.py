@@ -769,12 +769,13 @@ def test_open_album_prepares_only_first_song_subsonic_and_webui(fast: Env) -> No
     settled(fast)
     assert len(fast.downloads) == 1
 
-    # WebUI opening an online album detail via /api/me/play-context also prepares only track 1.
+    # WebUI opening an online album detail via /api/me/play-context (with explicit prepare_first=True) prepares only track 1.
     body = {
         "kind": "album",
         "key": "US-602",
         "album_id": "602",
         "storefront": "US",
+        "prepare_first": True,
         "songs": [{"id": f"am-song-{i}"} for i in ("60201", "60202", "60203")],
     }
     assert fast.web(ADMIN).post("/api/me/play-context", json=body).status_code == 200
@@ -782,14 +783,26 @@ def test_open_album_prepares_only_first_song_subsonic_and_webui(fast: Env) -> No
     assert songs_of(jobs(fast, "album_open")) == ["60101", "60201"]
     assert len(fast.downloads) == 2
 
-    # Explicit prepare_first=False (used when WebUI clicks play on another song) does not trigger track 1.
-    body2 = {
+    # Omitting prepare_first (e.g. stale cached WebUI sending play-context on play) defaults to False and does not prepare track 1.
+    legacy_body = {
         "kind": "album",
         "key": "US-603",
         "album_id": "603",
         "storefront": "US",
-        "prepare_first": False,
         "songs": [{"id": f"am-song-{i}"} for i in ("60301", "60302")],
+    }
+    assert fast.web(ADMIN).post("/api/me/play-context", json=legacy_body).status_code == 200
+    settled(fast)
+    assert songs_of(jobs(fast, "album_open")) == ["60101", "60201"]
+
+    # Explicit prepare_first=False (used when WebUI clicks play on another song) also does not trigger track 1.
+    body2 = {
+        "kind": "album",
+        "key": "US-604",
+        "album_id": "604",
+        "storefront": "US",
+        "prepare_first": False,
+        "songs": [{"id": f"am-song-{i}"} for i in ("60401", "60402")],
     }
     assert fast.web(ADMIN).post("/api/me/play-context", json=body2).status_code == 200
     settled(fast)
@@ -910,7 +923,14 @@ def test_open_album_guards(fast: Env, reason: str) -> None:
         open_album(fast, "601", who="family")
     elif reason == "api_token":
         _, raw_rw = fast.rt.auth.create_api_token("bot-rw", created_by_user_id=fast.user("admin")["id"], scope="library_write")
-        body = {"kind": "album", "key": "US-601", "album_id": "601", "storefront": "US", "songs": [{"id": "am-song-60101"}]}
+        body = {
+            "kind": "album",
+            "key": "US-601",
+            "album_id": "601",
+            "storefront": "US",
+            "prepare_first": True,
+            "songs": [{"id": "am-song-60101"}],
+        }
         resp = fast.client.post("/api/me/play-context", json=body, headers={"Authorization": f"Bearer {raw_rw}"})
         assert resp.status_code == 200
     elif reason == "head":
@@ -971,7 +991,14 @@ def test_open_album_failure_does_not_retry_on_repeated_opens(fast: Env, monkeypa
     # Repeatedly opening the same album (via Subsonic and WebUI) must NOT retry.
     for _ in range(4):
         open_album(fast, "601")
-    body = {"kind": "album", "key": "US-601", "album_id": "601", "storefront": "US", "songs": [{"id": "am-song-60101"}]}
+    body = {
+        "kind": "album",
+        "key": "US-601",
+        "album_id": "601",
+        "storefront": "US",
+        "prepare_first": True,
+        "songs": [{"id": "am-song-60101"}],
+    }
     assert fast.web(ADMIN).post("/api/me/play-context", json=body).status_code == 200
     settled(fast)
     assert len(attempts) == 1
@@ -1300,3 +1327,90 @@ def test_delayed_play_timers_cancel_cleanly_on_stop(
     assert time.monotonic() - t0 < 2.0
     assert not fast.rt.ondemand._pending_streams
     assert not fast.rt.ondemand._pending_completions
+
+
+@pytest.mark.parametrize("via", ["subsonic", "webui"])
+def test_switch_away_and_back_still_completes_a_without_re_prefetching(
+    fast: Env, monkeypatch: pytest.MonkeyPatch, via: str
+) -> None:
+    """A -> B -> A within dwell: B is cancelled, A's album completes after staying on A, and A does not re-prefetch."""
+    monkeypatch.setattr(ondemand_module, "STREAM_CONFIRM_DELAY_SECS", 0.2)
+    monkeypatch.setattr(ondemand_module, "ALBUM_COMPLETE_DWELL_SECS", 0.35)
+    configure(fast, ondemand_prefetch_count=1, auto_complete_album_mode="all")
+
+    aid_a, aid_b = _add_albums(fast, 2, start=940)
+    # Give A a playlist context with an unowned track after A01 so we can observe prefetch calls.
+    prefetch_calls: list[str] = []
+    orig_prefetch = fast.rt.ondemand._prefetch_after
+
+    def counted_prefetch(user: dict[str, Any], ctx: Any, index: int) -> None:
+        prefetch_calls.append(ctx.song_ids[index])
+        orig_prefetch(user, ctx, index)
+
+    monkeypatch.setattr(fast.rt.ondemand, "_prefetch_after", counted_prefetch)
+    fast.rt.ondemand.contexts.remember(
+        fast.user("admin")["id"],
+        "album",
+        f"am-album-us-{aid_a}",
+        [{"id": f"am-song-{aid_a}01"}, {"id": f"am-song-{aid_a}02"}, {"id": f"am-song-{aid_a}03"}],
+        album_id=aid_a,
+        storefront="US",
+    )
+
+    web = fast.web(ADMIN)
+
+    def start_song(aid: str) -> None:
+        if via == "subsonic":
+            scrobble_now_playing(fast, f"{aid}01", client="Arpeggi")
+        else:
+            assert web.post(f"/api/apple/ondemand/{aid}01", params={"context": "album"}).status_code == 200
+
+    # Play A -> switch to B within dwell -> switch back to A and keep listening.
+    start_song(aid_a)
+    time.sleep(0.05)
+    start_song(aid_b)
+    time.sleep(0.05)
+    start_song(aid_a)
+
+    # Wait until dwell finishes on A.
+    until(lambda: len(jobs(fast, "album_autocomplete")) > 0, timeout=5.0)
+    settled(fast)
+
+    # Only A's album is completed; B's album was cancelled.
+    completed = songs_of(jobs(fast, "album_autocomplete"))
+    assert completed and all(s.startswith(aid_a) for s in completed)
+    # Returning to A did NOT trigger a second prefetch for A.
+    assert prefetch_calls == [f"am-song-{aid_a}01"]
+
+
+def test_repeated_same_song_report_does_not_reset_dwell_or_duplicate_completion(
+    fast: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ondemand_module, "STREAM_CONFIRM_DELAY_SECS", 0.2)
+    monkeypatch.setattr(ondemand_module, "ALBUM_COMPLETE_DWELL_SECS", 0.4)
+    configure(fast, ondemand_prefetch_count=0, auto_complete_album_mode="all")
+
+    aid = _add_albums(fast, 1, start=950)[0]
+    client_key = (fast.user("admin")["id"], "subsonic:arpeggi")
+
+    t0 = time.monotonic()
+    scrobble_now_playing(fast, f"{aid}01", client="Arpeggi")
+    fast.rt.ondemand._followups.submit(lambda: None).result(5)
+    first_timer = fast.rt.ondemand._pending_completions[client_key][1]
+
+    # Repeated reports for the same song every 0.1s must NOT reset or replace the dwell timer.
+    for _ in range(2):
+        time.sleep(0.1)
+        scrobble_now_playing(fast, f"{aid}01", client="Arpeggi")
+        fast.rt.ondemand._followups.submit(lambda: None).result(5)
+        assert fast.rt.ondemand._pending_completions[client_key][1] is first_timer
+
+    # Completion fires around the original 0.4s deadline (not pushed back to 0.6s+).
+    until(lambda: songs_of(jobs(fast, "album_autocomplete")) == [f"{aid}02", f"{aid}03"], timeout=5.0)
+    assert time.monotonic() - t0 < 0.65
+
+    # Reporting the same song again after completion must NOT enqueue duplicate completion jobs.
+    scrobble_now_playing(fast, f"{aid}01", client="Arpeggi")
+    time.sleep(0.45)
+    settled(fast)
+    assert songs_of(jobs(fast, "album_autocomplete")) == [f"{aid}02", f"{aid}03"]

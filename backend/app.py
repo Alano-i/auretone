@@ -160,7 +160,7 @@ class PlayContextRequest(BaseModel):
     songs: list[PlayContextSong] = Field(max_length=CONTEXT_SONGS)
     album_id: str = Field(default="", pattern="^[0-9]{0,20}$")
     storefront: str = Field(default="", max_length=16)
-    prepare_first: bool = True
+    prepare_first: bool = False
 
 
 class EnqueueDownloadRequest(BaseModel):

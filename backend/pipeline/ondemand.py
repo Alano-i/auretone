@@ -774,9 +774,7 @@ class OnDemandStreamService:
             if not context or context in CONTEXT_KINDS:
                 found = self.contexts.find(user["id"], aliases, kind=context)
             ctx, index = found or (None, 0)
-            if not self._plays.add((user["id"], song_key, ctx and ctx.key, context)):
-                return
-            if ctx:
+            if self._plays.add((user["id"], song_key, ctx and ctx.key, context)) and ctx:
                 self._prefetch_after(user, ctx, index)
             self._schedule_album_completion(
                 user, song, song_id, ctx, context or (ctx.kind if ctx else ""), client_key, song_key
