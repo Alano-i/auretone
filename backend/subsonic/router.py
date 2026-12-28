@@ -567,7 +567,12 @@ class SubsonicApi:
         id_ = params.require("id")
         virtual = SONG_ID_RE.match(id_)
         if virtual:
-            track, _fetched = await self.rt.ondemand.fetch_async(virtual.group(1), user=user)
+            if request.method == "HEAD":
+                track = await run_in_threadpool(self.lib.track, id_)
+                if not track:
+                    raise SubsonicError(ERR_NOT_FOUND, "该在线曲目尚未入库", http_status=404)
+            else:
+                track, _fetched = await self.rt.ondemand.fetch_async(virtual.group(1), user=user)
         else:
             track = await run_in_threadpool(self.lib.require_track, id_)
         path = resolve_music_file(self.rt.cfg.music_dir, track["file_path"])

@@ -239,6 +239,7 @@ class AuthService:
                     )
                 else:
                     conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+                conn.execute("DELETE FROM subsonic_credentials WHERE user_id = ?", (user_id,))
             updated = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         return _public_user(updated)
 
@@ -322,6 +323,7 @@ class AuthService:
             )
             if revoke_sessions:
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
+                conn.execute("DELETE FROM subsonic_credentials WHERE user_id = ?", (target_user_id,))
             updated = conn.execute("SELECT * FROM users WHERE id = ?", (target_user_id,)).fetchone()
         return _public_user(updated)
 

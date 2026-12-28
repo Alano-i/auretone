@@ -21,6 +21,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from backend import __version__
 from backend.app import create_app
 from backend.apple.amp_client import AmpHttpError
 from backend.config import AuretoneConfig
@@ -302,14 +303,14 @@ def test_client_credential_api_is_private(env: Env) -> None:
 def test_response_formats(env: Env) -> None:
     root = ET.fromstring(env.raw("ping.view", f="xml").text)
     assert root.tag == f"{NS}subsonic-response"
-    assert root.attrib == {"status": "ok", "version": "1.16.1", "type": "auretone", "serverVersion": "0.4.0", "openSubsonic": "true"}
+    assert root.attrib == {"status": "ok", "version": "1.16.1", "type": "auretone", "serverVersion": __version__, "openSubsonic": "true"}
 
     default = env.client.get("/rest/ping", params={"u": "admin", "p": "bad"})
     assert default.headers["content-type"].startswith("text/xml")
     assert ET.fromstring(default.text).find(f"{NS}error").attrib["code"] == "40"  # type: ignore[union-attr]
 
     body = env.call("ping")
-    assert body == {"status": "ok", "version": "1.16.1", "type": "auretone", "serverVersion": "0.4.0", "openSubsonic": True}
+    assert body == {"status": "ok", "version": "1.16.1", "type": "auretone", "serverVersion": __version__, "openSubsonic": True}
 
     jsonp = env.raw("ping", f="jsonp", callback="cb.x")
     assert jsonp.headers["content-type"].startswith("application/javascript")
@@ -768,3 +769,50 @@ def test_webui_uses_full_playback_instead_of_previews() -> None:
     for element in ("subServer", "subServerCopy", "subUser", "subUserCopy", "subPass", "subPassToggle", "subPassCopy", "subReset"):
         assert f'id="{element}"' in html and f'"{element}"' in app
     assert "OpenSubsonic / Arpeggi 客户端接入" in html
+
+
+# ---- Hardening (R1 review advisories) ---------------------------------------
+
+
+def test_password_change_and_reset_revoke_subsonic_credentials(env: Env) -> None:
+    member_user = env.user("family")
+    old_pass = env.rt.auth.get_or_create_subsonic_credential(member_user["id"])["password"]
+    assert env.rt.auth.authenticate_subsonic("family", password=old_pass) is not None
+
+    # Admin password reset invalidates existing Subsonic client password
+    env.rt.auth.update_user_admin(member_user["id"], reset_password="new-member-pass-1")
+    assert env.rt.auth.authenticate_subsonic("family", password=old_pass) is None
+
+    # Re-issuing creates a fresh password, and self password change invalidates it again
+    second_pass = env.rt.auth.get_or_create_subsonic_credential(member_user["id"])["password"]
+    assert second_pass != old_pass
+    assert env.rt.auth.authenticate_subsonic("family", password=second_pass) is not None
+    env.rt.auth.update_self(member_user["id"], current_password="new-member-pass-1", new_password="new-member-pass-2")
+    assert env.rt.auth.authenticate_subsonic("family", password=second_pass) is None
+
+
+def test_head_on_unowned_virtual_song_does_not_trigger_download(env: Env) -> None:
+    auth_params = {"u": "admin", "p": env.password("admin"), "v": "1.16.1", "c": "Arpeggi", "f": "json"}
+    resp = env.client.head("/rest/stream", params={**auth_params, "id": "am-song-9002"})
+    assert resp.status_code == 404
+    assert env.downloads == []
+
+    # Already-owned song (matched via ISRC/local library) still answers HEAD 200 without downloading
+    owned_head = env.client.head("/rest/stream", params={**auth_params, "id": "am-song-9001"})
+    assert owned_head.status_code == 200
+    assert env.downloads == []
+
+
+def test_fetch_async_fast_path_bypasses_download_executor(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("download executor should not be used for local hits or forbidden checks")
+
+    monkeypatch.setattr(env.rt.ondemand._executor, "submit", _boom)
+
+    # Local hit succeeds without touching _executor
+    local_resp = env.raw("stream", "admin", id="am-song-9001")
+    assert local_resp.status_code == 200 and local_resp.content.startswith(b"fLaC")
+
+    # Unauthorized member is rejected without touching _executor
+    assert env.error("stream", "family", id="am-song-9002") == 50
+    assert env.downloads == []

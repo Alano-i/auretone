@@ -158,8 +158,15 @@ class OnDemandStreamService:
         return self.fetch(adam_id, storefront=storefront, user=user, meta_hint=meta_hint)[0]
 
     async def fetch_async(self, adam_id: str, *, storefront: str = "", user: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-        """``fetch`` for async endpoints; waiting does not occupy a shared worker thread."""
-        call = self._executor.submit(self.fetch, adam_id, storefront=storefront, user=user)
+        """``fetch`` for async endpoints; local hits and permission checks bypass the download executor."""
+        clean_id, local, resolved_song = await asyncio.to_thread(
+            self._fast_check, adam_id, storefront=storefront, user=user
+        )
+        if local:
+            return local, False
+        call = self._executor.submit(
+            self._fetch_remote, clean_id, storefront=storefront, user=user, meta_hint=resolved_song
+        )
         return await asyncio.wrap_future(call)
 
     def fetch(
@@ -171,23 +178,50 @@ class OnDemandStreamService:
         meta_hint: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Return (track row, whether it had to be downloaded)."""
-        adam_id = str(adam_id or "").strip()
-        if not re.fullmatch(r"[0-9]{1,20}", adam_id):
-            raise OnDemandError("invalid_song_id", "无效的 Apple Music 曲目 ID", 400)
-        local = self.find_local({"apple_song_id": adam_id})
+        clean_id, local, resolved_song = self._fast_check(
+            adam_id, storefront=storefront, user=user, meta_hint=meta_hint
+        )
         if local:
             return local, False
+        return self._fetch_remote(clean_id, storefront=storefront, user=user, meta_hint=resolved_song)
 
+    def _fast_check(
+        self,
+        adam_id: str,
+        *,
+        storefront: str = "",
+        user: dict[str, Any],
+        meta_hint: dict[str, Any] | None = None,
+    ) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
+        clean_id = str(adam_id or "").strip()
+        if not re.fullmatch(r"[0-9]{1,20}", clean_id):
+            raise OnDemandError("invalid_song_id", "无效的 Apple Music 曲目 ID", 400)
+        local = self.find_local({"apple_song_id": clean_id})
+        if local:
+            return clean_id, local, None
+
+        try:
+            song = meta_hint or self.lookup_song(clean_id, storefront)
+        except OnDemandError:
+            if not self.is_allowed(user):
+                raise OnDemandError("ondemand_forbidden", FORBIDDEN_MESSAGE, 403)
+            raise
+
+        local = self.find_local(song)
+        if local:
+            return clean_id, local, song
         if not self.is_allowed(user):
-            # The song may still be in the library under another Apple ID; everything beyond that is off limits.
-            try:
-                local = self.find_local(meta_hint or self.lookup_song(adam_id, storefront))
-            except OnDemandError:
-                local = None
-            if local:
-                return local, False
             raise OnDemandError("ondemand_forbidden", FORBIDDEN_MESSAGE, 403)
+        return clean_id, None, song
 
+    def _fetch_remote(
+        self,
+        adam_id: str,
+        *,
+        storefront: str = "",
+        user: dict[str, Any],
+        meta_hint: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], bool]:
         # Longer than any single download can take, so waiting requests cannot hang forever.
         timeout = self.cfg.job_timeout_secs * 3 + 600
         try:
