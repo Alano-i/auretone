@@ -1306,20 +1306,20 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
                 sfs = rt.pool.subscription_storefronts()
                 sf = sfs[0]
                 items = []
-                first_err: Exception | None = None
+                primary_err: Exception | None = None
                 for region_sf in sfs:
                     try:
                         found = rt.amp.search_artists(q.strip(), region_sf, lang, limit)
                     except Exception as exc:
-                        if first_err is None:
-                            first_err = exc
+                        if region_sf == sfs[0]:
+                            primary_err = exc
                         continue
                     if found:
                         items = found
                         sf = region_sf
                         break
-                if not items and first_err is not None:
-                    raise first_err
+                if not items and primary_err is not None:  # a failing supplement region must not hide an empty result
+                    raise primary_err
         elif wanted == "playlists":
             items = rt.amp.search_playlists(q.strip(), sf, lang, limit)
         else:

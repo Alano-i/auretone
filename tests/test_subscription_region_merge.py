@@ -756,6 +756,14 @@ def test_enqueue_storefront_idempotent_sync_region_changes_shared_tracks_search_
             assert sr_us.json()["items"] == []
             assert amp.search_requests == [("us", "JadeQuery")]
 
+            # A failing supplement region must not turn an empty primary answer into an error, a failing primary must show
+            amp.fail_search = {"cn"}
+            empty = cli.get("/api/apple/search", params={"q": "NobodyQuery", "type": "artists"})
+            assert (empty.status_code, empty.json().get("items")) == (200, [])
+            amp.fail_search = {"us"}
+            assert cli.get("/api/apple/search", params={"q": "NobodyQuery", "type": "artists"}).status_code >= 500
+            amp.fail_search = set()
+
             # Subscribe both artists (sharing CN track am:CN:8902)
             s1 = cli.post("/api/subscriptions", json={"artist_id": "10008", "name": "Echo Vale"}).json()["subscription"]
             s2 = cli.post("/api/subscriptions", json={"artist_id": "10009", "name": "Cedar Mint"}).json()["subscription"]
