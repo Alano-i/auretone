@@ -90,9 +90,14 @@ class AuretoneConfig:
     def covers_dir(self) -> Path:
         return self.data_dir / "covers"
 
+    @property
+    def trash_dir(self) -> Path:
+        return self.data_dir / "trash"
+
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.music_dir.mkdir(parents=True, exist_ok=True)
         self.accounts_dir.mkdir(parents=True, exist_ok=True)
         self.staging_dir.mkdir(parents=True, exist_ok=True)
         self.covers_dir.mkdir(parents=True, exist_ok=True)
+        self.trash_dir.mkdir(parents=True, exist_ok=True)

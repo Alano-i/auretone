@@ -2,7 +2,7 @@
  * Auretone Apple Music-style WebUI SPA controller.
  */
 
-import { AuretonePlayer, fmtDurationMs } from "/static/player.js?v=0.1.5";
+import { AuretonePlayer, fmtDurationMs } from "/static/player.js?v=0.2.0";
 
 const state = {
   user: null,
@@ -126,6 +126,7 @@ function renderTrackList(container, tracks, { showAlbum = true } = {}) {
     return;
   }
   const curId = player.currentTrack ? player.currentTrack.id : "";
+  const isAdmin = state.user && state.user.role === "admin";
   tracks.forEach((t, idx) => {
     const row = document.createElement("div");
     row.className = "track-row" + (t.id === curId ? " playing" : "");
@@ -142,7 +143,10 @@ function renderTrackList(container, tracks, { showAlbum = true } = {}) {
       </div>
       <div class="tr-album">${showAlbum ? esc(t.album) : ""}</div>
       <div>${qualityPillHtml(t)}</div>
-      <button class="icon-btn fav-btn ${loved ? "loved" : ""}" data-fav-id="${esc(t.id)}" type="button" title="收藏">${loved ? "♥" : "♡"}</button>
+      <div class="tr-actions">
+        <button class="icon-btn fav-btn ${loved ? "loved" : ""}" data-fav-id="${esc(t.id)}" type="button" title="收藏">${loved ? "♥" : "♡"}</button>
+        ${isAdmin ? `<button class="icon-btn" data-edit-track type="button" title="编辑标签与路径">✎</button>` : ""}
+      </div>
       <div class="tr-dur">${fmtDurationMs(t.duration_ms)}</div>
     `;
     row.addEventListener("click", (ev) => {
@@ -151,10 +155,30 @@ function renderTrackList(container, tracks, { showAlbum = true } = {}) {
         toggleFavorite(t.id);
         return;
       }
+      if (ev.target.closest("[data-edit-track]")) {
+        ev.stopPropagation();
+        openTrackEditModal(t);
+        return;
+      }
       player.playList(tracks, idx);
     });
     container.appendChild(row);
   });
+}
+
+function openTrackEditModal(track) {
+  $("editTrackId").value = track.id;
+  $("editTitle").value = track.title || "";
+  $("editArtist").value = track.artist || "";
+  $("editAlbum").value = track.album || "";
+  $("editAlbumArtist").value = track.album_artist || "";
+  $("editGenre").value = track.genre || "";
+  $("editDate").value = track.release_date || "";
+  $("editTrackNo").value = String(track.track_no || 0);
+  $("editNormPath").checked = true;
+  $("trackEditMsg").textContent = "";
+  $("trackEditMsg").className = "form-msg";
+  $("trackEditModal").classList.remove("hidden");
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +256,7 @@ async function renderView() {
     else if (state.view === "favorites") await renderFavorites(root);
     else if (state.view === "discover") await renderDiscover(root);
     else if (state.view === "subscriptions") await renderSubscriptions(root);
+    else if (state.view === "audit") await renderAudit(root);
     else if (state.view === "jobs") await renderJobs(root);
     else if (state.view === "settings") await renderSettings(root);
   } catch (err) {
@@ -780,6 +805,269 @@ async function renderSubscriptions(root) {
 }
 
 // ---------------------------------------------------------------------------
+// Views: Library Audit Center (Apple Upgrade / Duplicates / Path Cleanup)
+// ---------------------------------------------------------------------------
+
+async function renderAudit(root) {
+  let activeTab = "upgrade"; // upgrade | duplicates | paths
+  let report = await apiFetch("/api/audit/report?limit=250");
+  let matchMap = new Map();
+
+  const draw = () => {
+    const sm = report.summary;
+    const sc = sm.source_counts || {};
+    const appleCnt = (sc.apple_native || 0) + (sc.apple_like || 0);
+
+    root.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">曲库体检中心</h1>
+          <p class="page-sub">老库 Apple 原版洗版 · 同曲去重留高配 · 路径归正与轻改标（所有旧文件均安全移入 /data/trash，绝不硬删）</p>
+        </div>
+        <button class="btn btn-sm" id="auditRefreshBtn" type="button">重新体检</button>
+      </div>
+
+      <div class="stats-grid">
+        <div class="stat-card"><div class="stat-label">Apple 规范来源</div><div class="stat-value">${appleCnt}</div><div class="stat-delta">共 ${sm.total_tracks} 首 · ${sm.hires_count} 首 Hi-Res</div></div>
+        <div class="stat-card"><div class="stat-label">可洗版老库 / 换源</div><div class="stat-value">${sm.upgrade_candidates_count}</div><div class="stat-delta">换源 ${sc.rerouted_suspected || 0} · 老库 ${sc.legacy_other || 0}</div></div>
+        <div class="stat-card"><div class="stat-label">重复曲目组</div><div class="stat-value">${sm.duplicate_groups_count}</div><div class="stat-delta">多出 ${sm.duplicate_extra_tracks} 首 · 可省 ${fmtBytes(sm.duplicate_reclaimable_bytes)}</div></div>
+        <div class="stat-card"><div class="stat-label">路径待归正</div><div class="stat-value">${sm.path_mismatch_count}</div><div class="stat-delta">缺封面 ${sm.missing_cover_count} · 缺 .lrc ${sm.missing_lrc_count}</div></div>
+      </div>
+
+      <div class="tabs-bar">
+        <button class="btn btn-sm ${activeTab === "upgrade" ? "btn-primary" : ""}" data-atab="upgrade" type="button">① 来源体检与 Apple 洗版 (${sm.upgrade_candidates_count})</button>
+        <button class="btn btn-sm ${activeTab === "duplicates" ? "btn-primary" : ""}" data-atab="duplicates" type="button">② 同曲去重留高配 (${sm.duplicate_groups_count})</button>
+        <button class="btn btn-sm ${activeTab === "paths" ? "btn-primary" : ""}" data-atab="paths" type="button">③ 路径待归正 (${sm.path_mismatch_count})</button>
+      </div>
+
+      <div id="auditTabBody"></div>
+    `;
+
+    $("auditRefreshBtn").addEventListener("click", async () => {
+      report = await apiFetch("/api/audit/report?limit=250");
+      toast("曲库体检已刷新", "ok");
+      draw();
+    });
+    root.querySelectorAll("[data-atab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        activeTab = btn.dataset.atab;
+        draw();
+      });
+    });
+
+    const body = $("auditTabBody");
+    if (activeTab === "upgrade") renderAuditUpgradeTab(body);
+    else if (activeTab === "duplicates") renderAuditDuplicatesTab(body);
+    else renderAuditPathsTab(body);
+  };
+
+  function renderAuditUpgradeTab(box) {
+    const items = report.non_apple_items || [];
+    if (!items.length) {
+      box.innerHTML = `<div class="card"><div class="empty-state">太棒了！全库均已符合 Apple Music 规范来源，暂无待洗版曲目。</div></div>`;
+      return;
+    }
+    const matchedEntries = items.map((it) => matchMap.get(it.id)).filter((m) => m && m.matched);
+    box.innerHTML = `
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">非 Apple 来源 / 疑似被换源降级曲目（显示前 ${items.length} 首）</h3>
+          <div class="row-actions">
+            <button class="btn btn-sm" id="selectTop20Btn" type="button">勾选前 20 首</button>
+            <button class="btn btn-sm btn-primary" id="matchAppleBtn" type="button">匹配 Apple 原版（查 Hi-Res）</button>
+            <button class="btn btn-sm btn-primary" id="enqueueUpgradeBtn" type="button" ${matchedEntries.length ? "" : "disabled"}>一键后台洗版已匹配 (${matchedEntries.length})</button>
+          </div>
+        </div>
+        <div id="auditUpgradeList" style="display:flex;flex-direction:column;gap:6px;"></div>
+      </div>
+    `;
+
+    const listEl = $("auditUpgradeList");
+    items.forEach((it) => {
+      const m = matchMap.get(it.id);
+      const srcBadge = it.source_kind === "rerouted_suspected"
+        ? `<span class="pill warn">疑似换源降级</span>`
+        : `<span class="pill neutral">其他音源老库</span>`;
+      const matchBadge = m
+        ? (m.matched
+            ? (m.apple_hires ? `<span class="pill hires">可升 Apple 24-bit Hi-Res</span>` : `<span class="pill ok">匹配 Apple 无损原版</span>`)
+            : `<span class="pill danger">美区未匹配</span>`)
+        : "";
+      const row = document.createElement("div");
+      row.className = "row-item";
+      row.innerHTML = `
+        <label style="display:flex;align-items:center;gap:10px;flex:1;min-width:220px;cursor:pointer;">
+          <input type="checkbox" class="audit-upg-chk" value="${esc(it.id)}" ${m && m.matched ? "checked" : ""} />
+          <div class="row-item-main">
+            <div class="row-item-title">${esc(it.title)} ${srcBadge} ${qualityPillHtml(it)} ${matchBadge}</div>
+            <div class="row-item-sub">${esc(it.artist)} · ${esc(it.album)} · ${fmtBytes(it.file_size)}</div>
+          </div>
+        </label>
+        <button class="btn btn-sm" data-edit-one type="button">编辑标签</button>
+      `;
+      row.querySelector("[data-edit-one]").addEventListener("click", () => openTrackEditModal(it));
+      listEl.appendChild(row);
+    });
+
+    $("selectTop20Btn").addEventListener("click", () => {
+      const chks = Array.from(box.querySelectorAll(".audit-upg-chk"));
+      chks.forEach((c, i) => { c.checked = i < 20; });
+    });
+
+    $("matchAppleBtn").addEventListener("click", async (e) => {
+      const ids = Array.from(box.querySelectorAll(".audit-upg-chk:checked")).map((c) => c.value).slice(0, 30);
+      if (!ids.length) { toast("请先勾选要匹配 Apple 原版的曲目（每次最多 30 首）", "warn"); return; }
+      e.target.disabled = true;
+      e.target.textContent = "匹配中…";
+      try {
+        const res = await apiFetch("/api/audit/upgrade-match", { method: "POST", body: { track_ids: ids } });
+        (res.items || []).forEach((m) => matchMap.set(m.track_id, m));
+        const okCnt = (res.items || []).filter((m) => m.matched).length;
+        const hiCnt = (res.items || []).filter((m) => m.apple_hires).length;
+        toast(`匹配完成：命中 ${okCnt}/${ids.length} 首（其中 ${hiCnt} 首可升 24-bit Hi-Res）`, "ok");
+        draw();
+      } catch (err) {
+        toast(err.message, "err");
+        e.target.disabled = false;
+        e.target.textContent = "匹配 Apple 原版（查 Hi-Res）";
+      }
+    });
+
+    $("enqueueUpgradeBtn").addEventListener("click", async () => {
+      const checkedIds = new Set(Array.from(box.querySelectorAll(".audit-upg-chk:checked")).map((c) => c.value));
+      const payloadItems = [];
+      matchMap.forEach((m, tid) => {
+        if (m && m.matched && m.candidate && (!checkedIds.size || checkedIds.has(tid))) {
+          payloadItems.push({ replace_track_id: tid, candidate: m.candidate });
+        }
+      });
+      if (!payloadItems.length) { toast("没有可洗版的已匹配曲目", "warn"); return; }
+      const r = await apiFetch("/api/audit/upgrade-enqueue", { method: "POST", body: { items: payloadItems } });
+      toast(`已入队 ${r.queued} 首后台洗版（旧文件将自动备份进 /data/trash）`, "ok");
+      pollJobBadge();
+      navigate("jobs");
+    });
+  }
+
+  function renderAuditDuplicatesTab(box) {
+    const groups = report.duplicate_groups || [];
+    if (!groups.length) {
+      box.innerHTML = `<div class="card"><div class="empty-state">曲库非常干净，没有检测到重复曲目！</div></div>`;
+      return;
+    }
+    const allTrashIds = [];
+    groups.forEach((g) => g.items.filter((i) => i.recommended_trash).forEach((i) => allTrashIds.push(i.id)));
+
+    box.innerHTML = `
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">重复曲目分组（${groups.length} 组 · 预计释放 ${fmtBytes(report.summary.duplicate_reclaimable_bytes)}）</h3>
+          <button class="btn btn-sm btn-primary" id="resolveAllDupBtn" type="button">一键全部组保留最高配（移 ${allTrashIds.length} 首入回收站）</button>
+        </div>
+        <div id="dupGroupsBox" style="display:flex;flex-direction:column;gap:12px;"></div>
+      </div>
+    `;
+
+    $("resolveAllDupBtn").addEventListener("click", async () => {
+      if (!confirm(`确认将全部 ${groups.length} 组中推荐淘汰的 ${allTrashIds.length} 首低配副本安全移入 /data/trash 回收站？`)) return;
+      const r = await apiFetch("/api/audit/trash", { method: "POST", body: { track_ids: allTrashIds } });
+      toast(`已安全移入回收站 ${r.trashed} 首，释放 ${fmtBytes(r.freed_bytes)}`, "ok");
+      report = await apiFetch("/api/audit/report?limit=250");
+      draw();
+    });
+
+    const gBox = $("dupGroupsBox");
+    groups.forEach((g) => {
+      const grpTrashIds = g.items.filter((i) => i.recommended_trash).map((i) => i.id);
+      const card = document.createElement("div");
+      card.className = "dup-group";
+      card.innerHTML = `
+        <div class="dup-group-head">
+          <div>
+            <strong>${esc(g.title)}</strong> <span class="page-sub">· ${esc(g.artist)} · ${g.count} 份</span>
+          </div>
+          <button class="btn btn-sm btn-primary" data-resolve-grp type="button">保留高配，移出 ${grpTrashIds.length} 首低配</button>
+        </div>
+      `;
+      g.items.forEach((it) => {
+        const row = document.createElement("div");
+        row.className = "row-item";
+        row.innerHTML = `
+          <div class="row-item-main">
+            <div class="row-item-title">
+              ${it.recommended_keep ? `<span class="pill ok">推荐保留</span>` : `<span class="pill warn">建议移入回收站</span>`}
+              ${qualityPillHtml(it)}
+              <span class="pill neutral">${fmtBytes(it.file_size)}</span>
+              ${it.source_storefront ? `<span class="pill neutral">${esc(it.source_storefront)}</span>` : ""}
+            </div>
+            <div class="row-item-sub">${esc(it.album)} · <span class="code-inline">${esc(it.file_path)}</span></div>
+          </div>
+          ${it.recommended_trash ? `<button class="btn btn-sm btn-danger-ghost" data-trash-one type="button">移入回收站</button>` : ""}
+        `;
+        const oneBtn = row.querySelector("[data-trash-one]");
+        if (oneBtn) {
+          oneBtn.addEventListener("click", async () => {
+            await apiFetch("/api/audit/trash", { method: "POST", body: { track_ids: [it.id] } });
+            toast(`已移入回收站：${it.title}`, "ok");
+            report = await apiFetch("/api/audit/report?limit=250");
+            draw();
+          });
+        }
+        card.appendChild(row);
+      });
+      card.querySelector("[data-resolve-grp]").addEventListener("click", async () => {
+        const r = await apiFetch("/api/audit/trash", { method: "POST", body: { track_ids: grpTrashIds } });
+        toast(`「${g.title}」已留高配，移入回收站 ${r.trashed} 首`, "ok");
+        report = await apiFetch("/api/audit/report?limit=250");
+        draw();
+      });
+      gBox.appendChild(card);
+    });
+  }
+
+  function renderAuditPathsTab(box) {
+    const items = report.path_mismatches || [];
+    if (!items.length) {
+      box.innerHTML = `<div class="card"><div class="empty-state">所有曲目的磁盘目录与文件名均已完全规范！</div></div>`;
+      return;
+    }
+    box.innerHTML = `
+      <div class="card">
+        <div class="card-head"><h3 class="card-title">磁盘路径与标准模板不一致（前 ${items.length} 首）</h3></div>
+        <div id="pathMismatchList" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </div>
+    `;
+    const listEl = $("pathMismatchList");
+    items.forEach((it) => {
+      const row = document.createElement("div");
+      row.className = "row-item";
+      row.innerHTML = `
+        <div class="row-item-main">
+          <div class="row-item-title">${esc(it.title)} <span class="page-sub">· ${esc(it.artist)}</span></div>
+          <div class="row-item-sub">当前：<span class="code-inline">${esc(it.current_path)}</span><br/>规范：<span class="code-inline">${esc(it.expected_path)}</span></div>
+        </div>
+        <button class="btn btn-sm btn-primary" data-fix-path type="button">一键归正路径</button>
+      `;
+      row.querySelector("[data-fix-path]").addEventListener("click", async (e) => {
+        e.target.disabled = true;
+        try {
+          await apiFetch(`/api/library/tracks/${encodeURIComponent(it.id)}`, { method: "PATCH", body: { normalize_path: true } });
+          toast(`路径已归正：${it.title}`, "ok");
+          report = await apiFetch("/api/audit/report?limit=250");
+          draw();
+        } catch (err) {
+          toast(err.message, "err");
+          e.target.disabled = false;
+        }
+      });
+      listEl.appendChild(row);
+    });
+  }
+
+  draw();
+}
+
+// ---------------------------------------------------------------------------
 // Views: Background Jobs Queue (Admin)
 // ---------------------------------------------------------------------------
 
@@ -1293,6 +1581,40 @@ function bindGlobalEvents() {
       setTimeout(() => $("accountModal").classList.add("hidden"), 600);
     } catch (err) {
       msg.textContent = err.message;
+    }
+  });
+
+  // Track light metadata editor modal
+  $("trackEditClose").addEventListener("click", () => $("trackEditModal").classList.add("hidden"));
+  $("trackEditCancel").addEventListener("click", () => $("trackEditModal").classList.add("hidden"));
+  $("trackEditForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const tid = $("editTrackId").value;
+    const msg = $("trackEditMsg");
+    msg.textContent = "";
+    msg.className = "form-msg";
+    $("trackEditSave").disabled = true;
+    try {
+      const res = await apiFetch(`/api/library/tracks/${encodeURIComponent(tid)}`, {
+        method: "PATCH",
+        body: {
+          title: $("editTitle").value.trim(),
+          artist: $("editArtist").value.trim(),
+          album: $("editAlbum").value.trim(),
+          album_artist: $("editAlbumArtist").value.trim(),
+          genre: $("editGenre").value.trim(),
+          release_date: $("editDate").value.trim(),
+          track_no: Number($("editTrackNo").value || 0),
+          normalize_path: $("editNormPath").checked,
+        },
+      });
+      toast(res.moved ? "标签已写回源文件并同步归正磁盘目录" : "标签已原位写回源文件", "ok");
+      $("trackEditModal").classList.add("hidden");
+      renderView();
+    } catch (err) {
+      msg.textContent = err.message;
+    } finally {
+      $("trackEditSave").disabled = false;
     }
   });
 }

@@ -190,7 +190,7 @@ class JobQueueWorker:
                     continue
                 if not clean_one_line(raw.get("title"), 300) and not clean_one_line(raw.get("apple_song_id") or raw.get("view_url"), 300):
                     continue
-                if self.find_existing_track(raw):
+                if not raw.get("replace_track_id") and self.find_existing_track(raw):
                     skipped += 1
                     continue
                 jid = f"job_{uuid.uuid4().hex[:16]}"
@@ -340,14 +340,16 @@ class JobQueueWorker:
 
         job_started = time.monotonic()
         work_dir = self.cfg.staging_dir / job_id
+        replace_track_id = str(payload.get("replace_track_id") or "").strip()
         self._set_live(job_id, stage="preparing", stage_label="准备任务", percent=5, work_dir=str(work_dir))
         try:
-            # Deduplicate again just before downloading
-            existing = self.find_existing_track(payload)
-            if existing:
-                res = {"action": "skipped_duplicate", "track_id": existing["id"], "file_path": existing["file_path"]}
-                self._mark_succeeded(job_id, "", res)
-                return {"ok": True, **res}
+            # Deduplicate again just before downloading (unless this is an explicit Apple upgrade replacement)
+            if not replace_track_id:
+                existing = self.find_existing_track(payload)
+                if existing:
+                    res = {"action": "skipped_duplicate", "track_id": existing["id"], "file_path": existing["file_path"]}
+                    self._mark_succeeded(job_id, "", res)
+                    return {"ok": True, **res}
 
             preferred_sf = str(payload.get("storefront") or "").upper()
             candidates = self.pool.select_candidates(preferred_storefront=preferred_sf)
@@ -459,6 +461,26 @@ class JobQueueWorker:
                 ext=processed.suffix,
             )
             dest_audio = self.cfg.music_dir / rel_dest
+            replaced_old_path = ""
+            if replace_track_id:
+                from backend.pipeline.audit import move_file_to_trash
+
+                with self.db.read() as conn:
+                    old_row = conn.execute("SELECT id, file_path FROM tracks WHERE id = ?", (replace_track_id,)).fetchone()
+                if old_row:
+                    old_file = (self.cfg.music_dir / old_row["file_path"]).resolve()
+                    if old_file.is_file() and old_file != dest_audio.resolve():
+                        move_file_to_trash(old_file, self.cfg.trash_dir, self.cfg.music_dir, tag=f"upg-{replace_track_id[-6:]}")
+                        replaced_old_path = str(old_row["file_path"])
+                    elif old_file.is_file():
+                        # Same path replacement: keep backup copy in trash before atomic overwrite
+                        self.cfg.trash_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(str(old_file), str(self.cfg.trash_dir / f"upg-{replace_track_id[-6:]}-{old_file.name}"))
+                        replaced_old_path = str(old_row["file_path"])
+                    if old_file != dest_audio.resolve():
+                        with self.db.write() as conn:
+                            conn.execute("DELETE FROM tracks WHERE id = ?", (replace_track_id,))
+
             lrc_written = atomic_install_track(
                 processed,
                 dest_audio,
@@ -467,7 +489,9 @@ class JobQueueWorker:
             )
             indexed = self.scanner.index_single_file(dest_audio)
             res = {
-                "action": "imported",
+                "action": "upgraded" if replace_track_id else "imported",
+                "replaced_track_id": replace_track_id,
+                "replaced_old_path": replaced_old_path,
                 "track_id": indexed["id"],
                 "file_path": indexed["file_path"],
                 "file_size": int(indexed["file_size"]),

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Auretone · Multi-Region Lossless Music</title>
-  <link rel="stylesheet" href="/static/styles.css?v=0.1.5" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.2.0" />
 </head>
 <body>
   <!-- Auth Gate (First-Boot Setup or Login) -->
@@ -79,6 +79,7 @@
         <div class="nav-group-label admin-only">Apple Music 建库</div>
         <button class="nav-item admin-only" data-view="discover" type="button"><span class="nav-ico">✦</span>发现与链接导入</button>
         <button class="nav-item admin-only" data-view="subscriptions" type="button"><span class="nav-ico">↻</span>歌手订阅</button>
+        <button class="nav-item admin-only" data-view="audit" type="button"><span class="nav-ico">✚</span>曲库体检</button>
         <button class="nav-item admin-only" data-view="jobs" type="button">
           <span class="nav-ico">⇪</span>后台任务
           <span class="nav-pill hidden" id="jobsBadge">0</span>
@@ -198,10 +199,42 @@
     </div>
   </div>
 
+  <!-- Light Track Metadata Editor Modal (Admin) -->
+  <div id="trackEditModal" class="modal-backdrop hidden">
+    <div class="modal-card glass" style="max-width:500px;">
+      <div class="modal-head">
+        <h3>编辑曲目标签</h3>
+        <button class="icon-btn" id="trackEditClose" type="button">✕</button>
+      </div>
+      <form id="trackEditForm" class="auth-form">
+        <input type="hidden" id="editTrackId" />
+        <label class="field"><span>歌名</span><input type="text" id="editTitle" required /></label>
+        <label class="field"><span>艺人（多艺人用 ; 分隔）</span><input type="text" id="editArtist" required /></label>
+        <div class="toolbar">
+          <label class="field" style="flex:1;"><span>专辑</span><input type="text" id="editAlbum" /></label>
+          <label class="field" style="flex:1;"><span>专辑艺人</span><input type="text" id="editAlbumArtist" /></label>
+        </div>
+        <div class="toolbar">
+          <label class="field" style="flex:1;"><span>流派</span><input type="text" id="editGenre" /></label>
+          <label class="field" style="width:130px;"><span>发行日期</span><input type="text" id="editDate" placeholder="YYYY-MM-DD" /></label>
+          <label class="field" style="width:82px;"><span>轨号</span><input type="number" id="editTrackNo" min="0" max="999" /></label>
+        </div>
+        <div class="check-row">
+          <label><input type="checkbox" id="editNormPath" checked /> 写回源 FLAC/M4A 后顺手归正磁盘路径并清理空目录</label>
+        </div>
+        <div class="form-msg" id="trackEditMsg"></div>
+        <div class="modal-actions">
+          <button class="btn" id="trackEditCancel" type="button">取消</button>
+          <button class="btn btn-primary" type="submit" id="trackEditSave">保存写回</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Toast Container -->
   <div id="toastStack" class="toast-stack"></div>
   <audio id="audioEl" preload="metadata"></audio>
 
-  <script type="module" src="/static/app.js?v=0.1.5"></script>
+  <script type="module" src="/static/app.js?v=0.2.0"></script>
 </body>
 </html>

@@ -403,7 +403,7 @@ input:focus, select:focus {
 .track-list { display: flex; flex-direction: column; }
 .track-row {
   display: grid;
-  grid-template-columns: 36px minmax(0, 1.5fr) minmax(0, 1fr) 148px 36px 48px;
+  grid-template-columns: 36px minmax(0, 1.5fr) minmax(0, 1fr) 148px 72px 48px;
   align-items: center;
   gap: 12px;
   padding: 10px 12px;
@@ -414,6 +414,12 @@ input:focus, select:focus {
 .track-row > :nth-child(4) {
   display: flex;
   justify-content: flex-end;
+}
+.tr-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
 }
 .track-row:hover { background: var(--bg-subtle); }
 .track-row.playing { background: var(--accent-soft); }
@@ -510,6 +516,27 @@ input:focus, select:focus {
   gap: 10px;
   flex-wrap: wrap;
   font-variant-numeric: tabular-nums;
+}
+
+.tabs-bar {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.dup-group {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dup-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 /* Bottom Floating Mini-Player */

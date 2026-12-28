@@ -23,6 +23,7 @@ from backend.auth import SESSION_COOKIE_NAME, AuthError, AuthService
 from backend.config import AuretoneConfig
 from backend.db import Database
 from backend.pipeline.audio import probe_audio_file
+from backend.pipeline.audit import AuditError, LibraryAuditService
 from backend.pipeline.scanner import LibraryScanner
 from backend.workers.queue import JobQueueWorker
 
@@ -128,6 +129,31 @@ class CreateApiTokenRequest(BaseModel):
     scope: str = "read_only"
 
 
+class AuditMatchRequest(BaseModel):
+    track_ids: list[str]
+    storefront: str = ""
+
+
+class AuditUpgradeRequest(BaseModel):
+    items: list[dict[str, Any]]
+
+
+class AuditTrashRequest(BaseModel):
+    track_ids: list[str]
+
+
+class EditTrackRequest(BaseModel):
+    title: str | None = None
+    artist: str | None = None
+    album: str | None = None
+    album_artist: str | None = None
+    genre: str | None = None
+    release_date: str | None = None
+    track_no: int | None = None
+    disc_no: int | None = None
+    normalize_path: bool = False
+
+
 # ---------------------------------------------------------------------------
 # App container & factory
 # ---------------------------------------------------------------------------
@@ -147,6 +173,7 @@ class AuretoneRuntime:
         self.scanner = LibraryScanner(self.db, cfg)
         self.queue = JobQueueWorker(self.db, cfg, self.pool, self.amp, self.hiro, self.scanner)
         self.subs = SubscriptionService(self.db, self.pool, self.amp, self.queue)
+        self.audit = LibraryAuditService(self.db, cfg, self.pool, self.amp, self.scanner, self.queue)
 
 
 def _set_session_cookie(response: Response, token: str, cfg: AuretoneConfig) -> None:
@@ -224,6 +251,10 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
 
     @app.exception_handler(SubscriptionError)
     async def _sub_exc(_req: Request, exc: SubscriptionError):
+        return JSONResponse(status_code=exc.status, content={"ok": False, "error": {"code": exc.code, "message": exc.message}})
+
+    @app.exception_handler(AuditError)
+    async def _audit_exc(_req: Request, exc: AuditError):
         return JSONResponse(status_code=exc.status, content={"ok": False, "error": {"code": exc.code, "message": exc.message}})
 
     def get_optional_user(request: Request) -> dict[str, Any] | None:
@@ -535,6 +566,59 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         if not row:
             raise HTTPException(status_code=404, detail="曲目不存在")
         return {"ok": True, "track": _format_track_row(row)}
+
+    @app.patch("/api/library/tracks/{track_id}")
+    def library_track_edit(
+        track_id: str,
+        req: EditTrackRequest,
+        _admin: dict[str, Any] = Depends(require_admin),
+    ) -> dict[str, Any]:
+        res = rt.audit.edit_track(
+            track_id,
+            title=req.title,
+            artist=req.artist,
+            album=req.album,
+            album_artist=req.album_artist,
+            genre=req.genre,
+            release_date=req.release_date,
+            track_no=req.track_no,
+            disc_no=req.disc_no,
+            normalize_path=req.normalize_path,
+        )
+        return {"ok": True, **res}
+
+    # ---- Library Audit Center (Health / Upgrade / Duplicates) ------------
+
+    @app.get("/api/audit/report")
+    def audit_report(
+        limit: int = Query(default=200, ge=1, le=500),
+        _obs: dict[str, Any] = Depends(require_observer),
+    ) -> dict[str, Any]:
+        return {"ok": True, **rt.audit.health_report(limit=limit)}
+
+    @app.post("/api/audit/upgrade-match")
+    def audit_upgrade_match(
+        req: AuditMatchRequest,
+        _writer: dict[str, Any] = Depends(require_library_writer),
+    ) -> dict[str, Any]:
+        matches = rt.audit.match_apple_upgrades(req.track_ids, storefront=req.storefront)
+        return {"ok": True, "items": matches}
+
+    @app.post("/api/audit/upgrade-enqueue")
+    def audit_upgrade_enqueue(
+        req: AuditUpgradeRequest,
+        writer: dict[str, Any] = Depends(require_library_writer),
+    ) -> dict[str, Any]:
+        res = rt.audit.enqueue_upgrades(req.items, user_id=writer["id"])
+        return {"ok": True, **res}
+
+    @app.post("/api/audit/trash")
+    def audit_trash_tracks(
+        req: AuditTrashRequest,
+        _admin: dict[str, Any] = Depends(require_admin),
+    ) -> dict[str, Any]:
+        res = rt.audit.trash_tracks(req.track_ids)
+        return {"ok": True, **res}
 
     @app.get("/api/library/tracks/{track_id}/lyrics")
     def library_track_lyrics(track_id: str, _user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
