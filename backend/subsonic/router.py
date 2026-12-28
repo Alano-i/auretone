@@ -661,6 +661,9 @@ class SubsonicApi:
         if not path:
             raise SubsonicError(ERR_NOT_FOUND, "音频文件不存在")
 
+        if request.method != "HEAD" and track and not fast:
+            self.rt.queue.note_track_played(str(track["id"]))
+
         if name == "stream" and request.method != "HEAD":
             if not is_continuation(request):
                 client = f"subsonic:{params.get('c').strip().lower()}"

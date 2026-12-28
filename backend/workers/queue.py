@@ -10,6 +10,7 @@ import shutil
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -50,6 +51,8 @@ ALBUM_AUTOCOMPLETE_MODES = ("off", "album_only", "all")
 SAME_SONG_RETRY_SECS = 3
 QUOTA_RETRY_SECS = 60
 REGION_UPGRADE_INTERVAL_SECS = 1800
+PLAY_PROTECT_SECS = 15 * 60
+RECENT_PLAY_MAX_ENTRIES = 2048
 
 
 @dataclass
@@ -72,6 +75,7 @@ class FetchedSource:
     strict_storefront: str = ""
     preserve_existing_identity: bool = False
     require_higher_quality: bool = False
+    reject_lower_quality: bool = False
     job_source: str = ""
     expected_file_path: str = ""
     expected_mtime_ns: int = 0
@@ -115,7 +119,41 @@ class JobQueueWorker:
         self.on_source: Callable[[FetchedSource], Callable[[dict[str, Any]], None] | None] | None = None
         self._batch_counter_lock = threading.Lock()
         self._completed_since_pause = 0
+        self._recent_plays_lock = threading.Lock()
+        self._recent_plays: OrderedDict[str, float] = OrderedDict()
         self._recover_interrupted_jobs()
+
+    def note_track_played(self, track_id: str) -> None:
+        """Record an in-memory monotonic timestamp when a library track file is actively streamed."""
+        tid = (track_id or "").strip()
+        if not tid:
+            return
+        now = time.monotonic()
+        with self._recent_plays_lock:
+            self._recent_plays[tid] = now
+            self._recent_plays.move_to_end(tid)
+            while self._recent_plays:
+                oldest_k, oldest_ts = next(iter(self._recent_plays.items()))
+                if len(self._recent_plays) > RECENT_PLAY_MAX_ENTRIES or (now - oldest_ts >= PLAY_PROTECT_SECS):
+                    self._recent_plays.pop(oldest_k, None)
+                else:
+                    break
+
+    def play_protection_remaining_secs(self, track_id: str) -> int:
+        """Seconds remaining in the 15-minute post-playback window for ``track_id`` (0 if unprotected)."""
+        tid = (track_id or "").strip()
+        if not tid:
+            return 0
+        now = time.monotonic()
+        with self._recent_plays_lock:
+            ts = self._recent_plays.get(tid)
+            if ts is None:
+                return 0
+            elapsed = now - ts
+            if elapsed >= PLAY_PROTECT_SECS:
+                self._recent_plays.pop(tid, None)
+                return 0
+            return max(1, int(PLAY_PROTECT_SECS - elapsed))
 
     def _set_live(self, job_id: str, **fields: Any) -> None:
         with self._live_lock:
@@ -476,8 +514,11 @@ class JobQueueWorker:
             if any(j["status"] == "running" for j in self._active_jobs_of(conn, payload, exclude=job_id)):
                 defer_to = now + SAME_SONG_RETRY_SECS  # by then it is in the library and this job ends as a duplicate
             elif source == "auto_region_upgrade":
+                rep_id = str(payload.get("replace_track_id") or "").strip()
                 if not bool(settings.get("auto_region_upgrade", True)):
                     defer_to = now + 300
+                elif rep_id and self.play_protection_remaining_secs(rep_id) > 0:
+                    defer_to = now + PLAY_PROTECT_SECS
                 else:
                     auto_ph = ",".join("?" for _ in AUTOMATIC_SOURCES)
                     has_fg = conn.execute(
@@ -520,7 +561,7 @@ class JobQueueWorker:
                 payload = json.loads(r["payload_json"] or "{}")
                 keys = self._dedupe_keys(payload)
                 active.update(keys)
-                if r["status"] == "queued" and payload.get("source") in AUTOMATIC_SOURCES:
+                if r["status"] == "queued" and payload.get("source") in AUTOMATIC_SOURCES and not payload.get("replace_track_id"):
                     automatic.update({key: r["id"] for key in keys})
             for raw in items:
                 if not isinstance(raw, dict):
@@ -761,6 +802,25 @@ class JobQueueWorker:
                 pass
         return dst
 
+    def _release_queued_check(
+        self,
+        track_id: str,
+        *,
+        status: str = "pending",
+        next_check_at: int = 0,
+        note: str = "",
+    ) -> None:
+        """Ensure region_upgrade_checks does not stay stuck in 'queued' once its job ends without upgrading."""
+        if not track_id:
+            return
+        now = int(time.time())
+        with self.db.write() as conn:
+            conn.execute(
+                "UPDATE region_upgrade_checks SET status = ?, next_check_at = ?, note = ?, updated_at = ? "
+                "WHERE track_id = ? AND status = 'queued'",
+                (status, next_check_at, note[:300], now, track_id),
+            )
+
     def fetch_source(self, job_id: str) -> FetchedSource | dict[str, Any]:
         """First half of a job: download the original audio. Returns the outcome instead if the job ends here."""
         now = int(time.time())
@@ -782,12 +842,19 @@ class JobQueueWorker:
         strict_sf = normalize_storefront(payload.get("strict_storefront") or "")
         preserve_identity = bool(payload.get("preserve_existing_identity") or is_auto_region_upgrade)
         require_higher_quality = bool(payload.get("require_higher_quality") or is_auto_region_upgrade)
+        reject_lower_quality = bool(payload.get("reject_lower_quality") or require_higher_quality)
         replace_track_id = str(payload.get("replace_track_id") or "").strip()
 
         # Respect auto_region_upgrade toggle even for already-queued jobs (do not consume attempts or download).
         if is_auto_region_upgrade and not bool(settings.get("auto_region_upgrade", True)):
             self._defer_job(job_id, now + 300)
             return {"ok": False, "skipped": True, "deferred": True, "reason": "auto_region_upgrade_disabled"}
+
+        # Defer auto-upgrade if this track was streamed within the last 15 minutes (protects active playback).
+        if is_auto_region_upgrade and replace_track_id and self.play_protection_remaining_secs(replace_track_id) > 0:
+            defer_to = now + PLAY_PROTECT_SECS
+            self._defer_job(job_id, defer_to)
+            return {"ok": False, "deferred": True, "scheduled_at": defer_to, "reason": "recently_played"}
 
         # Snapshot and validate target track before downloading or consuming quota/attempts.
         expected_file_path = ""
@@ -803,6 +870,13 @@ class JobQueueWorker:
             if not old_row or not old_file:
                 res = {"action": "aborted_missing_target", "replaced_track_id": replace_track_id}
                 self._mark_succeeded(job_id, "", res)
+                if is_auto_region_upgrade and old_row:
+                    self._release_queued_check(
+                        replace_track_id,
+                        status="error",
+                        next_check_at=now + REGION_UPGRADE_INTERVAL_SECS,
+                        note="磁盘文件缺失，待扫盘后重检",
+                    )
                 return {"ok": True, **res}
             if is_auto_region_upgrade and strict_sf and str(old_row["source_storefront"] or "").upper() == strict_sf:
                 res = {
@@ -811,10 +885,26 @@ class JobQueueWorker:
                     "source_storefront": strict_sf,
                 }
                 self._mark_succeeded(job_id, "", res)
+                self._release_queued_check(replace_track_id, status="no_upgrade", next_check_at=0, note="已为主区版本")
                 return {"ok": True, **res}
             expected_file_path = str(old_row["file_path"])
             expected_mtime_ns = int(old_row["mtime_ns"] or 0)
             expected_file_size = int(old_row["file_size"] or 0)
+            # Check disk mtime/size against DB BEFORE calling Hiro so stale-disk files consume 0 download quota.
+            disk_stat = old_file.stat()
+            if (expected_mtime_ns and disk_stat.st_mtime_ns != expected_mtime_ns) or (
+                expected_file_size and disk_stat.st_size != expected_file_size
+            ):
+                res = {"action": "aborted_target_changed", "replaced_track_id": replace_track_id}
+                self._mark_succeeded(job_id, "", res)
+                if is_auto_region_upgrade:
+                    self._release_queued_check(
+                        replace_track_id,
+                        status="pending",
+                        next_check_at=now + REGION_UPGRADE_INTERVAL_SECS,
+                        note="磁盘文件与索引不一致，待扫盘后重检",
+                    )
+                return {"ok": True, **res}
 
         # Enforce strict storefront and primary quota reserve BEFORE incrementing attempts or touching Hiro.
         preferred_sf = strict_sf or str(payload.get("storefront") or "").upper()
@@ -966,6 +1056,7 @@ class JobQueueWorker:
                 strict_storefront=strict_sf,
                 preserve_existing_identity=preserve_identity,
                 require_higher_quality=require_higher_quality,
+                reject_lower_quality=reject_lower_quality,
                 job_source=job_source,
                 expected_file_path=expected_file_path,
                 expected_mtime_ns=expected_mtime_ns,
@@ -1014,13 +1105,25 @@ class JobQueueWorker:
 
                 # Abort safely if original track was deleted, moved, or concurrently modified during download.
                 if source.preserve_existing_identity or source.job_source == "auto_region_upgrade":
+                    now_arch = int(time.time())
                     if not old_row or not old_file:
                         res = {"action": "aborted_missing_target", "replaced_track_id": replace_track_id}
                         self._mark_succeeded(job_id, winning_acc["id"], res)
+                        if source.job_source == "auto_region_upgrade" and old_row:
+                            self._release_queued_check(
+                                replace_track_id,
+                                status="error",
+                                next_check_at=now_arch + REGION_UPGRADE_INTERVAL_SECS,
+                                note="下载期间磁盘文件缺失",
+                            )
                         return {"ok": True, **res}
                     if source.expected_file_path and str(old_row["file_path"]) != source.expected_file_path:
                         res = {"action": "aborted_target_changed", "replaced_track_id": replace_track_id}
                         self._mark_succeeded(job_id, winning_acc["id"], res)
+                        if source.job_source == "auto_region_upgrade":
+                            self._release_queued_check(
+                                replace_track_id, status="pending", next_check_at=0, note="下载期间文件路径已变更，待重检"
+                            )
                         return {"ok": True, **res}
                     if (
                         source.job_source == "auto_region_upgrade"
@@ -1033,27 +1136,49 @@ class JobQueueWorker:
                             "source_storefront": source.strict_storefront,
                         }
                         self._mark_succeeded(job_id, winning_acc["id"], res)
+                        self._release_queued_check(
+                            replace_track_id, status="no_upgrade", next_check_at=0, note="已为主区版本"
+                        )
                         return {"ok": True, **res}
                     if source.expected_mtime_ns:
                         disk_mtime = old_file.stat().st_mtime_ns
-                        if int(old_row["mtime_ns"] or 0) != source.expected_mtime_ns or disk_mtime != source.expected_mtime_ns:
+                        db_mtime = int(old_row["mtime_ns"] or 0)
+                        if db_mtime != source.expected_mtime_ns or disk_mtime != source.expected_mtime_ns:
                             res = {"action": "aborted_target_changed", "replaced_track_id": replace_track_id}
                             self._mark_succeeded(job_id, winning_acc["id"], res)
+                            if source.job_source == "auto_region_upgrade":
+                                # Re-evaluate immediately if DB already matches disk (e.g. tag edit), else back off until scan.
+                                next_at = 0 if disk_mtime == db_mtime else (now_arch + REGION_UPGRADE_INTERVAL_SECS)
+                                self._release_queued_check(
+                                    replace_track_id,
+                                    status="pending",
+                                    next_check_at=next_at,
+                                    note="下载期间曲目已变动，待重检",
+                                )
                             return {"ok": True, **res}
 
                 if old_file and old_file.is_file():
                     old_probed = probe_audio_file(old_file, self.cfg.music_dir)
 
-            # Final pre-install quality verification against the actual downloaded audio file.
-            if replace_track_id and source.require_higher_quality and old_probed is not None:
+            # Final pre-install quality verification against BOTH the downloaded source file (catches lossy AAC
+            # before FLAC transcoding could mask its codec) and the transcoded output file.
+            # Auto-upgrade requires strictly higher spec; manual upgrade allows same-spec replacement but always rejects downgrades.
+            if replace_track_id and (source.require_higher_quality or source.reject_lower_quality) and old_probed is not None:
                 from backend.pipeline.region_upgrade import format_audio_spec, is_strictly_higher, spec_from_track
 
+                raw_probed = probe_audio_file(dl_result.audio_path, dl_result.audio_path.parent)
                 new_probed = probe_audio_file(processed, processed.parent)
                 old_spec = spec_from_track(old_probed)
+                raw_spec = spec_from_track(raw_probed)
                 new_spec = spec_from_track(new_probed)
-                if not is_strictly_higher(new_spec, old_spec):
+                # Use the weaker of raw download and transcoded output as the true achieved spec.
+                effective_spec = raw_spec if is_strictly_higher(new_spec, raw_spec) else new_spec
+                effective_tier = str((raw_probed if effective_spec == raw_spec else new_probed).get("quality_tier") or "")
+                is_downgrade = is_strictly_higher(old_spec, effective_spec)
+                fails_strict = source.require_higher_quality and not is_strictly_higher(effective_spec, old_spec)
+                if fails_strict or (source.reject_lower_quality and is_downgrade):
                     old_label = format_audio_spec(old_spec, fallback_tier=str(old_probed.get("quality_tier") or ""))
-                    new_label = format_audio_spec(new_spec, fallback_tier=str(new_probed.get("quality_tier") or ""))
+                    new_label = format_audio_spec(effective_spec, fallback_tier=effective_tier)
                     if source.job_source == "auto_region_upgrade":
                         now = int(time.time())
                         with self.db.write() as conn:
@@ -1083,10 +1208,10 @@ class JobQueueWorker:
                                     replace_track_id,
                                     winning_acc["storefront"],
                                     str(canonical_meta.get("apple_song_id") or ""),
-                                    new_spec.bit_depth,
-                                    new_spec.sample_rate,
-                                    1 if new_spec.hi_res_lossless else 0,
-                                    1 if new_spec.is_lossless else 0,
+                                    effective_spec.bit_depth,
+                                    effective_spec.sample_rate,
+                                    1 if effective_spec.hi_res_lossless else 0,
+                                    1 if effective_spec.is_lossless else 0,
                                     int(old_probed["mtime_ns"]),
                                     int(old_probed["file_size"]),
                                     now,
@@ -1094,8 +1219,9 @@ class JobQueueWorker:
                                     now,
                                 ),
                             )
+                    action = "skipped_not_higher" if source.require_higher_quality else "skipped_lower_quality"
                     res = {
-                        "action": "skipped_not_higher",
+                        "action": action,
                         "replaced_track_id": replace_track_id,
                         "old_spec": old_label,
                         "new_spec": new_label,

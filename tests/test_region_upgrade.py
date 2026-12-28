@@ -995,32 +995,243 @@ def test_target_manually_upgraded_during_download_and_download_failure_backoff(t
         srv.close()
 
 
-def test_manual_audit_upgrade_pre_install_quality_guard(tmp_path: Path, monkeypatch) -> None:
+def test_manual_audit_upgrade_allows_same_spec_and_rejects_downgrade(tmp_path: Path, monkeypatch) -> None:
     srv = MockCatalogServer()
     try:
         cfg, app = _make_runtime(tmp_path, srv.base)
         rt = app.state.rt
 
-        f = cfg.music_dir / "T" / "测试艺人" / "手动" / "测试艺人 - 手动核对.flac"
-        _make_flac(f, bit_depth=16, sample_rate=44100)
-        write_tags_and_cover(f, meta={"title": "手动核对", "artists": ["测试艺人"], "album": "手动", "album_artist": "测试艺人", "isrc": "USMAN0000001"})
-        orig_bytes = f.read_bytes()
-        srv.register_song("US", song_id="9851", isrc="USMAN0000001", title="手动核对", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"])
+        # 1) Non-Apple 16-bit FLAC -> manual upgrade with 16-bit Apple ALAC (same spec) MUST be allowed!
+        f_same = cfg.music_dir / "T" / "测试艺人" / "手动" / "测试艺人 - 同规格洗版.flac"
+        _make_flac(f_same, bit_depth=16, sample_rate=44100)
+        write_tags_and_cover(f_same, meta={"title": "同规格洗版", "artists": ["测试艺人"], "album": "手动", "album_artist": "测试艺人", "isrc": "USMAN0000001"})
+        srv.register_song("US", song_id="9851", isrc="USMAN0000001", title="同规格洗版", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-16"])
+
+        # 2) Non-Apple 24-bit FLAC -> manual upgrade where Hiro delivers 16-bit (downgrade) MUST be rejected!
+        f_down = cfg.music_dir / "T" / "测试艺人" / "手动" / "测试艺人 - 拒绝降级.flac"
+        _make_flac(f_down, bit_depth=24, sample_rate=44100)
+        write_tags_and_cover(f_down, meta={"title": "拒绝降级", "artists": ["测试艺人"], "album": "手动", "album_artist": "测试艺人", "isrc": "USMAN0000002"})
+        down_orig = f_down.read_bytes()
+        srv.register_song("US", song_id="9852", isrc="USMAN0000002", title="拒绝降级", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"])
+
+        # 3) Lossless 16-bit FLAC -> manual upgrade where Hiro delivers lossy AAC (downgrade) MUST be rejected!
+        f_lossy = cfg.music_dir / "T" / "测试艺人" / "手动" / "测试艺人 - 拒绝有损降级.flac"
+        _make_flac(f_lossy, bit_depth=16, sample_rate=44100)
+        write_tags_and_cover(f_lossy, meta={"title": "拒绝有损降级", "artists": ["测试艺人"], "album": "手动", "album_artist": "测试艺人", "isrc": "USMAN0000003"})
+        lossy_orig = f_lossy.read_bytes()
+        srv.register_song("US", song_id="9853", isrc="USMAN0000003", title="拒绝有损降级", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-16"])
         rt.scanner.scan()
 
-        # Hiro actually delivers 16-bit -> manual quality upgrade must also discard and preserve original!
+        by_title = {r["title"]: r["id"] for r in rt.db.connect().execute("SELECT id, title FROM tracks").fetchall()}
+
         src_16 = tmp_path / "m16.m4a"
         _make_alac(src_16, bit_depth=16, sample_rate=44100)
         monkeypatch.setenv("FAKE_HIRO_AUDIO_FILE", str(src_16))
 
-        tid = rt.db.connect().execute("SELECT id FROM tracks").fetchone()["id"]
-        matched = rt.audit.match_apple_upgrades([tid], storefront="US")
-        assert matched[0]["is_higher"] is True
-        enq = rt.audit.enqueue_upgrades([{"replace_track_id": tid, "candidate": matched[0]["candidate"]}])
-        res = rt.queue.process_job(enq["job_ids"][0])
-        assert res["ok"] is True
-        assert res["action"] == "skipped_not_higher"
-        assert f.read_bytes() == orig_bytes
+        # Same spec manual upgrade succeeds
+        m_same = rt.audit.match_apple_upgrades([by_title["同规格洗版"]], storefront="US")[0]
+        assert m_same["is_higher"] is False
+        enq_same = rt.audit.enqueue_upgrades([{"replace_track_id": by_title["同规格洗版"], "candidate": m_same["candidate"]}])
+        res_same = rt.queue.process_job(enq_same["job_ids"][0])
+        assert res_same["ok"] is True and res_same["action"] == "upgraded"
+        assert res_same["source_storefront"] == "US"
+
+        # 24-bit -> 16-bit downgrade is rejected and original preserved
+        m_down = rt.audit.match_apple_upgrades([by_title["拒绝降级"]], storefront="US")[0]
+        enq_down = rt.audit.enqueue_upgrades([{"replace_track_id": by_title["拒绝降级"], "candidate": m_down["candidate"]}])
+        res_down = rt.queue.process_job(enq_down["job_ids"][0])
+        assert res_down["ok"] is True and res_down["action"] == "skipped_lower_quality"
+        assert f_down.read_bytes() == down_orig
+
+        # 16-bit lossless -> lossy AAC downgrade is rejected and original preserved
+        src_aac = tmp_path / "lossy.m4a"
+        _make_aac(src_aac)
+        monkeypatch.setenv("FAKE_HIRO_AUDIO_FILE", str(src_aac))
+        m_lossy = rt.audit.match_apple_upgrades([by_title["拒绝有损降级"]], storefront="US")[0]
+        enq_lossy = rt.audit.enqueue_upgrades([{"replace_track_id": by_title["拒绝有损降级"], "candidate": m_lossy["candidate"]}])
+        res_lossy = rt.queue.process_job(enq_lossy["job_ids"][0])
+        assert res_lossy["ok"] is True and res_lossy["action"] == "skipped_lower_quality"
+        assert f_lossy.read_bytes() == lossy_orig
+    finally:
+        srv.close()
+
+
+def test_normal_enqueue_must_not_hijack_queued_upgrade_job(tmp_path: Path) -> None:
+    srv = MockCatalogServer()
+    try:
+        cfg, app = _make_runtime(tmp_path, srv.base)
+        rt = app.state.rt
+
+        f = cfg.music_dir / "T" / "测试艺人" / "劫持" / "测试艺人 - 升级任务.flac"
+        _make_flac(f, bit_depth=16, sample_rate=44100)
+        write_tags_and_cover(f, meta={"title": "升级任务", "artists": ["测试艺人"], "album": "劫持", "album_artist": "测试艺人", "isrc": "USHIJ0000001", "source_storefront": "CN"})
+        srv.register_song("US", song_id="8801", isrc="USHIJ0000001", title="升级任务", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"])
+        rt.scanner.scan()
+
+        assert rt.region_upgrade.run_once()["enqueued"] == 1
+        # A normal album/playlist enqueue containing this already-in-library song must NOT promote or overwrite the upgrade job!
+        r = rt.queue.enqueue_batch(
+            [{"apple_song_id": "8801", "isrc": "USHIJ0000001", "title": "升级任务", "artist": "测试艺人", "storefront": "US"}],
+            priority=100,
+        )
+        assert r["queued"] == 0 and r["skipped"] == 1
+        queued = rt.queue.list_jobs(status="queued")
+        assert len(queued) == 1
+        assert queued[0]["payload"].get("source") == "auto_region_upgrade"
+        assert queued[0]["priority"] == REGION_UPGRADE_PRIORITY
+        assert rt.region_upgrade.has_foreground_jobs() is False
+    finally:
+        srv.close()
+
+
+def test_target_changed_and_orphan_queued_are_reevaluated_without_tight_loop(tmp_path: Path, monkeypatch) -> None:
+    srv = MockCatalogServer()
+    try:
+        cfg, app = _make_runtime(tmp_path, srv.base)
+        rt = app.state.rt
+
+        f = cfg.music_dir / "T" / "测试艺人" / "孤儿" / "测试艺人 - 改标签.flac"
+        _make_flac(f, bit_depth=16, sample_rate=44100)
+        write_tags_and_cover(f, meta={"title": "改标签", "artists": ["测试艺人"], "album": "孤儿", "album_artist": "测试艺人", "isrc": "USORP0000001", "source_storefront": "CN"})
+        srv.register_song("US", song_id="8810", isrc="USORP0000001", title="改标签", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"])
+        rt.scanner.scan()
+
+        # 1) Target edited & re-indexed mid-download -> aborted_target_changed releases 'queued' so next round re-evaluates!
+        assert rt.region_upgrade.run_once()["enqueued"] == 1
+        src_24 = tmp_path / "s24.m4a"
+        _make_alac(src_24, bit_depth=24, sample_rate=44100)
+        monkeypatch.setenv("FAKE_HIRO_AUDIO_FILE", str(src_24))
+
+        jid = rt.queue.list_jobs(status="queued")[0]["id"]
+        fetched = rt.queue.fetch_source(jid)
+        assert not isinstance(fetched, dict)
+        write_tags_and_cover(f, meta={"title": "改标签", "artists": ["测试艺人"], "album": "孤儿", "album_artist": "测试艺人", "isrc": "USORP0000001", "source_storefront": "CN", "genre": "Pop"})
+        rt.scanner.index_single_file(f)
+        arch = rt.queue.archive_source(fetched)
+        assert arch["action"] == "aborted_target_changed"
+        assert rt.region_upgrade.status_summary()["counts"]["waiting"] == 0
+
+        # Next run_once re-checks and enqueues again!
+        c2 = rt.region_upgrade.run_once()
+        assert c2["enqueued"] == 1
+
+        # 2) Even if the job row is purged directly from DB (orphan 'queued' check row), status_summary does NOT stay stuck and next round recovers!
+        with rt.db.write() as conn:
+            conn.execute("DELETE FROM jobs")
+        assert rt.region_upgrade.status_summary()["counts"]["waiting"] == 0
+        assert rt.region_upgrade.status_summary()["counts"]["pending"] == 1
+        c3 = rt.region_upgrade.run_once()
+        assert c3["enqueued"] == 1
+    finally:
+        srv.close()
+
+
+def test_stale_disk_mtime_aborts_before_download_with_zero_quota_and_no_tight_loop(tmp_path: Path, monkeypatch) -> None:
+    srv = MockCatalogServer()
+    try:
+        cfg, app = _make_runtime(tmp_path, srv.base)
+        rt = app.state.rt
+
+        f = cfg.music_dir / "T" / "测试艺人" / "磁盘" / "测试艺人 - 磁盘改动.flac"
+        _make_flac(f, bit_depth=16, sample_rate=44100)
+        write_tags_and_cover(f, meta={"title": "磁盘改动", "artists": ["测试艺人"], "album": "磁盘", "album_artist": "测试艺人", "isrc": "USDSK0000001", "source_storefront": "CN"})
+        srv.register_song("US", song_id="8820", isrc="USDSK0000001", title="磁盘改动", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"])
+        rt.scanner.scan()
+
+        assert rt.region_upgrade.run_once()["enqueued"] == 1
+        src_24 = tmp_path / "s24.m4a"
+        _make_alac(src_24, bit_depth=24, sample_rate=44100)
+        monkeypatch.setenv("FAKE_HIRO_AUDIO_FILE", str(src_24))
+
+        # Touch mtime on disk without scanning DB
+        os.utime(f, ns=(1, time.time_ns() + 5_000_000_000))
+        us_before = next(a for a in rt.pool.list_accounts() if a["storefront"] == "US")["daily_remaining"]
+
+        jid = rt.queue.list_jobs(status="queued")[0]["id"]
+        res = rt.queue.process_job(jid)
+        assert res["ok"] is True and res["action"] == "aborted_target_changed"
+        us_after = next(a for a in rt.pool.list_accounts() if a["storefront"] == "US")["daily_remaining"]
+        assert us_after == us_before  # ZERO primary quota consumed!
+
+        # Immediate subsequent run_once does NOT spin in a tight loop while disk is still unscanned!
+        assert rt.region_upgrade.run_once()["enqueued"] == 0
+        # Once scanner updates DB mtime, next run_once immediately picks it up!
+        rt.scanner.scan()
+        assert rt.region_upgrade.run_once()["enqueued"] == 1
+    finally:
+        srv.close()
+
+
+def test_active_playback_defers_auto_upgrade_only_and_ignores_head(tmp_path: Path, monkeypatch) -> None:
+    srv = MockCatalogServer()
+    try:
+        cfg, app = _make_runtime(tmp_path, srv.base)
+        rt = app.state.rt
+
+        f1 = cfg.music_dir / "T" / "测试艺人" / "播放保护" / "测试艺人 - 网页播.flac"
+        f2 = cfg.music_dir / "T" / "测试艺人" / "播放保护" / "测试艺人 - 客户端播.flac"
+        f3 = cfg.music_dir / "T" / "测试艺人" / "播放保护" / "测试艺人 - 转码播.flac"
+        for f, title, isrc, sid in (
+            (f1, "网页播", "USPLY0000001", "8831"),
+            (f2, "客户端播", "USPLY0000002", "8832"),
+            (f3, "转码播", "USPLY0000003", "8833"),
+        ):
+            _make_flac(f, bit_depth=16, sample_rate=44100)
+            write_tags_and_cover(f, meta={"title": title, "artists": ["测试艺人"], "album": "播放保护", "album_artist": "测试艺人", "isrc": isrc, "source_storefront": "CN"})
+            srv.register_song("US", song_id=sid, isrc=isrc, title=title, audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"])
+        rt.scanner.scan()
+
+        src_24 = tmp_path / "s24.m4a"
+        _make_alac(src_24, bit_depth=24, sample_rate=44100)
+        monkeypatch.setenv("FAKE_HIRO_AUDIO_FILE", str(src_24))
+
+        with TestClient(app) as client:
+            assert client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"}).status_code == 200
+            cred = client.get("/api/me/subsonic").json()["credential"]
+            sub_q = {"u": cred["username"], "p": cred["password"], "v": "1.16.1", "c": "probe", "f": "json"}
+            tracks = {t["title"]: t["id"] for t in client.get("/api/library/tracks").json()["items"]}
+
+            assert rt.region_upgrade.run_once()["enqueued"] == 3
+            jobs = {j["payload"]["title"]: j["id"] for j in rt.queue.list_jobs(status="queued")}
+
+            # 1) HEAD /rest/stream MUST NOT mark track as played
+            r_head = client.head("/rest/stream", params={**sub_q, "id": tracks["客户端播"]})
+            assert r_head.status_code == 200
+            assert rt.queue.play_protection_remaining_secs(tracks["客户端播"]) == 0
+
+            # 2) Web GET /api/stream/{id} protects track for ~15 min (defers without failure or attempts)
+            r_web = client.get(f"/api/stream/{tracks['网页播']}")
+            assert r_web.status_code == 200
+            assert rt.queue.play_protection_remaining_secs(tracks["网页播"]) > 0
+            assert rt.queue._claim_queued(jobs["网页播"]) is False
+            res_web = rt.queue.process_job(jobs["网页播"])
+            assert res_web.get("deferred") is True and res_web.get("reason") == "recently_played"
+            j_web = next(j for j in rt.queue.list_jobs() if j["id"] == jobs["网页播"])
+            assert j_web["status"] == "queued" and j_web["attempts"] == 0
+            assert j_web["scheduled_at"] >= int(time.time()) + 14 * 60
+
+            # 3) Subsonic GET /rest/stream (raw) AND transcoded MP3 both record playback protection
+            r_sub = client.get("/rest/stream", params={**sub_q, "id": tracks["客户端播"]})
+            assert r_sub.status_code == 200
+            assert rt.queue.play_protection_remaining_secs(tracks["客户端播"]) > 0
+            assert rt.queue.process_job(jobs["客户端播"]).get("reason") == "recently_played"
+
+            r_trans = client.get("/rest/stream", params={**sub_q, "id": tracks["转码播"], "format": "mp3", "maxBitRate": "192"})
+            assert r_trans.status_code == 200
+            assert rt.queue.play_protection_remaining_secs(tracks["转码播"]) > 0
+            assert rt.queue.process_job(jobs["转码播"]).get("reason") == "recently_played"
+
+            # 4) Manual upgrade is NOT blocked by playback protection!
+            rt.queue.cancel_job(jobs["网页播"])
+            m = rt.audit.match_apple_upgrades([tracks["网页播"]], storefront="US")[0]
+            man = rt.audit.enqueue_upgrades([{"replace_track_id": tracks["网页播"], "candidate": m["candidate"]}])
+            res_man = rt.queue.process_job(man["job_ids"][0])
+            assert res_man["ok"] is True and res_man["action"] == "upgraded"
+
+            # 5) In-memory tracker has bounded capacity (never grows unbounded)
+            for idx in range(2100):
+                rt.queue.note_track_played(f"trk_cap_{idx}")
+            assert len(rt.queue._recent_plays) <= 2048
     finally:
         srv.close()
 

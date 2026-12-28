@@ -1036,6 +1036,8 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         audio_path = resolve_music_file(rt.cfg.music_dir, row["file_path"])
         if not audio_path:
             raise HTTPException(status_code=404, detail="音频文件不存在")
+        if request.method != "HEAD" and row["id"]:
+            rt.queue.note_track_played(str(row["id"]))
         return file_response(audio_path, request)
 
     @app.get("/api/stream/{track_id}")
@@ -1047,7 +1049,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         user: dict[str, Any] = Depends(require_user),
     ):
         with rt.db.read() as conn:
-            row = conn.execute("SELECT file_path FROM tracks WHERE id = ?", (track_id,)).fetchone()
+            row = conn.execute("SELECT id, file_path FROM tracks WHERE id = ?", (track_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="曲目不存在")
         response = _serve_track(row, request)

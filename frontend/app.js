@@ -2201,6 +2201,7 @@ async function renderAudit(root) {
       return;
     }
     const higherEntries = items.map((it) => matchMap.get(it.id)).filter((m) => m && m.matched && m.is_higher);
+    const initialBtnLabel = higherEntries.length ? `一键后台洗版可升级 (${higherEntries.length})` : "一键后台洗版已选 (0)";
     box.innerHTML = `
       <div class="card">
         <div class="card-head">
@@ -2208,7 +2209,7 @@ async function renderAudit(root) {
           <div class="row-actions">
             <button class="btn btn-sm" id="selectTop20Btn" type="button">勾选前 20 首</button>
             <button class="btn btn-sm btn-primary" id="matchAppleBtn" type="button">匹配 Apple 原版（查规格）</button>
-            <button class="btn btn-sm btn-primary" id="enqueueUpgradeBtn" type="button" ${higherEntries.length ? "" : "disabled"}>一键后台洗版可升级 (${higherEntries.length})</button>
+            <button class="btn btn-sm btn-primary" id="enqueueUpgradeBtn" type="button" ${higherEntries.length ? "" : "disabled"}>${initialBtnLabel}</button>
           </div>
         </div>
         <div id="auditUpgradeList" style="display:flex;flex-direction:column;gap:6px;"></div>
@@ -2256,7 +2257,10 @@ async function renderAudit(root) {
         .filter((m) => m && m.matched && m.candidate);
       const btn = $("enqueueUpgradeBtn");
       if (btn) {
-        btn.textContent = `一键后台洗版可升级 (${checkedMatched.length})`;
+        const allHigher = checkedMatched.length > 0 && checkedMatched.every((m) => m.is_higher);
+        btn.textContent = allHigher
+          ? `一键后台洗版可升级 (${checkedMatched.length})`
+          : `一键后台洗版已选 (${checkedMatched.length})`;
         btn.disabled = checkedMatched.length === 0;
       }
     };
@@ -2677,9 +2681,11 @@ async function renderJobs(root) {
       const timeTag = r.elapsed_secs ? `<span class="pill neutral">${esc(r.elapsed_secs)}s</span>` : "";
       const skipNote = r.action === "skipped_not_higher"
         ? `实测规格未更高（${r.new_spec || ""} ≤ ${r.old_spec || ""}），已保留原文件`
-        : (r.action === "aborted_missing_target" || r.action === "aborted_target_changed"
-            ? "原曲目已变动，已安全跳过"
-            : (r.action === "aborted_already_upgraded" ? "已是主区版本，已跳过" : ""));
+        : (r.action === "skipped_lower_quality"
+            ? `实测规格低于原文件（${r.new_spec || ""} < ${r.old_spec || ""}），已保留原文件`
+            : (r.action === "aborted_missing_target" || r.action === "aborted_target_changed"
+                ? "原曲目已变动，已安全跳过"
+                : (r.action === "aborted_already_upgraded" ? "已是主区版本，已跳过" : "")));
       const metaGapTags = (j.status === "succeeded" && (r.action === "imported" || r.action === "upgraded"))
         ? `${r.has_cover === false ? `<span class="pill warn">缺封面</span>` : ""}${r.has_embedded_lyrics === false ? `<span class="pill neutral">无内嵌词</span>` : ""}`
         : "";

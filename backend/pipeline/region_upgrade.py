@@ -276,6 +276,26 @@ class RegionUpgradeService:
             ).fetchone()
         return int(row[0]) if row else 0
 
+    def _reconcile_orphan_queued(self, now: int) -> int:
+        """Reset region_upgrade_checks rows stuck in 'queued' whose job no longer exists or already ended."""
+        active_tids = self._active_upgrade_track_ids()
+        with self.db.write() as conn:
+            queued_rows = conn.execute(
+                "SELECT track_id, next_check_at FROM region_upgrade_checks WHERE status = 'queued'"
+            ).fetchall()
+            orphans = [
+                (now, str(r["track_id"]))
+                for r in queued_rows
+                if str(r["track_id"]) not in active_tids and int(r["next_check_at"] or 0) <= now
+            ]
+            if orphans:
+                conn.executemany(
+                    "UPDATE region_upgrade_checks SET status = 'pending', next_check_at = 0, updated_at = ? "
+                    "WHERE track_id = ? AND status = 'queued'",
+                    orphans,
+                )
+        return len(orphans)
+
     def _select_candidates_to_check(self, primary_sf: str, *, now: int, limit: int) -> list[dict[str, Any]]:
         active_tids = self._active_upgrade_track_ids()
         with self.db.read() as conn:
@@ -298,7 +318,7 @@ class RegionUpgradeService:
                   AND (
                       c.track_id IS NULL
                       OR UPPER(c.target_storefront) != ?
-                      OR c.status = 'pending'
+                      OR (c.status = 'pending' AND (c.next_check_at <= ? OR c.file_mtime_ns != t.mtime_ns OR c.file_size != t.file_size))
                       OR (c.status = 'no_upgrade' AND (c.file_mtime_ns != t.mtime_ns OR c.file_size != t.file_size))
                       OR (c.status = 'ready' AND (c.file_mtime_ns != t.mtime_ns OR c.file_size != t.file_size))
                       OR (c.status IN ('not_in_primary', 'error', 'cancelled') AND c.next_check_at <= ?)
@@ -309,7 +329,7 @@ class RegionUpgradeService:
                     t.created_at DESC
                 LIMIT ?
                 """,
-                (primary_sf, primary_sf, now, limit + len(active_tids) + 10),
+                (primary_sf, primary_sf, now, now, limit + len(active_tids) + 10),
             ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
@@ -620,6 +640,7 @@ class RegionUpgradeService:
 
             lang = str(settings.get("metadata_lang") or "zh-Hans-CN")
             now = int(time.time())
+            self._reconcile_orphan_queued(now)
             limit = max(1, min(REGION_UPGRADE_BATCH_SIZE, int(batch_size)))
             candidates = self._select_candidates_to_check(primary_sf, now=now, limit=limit)
 
@@ -671,6 +692,7 @@ class RegionUpgradeService:
         }
         recent: list[dict[str, Any]] = []
 
+        active_tids = self._active_upgrade_track_ids()
         with self.db.read() as conn:
             if primary_sf:
                 rows = conn.execute(
@@ -690,8 +712,13 @@ class RegionUpgradeService:
                     c_st = str(r["status"] or "")
                     if not c_st or c_sf != primary_sf:
                         counts["pending"] += 1
-                    elif c_st in ("ready", "queued"):
+                    elif c_st == "ready":
                         counts["waiting"] += 1
+                    elif c_st == "queued":
+                        if str(r["id"]) in active_tids:
+                            counts["waiting"] += 1
+                        else:
+                            counts["pending"] += 1
                     elif c_st == "no_upgrade":
                         if int(r["mtime_ns"] or 0) != int(r["file_mtime_ns"] or 0) or int(r["file_size"] or 0) != int(r["c_file_size"] or 0):
                             counts["pending"] += 1

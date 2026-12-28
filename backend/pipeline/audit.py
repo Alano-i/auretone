@@ -555,11 +555,10 @@ class LibraryAuditService:
             strict_sf = normalize_storefront(raw.get("strict_storefront") or cand.get("storefront") or "")
             if strict_sf:
                 payload["strict_storefront"] = strict_sf
-            reason = str(raw.get("reason") or payload.get("reason") or "").strip().lower()
-            if reason == "lyrics" or raw.get("require_higher_quality") is False:
-                payload["require_higher_quality"] = False
-            else:
-                payload["require_higher_quality"] = True
+            # Manual upgrades explicitly chosen by the user may replace same-spec files (e.g. non-Apple -> Apple
+            # original or lyrics refresh), while strictly rejecting actual quality downgrades before install.
+            payload["reject_lower_quality"] = True
+            payload["require_higher_quality"] = bool(raw.get("require_higher_quality", False))
             prepared.append(payload)
         return self.queue.enqueue_batch(prepared, user_id=user_id, priority=80)
 
