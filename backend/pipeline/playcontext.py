@@ -35,6 +35,13 @@ class RecentKeys:
                 self._seen.popitem(last=False)
             return True
 
+    def contains(self, key: Hashable) -> bool:
+        """True if the key was added within the last ``ttl`` seconds."""
+        now = time.monotonic()
+        with self._lock:
+            ts = self._seen.get(key)
+            return ts is not None and now - ts < self.ttl
+
     def discard(self, key: Hashable) -> None:
         with self._lock:
             self._seen.pop(key, None)

@@ -14,13 +14,19 @@ import pytest
 from fastapi.testclient import TestClient
 from mutagen.flac import FLAC
 
-from backend.pipeline import audio, faststream
+from backend.pipeline import audio, faststream, ondemand as ondemand_module
 from backend.pipeline.ondemand import is_various_artists
 from backend.pipeline.playcontext import PlayContexts, RecentKeys
 from backend.workers import queue as queue_module
 from tests.test_opensubsonic_and_ondemand import ADMIN, ARTWORK, MEMBER, Env, _jpeg, _song, audio_sources, env  # noqa: F401
 
-SETTINGS = ("ondemand_prefetch_count", "auto_complete_album_mode", "auto_complete_album_max_tracks", "auto_quota_reserve")
+SETTINGS = (
+    "ondemand_prefetch_count",
+    "ondemand_prefetch_album_first",
+    "auto_complete_album_mode",
+    "auto_complete_album_max_tracks",
+    "auto_quota_reserve",
+)
 IPHONE = {"User-Agent": "AppleCoreMedia/1.0 (iPhone)"}
 
 
@@ -63,6 +69,11 @@ class Catalog:
         kind, *rest = path.split("/")[4:]
         if kind == "charts":
             return {"results": {"songs": [{"data": [self.songs[i] for i in ("60101", "60201", "60102")]}]}}
+        if kind == "artists":
+            if len(rest) == 2 and rest[1] == "albums":
+                return {"data": [self.albums["601"]]}
+            if rest and rest[0] == "100":
+                return {"data": [{"id": "100", "type": "artists", "attributes": {"name": "王力宏", "genreNames": ["Mandopop"], "artwork": {"url": ARTWORK.format("artist100")}}}]}
         found = {"songs": self.songs, "albums": self.albums}.get(kind, {}).get(rest[0] if rest else "")
         return {"data": [found]} if found else {}
 
@@ -87,13 +98,15 @@ class Gate:
 
 
 @pytest.fixture
-def fast(env: Env) -> Env:  # noqa: F811
+def fast(env: Env, monkeypatch: pytest.MonkeyPatch) -> Env:  # noqa: F811
     """On-demand background work is on, but the queue does not run, so that queued jobs can be looked at."""
     catalog = Catalog()
     env.catalog = catalog  # type: ignore[attr-defined]
     env.rt.amp._get_json = catalog.get_json
     env.rt.ondemand.background = True
-    configure(env, ondemand_prefetch_count=0)
+    monkeypatch.setattr(ondemand_module, "STREAM_CONFIRM_DELAY_SECS", 0.0)
+    monkeypatch.setattr(ondemand_module, "ALBUM_COMPLETE_DWELL_SECS", 0.0)
+    configure(env, ondemand_prefetch_count=0, ondemand_prefetch_album_first=False)
     return env
 
 
@@ -120,7 +133,7 @@ def until(condition: Callable[[], Any], timeout: float = 15.0) -> Any:
 def settled(env: Env) -> None:  # noqa: F811
     """Wait for all follow-ups of the plays so far: they run one at a time, and so does prefetching."""
     env.rt.ondemand._followups.submit(lambda: None).result(20)
-    env.rt.ondemand._prefetcher.submit(lambda: None).result(20)
+    assert env.rt.ondemand._prefetcher.wait_idle(20)
     until(lambda: not env.rt.ondemand._archives)
 
 
@@ -619,7 +632,7 @@ def test_play_contexts_are_bounded_and_expire(monkeypatch: pytest.MonkeyPatch) -
 def test_settings_are_validated_and_stored(env: Env) -> None:  # noqa: F811
     web = env.web(ADMIN)
     initial = web.get("/api/settings").json()["settings"]
-    assert [initial[k] for k in SETTINGS] == [1, "off", 20, 50]
+    assert [initial[k] for k in SETTINGS] == [1, True, "off", 20, 50]
     for bad in (
         {"ondemand_prefetch_count": 3}, {"ondemand_prefetch_count": -1}, {"auto_complete_album_mode": "always"},
         {"auto_complete_album_max_tracks": 0}, {"auto_complete_album_max_tracks": 51}, {"auto_quota_reserve": -1}, {"auto_quota_reserve": 401},
@@ -627,7 +640,7 @@ def test_settings_are_validated_and_stored(env: Env) -> None:  # noqa: F811
         resp = web.patch("/api/settings", json={"concurrency": 1, "auto_quota_reserve": 60, **bad})
         assert resp.status_code == 400 and resp.json()["detail"], bad
     assert web.get("/api/settings").json()["settings"] == initial  # nothing is stored from a rejected request
-    wanted = dict(zip(SETTINGS, (0, "album_only", 50, 0)))
+    wanted = dict(zip(SETTINGS, (0, False, "album_only", 50, 0)))
     saved = web.patch("/api/settings", json=wanted).json()["settings"]
     assert saved == {**initial, **wanted} == web.get("/api/settings").json()["settings"]
     assert env.web(MEMBER).patch("/api/settings", json=wanted).status_code == 403
@@ -727,3 +740,563 @@ def test_status_of_another_apple_id_that_waited_for_the_same_download(fast: Env,
         assert job.result(20)["ok"]
     until(lambda: web.get("/api/apple/ondemand/77001").json()["state"] == "ready")
     assert len(fast.downloads) == 1
+
+
+# ---- 6. Preparing track 1 when opening an album -----------------------------
+
+
+def _add_albums(env: Env, count: int, start: int = 800) -> list[str]:
+    ids: list[str] = []
+    for i in range(count):
+        aid = str(start + i)
+        env.catalog.albums[aid] = _album(aid, 3)  # type: ignore[attr-defined]
+        ids.append(aid)
+    return ids
+
+
+def test_open_album_prepares_only_first_song_subsonic_and_webui(fast: Env) -> None:
+    configure(fast, ondemand_prefetch_album_first=True)
+    open_album(fast, "601")
+    settled(fast)
+    opened = jobs(fast, "album_open")
+    assert songs_of(opened) == ["60101"]
+    assert (opened[0]["status"], opened[0]["priority"]) == ("succeeded", 175)
+    assert len(fast.downloads) == 1
+
+    # Opening the same album repeatedly in a short window does not trigger again.
+    for _ in range(3):
+        open_album(fast, "601")
+    settled(fast)
+    assert len(fast.downloads) == 1
+
+    # WebUI opening an online album detail via /api/me/play-context also prepares only track 1.
+    body = {
+        "kind": "album",
+        "key": "US-602",
+        "album_id": "602",
+        "storefront": "US",
+        "songs": [{"id": f"am-song-{i}"} for i in ("60201", "60202", "60203")],
+    }
+    assert fast.web(ADMIN).post("/api/me/play-context", json=body).status_code == 200
+    settled(fast)
+    assert songs_of(jobs(fast, "album_open")) == ["60101", "60201"]
+    assert len(fast.downloads) == 2
+
+    # Explicit prepare_first=False (used when WebUI clicks play on another song) does not trigger track 1.
+    body2 = {
+        "kind": "album",
+        "key": "US-603",
+        "album_id": "603",
+        "storefront": "US",
+        "prepare_first": False,
+        "songs": [{"id": f"am-song-{i}"} for i in ("60301", "60302")],
+    }
+    assert fast.web(ADMIN).post("/api/me/play-context", json=body2).status_code == 200
+    settled(fast)
+    assert songs_of(jobs(fast, "album_open")) == ["60101", "60201"]
+
+
+def test_open_album_picks_track_one_by_disc_and_track_order(fast: Env) -> None:
+    configure(fast, ondemand_prefetch_album_first=True)
+    # Deliberately reverse track order in catalog response so track 1 is not at index 0.
+    fast.catalog.albums["601"]["relationships"]["tracks"]["data"].reverse()  # type: ignore[attr-defined]
+    open_album(fast, "601")
+    settled(fast)
+    assert songs_of(jobs(fast, "album_open")) == ["60101"]
+
+
+def test_open_album_skips_when_first_song_in_library_streaming_or_active_without_falling_through(
+    fast: Env, gate: Gate
+) -> None:
+    # Case 1: Track 1 is already in library -> do nothing, do NOT fall through to track 2.
+    play(fast, "60101")
+    gate.open.set()
+    settled(fast)
+    configure(fast, ondemand_prefetch_album_first=True)
+    open_album(fast, "601")
+    settled(fast)
+    assert jobs(fast, "album_open") == [] and len(fast.downloads) == 1
+
+    # Case 2: Track 1 is currently streaming (archiving in FastStream) -> do nothing, no fallthrough.
+    gate.open.clear()
+    play(fast, "60201", headers={**IPHONE, "Range": "bytes=0-1"})
+    assert gate.reached.wait(5)
+    open_album(fast, "602")
+    assert fast.rt.ondemand._prefetcher.wait_idle(10)
+    assert jobs(fast, "album_open") == []
+    gate.open.set()
+    settled(fast)
+
+    # Case 3: Track 1 already has an active job in queue -> do nothing, no fallthrough.
+    song_60301 = fast.rt.ondemand.lookup_song("60301", "US")
+    fast.rt.queue.enqueue_batch([song_60301], user_id=fast.user("admin")["id"])
+    open_album(fast, "603")
+    settled(fast)
+    assert jobs(fast, "album_open") == []
+
+
+def test_open_20_albums_rapidly_downloads_at_most_first_and_last(fast: Env) -> None:
+    configure(fast, ondemand_prefetch_album_first=True)
+    aids = _add_albums(fast, 20, start=800)
+
+    first_started = threading.Event()
+    release_first = threading.Event()
+    calls = 0
+
+    def before_download() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            first_started.set()
+            assert release_first.wait(15)
+
+    fast.before_download = before_download  # type: ignore[method-assign]
+    open_album(fast, aids[0])
+    assert first_started.wait(10)
+
+    # While album 1 is downloading, rapidly open albums 2..20: latest must replace waiting.
+    for aid in aids[1:]:
+        open_album(fast, aid)
+
+    release_first.set()
+    settled(fast)
+
+    downloaded_songs = songs_of(jobs(fast, "album_open"))
+    assert len(downloaded_songs) <= 2
+    assert downloaded_songs == [f"{aids[0]}01", f"{aids[-1]}01"]
+    assert len(fast.downloads) == 2
+
+
+def test_playing_track_one_while_album_open_preparing_downloads_only_once(fast: Env) -> None:
+    configure(fast, ondemand_prefetch_album_first=True)
+    started = threading.Event()
+    release = threading.Event()
+
+    def before_download() -> None:
+        started.set()
+        assert release.wait(15)
+
+    fast.before_download = before_download  # type: ignore[method-assign]
+    open_album(fast, "601")
+    assert started.wait(10)
+
+    # Occupy all ondemand slots to verify album_open neither took a slot nor blocks joining it.
+    slots = [fast.rt.ondemand._slots.acquire(timeout=1) for _ in range(3)]
+    with ThreadPoolExecutor(1) as pool:
+        try:
+            playing = pool.submit(play, fast, "60101")
+            time.sleep(0.15)
+            assert not playing.done()
+            release.set()
+            resp = playing.result(5)
+            assert resp.status_code == 200
+        finally:
+            release.set()
+            for _ in slots:
+                fast.rt.ondemand._slots.release()
+
+    settled(fast)
+    assert len([d for d in fast.downloads if "i=60101" in d]) == 1
+    assert len(jobs(fast)) == 1
+
+
+@pytest.mark.parametrize("reason", ["off", "quota", "permission", "api_token", "head"])
+def test_open_album_guards(fast: Env, reason: str) -> None:
+    configure(fast, ondemand_prefetch_album_first=(reason != "off"))
+    if reason == "quota":
+        set_quota(fast, 49)
+        open_album(fast, "601")
+    elif reason == "permission":
+        open_album(fast, "601", who="family")
+    elif reason == "api_token":
+        _, raw_rw = fast.rt.auth.create_api_token("bot-rw", created_by_user_id=fast.user("admin")["id"], scope="library_write")
+        body = {"kind": "album", "key": "US-601", "album_id": "601", "storefront": "US", "songs": [{"id": "am-song-60101"}]}
+        resp = fast.client.post("/api/me/play-context", json=body, headers={"Authorization": f"Bearer {raw_rw}"})
+        assert resp.status_code == 200
+    elif reason == "head":
+        params = {"u": "admin", "p": fast.password("admin"), "v": "1.16.1", "c": "test", "f": "json", "id": "am-album-us-601"}
+        resp = fast.client.head("/rest/getAlbum", params=params)
+        assert resp.status_code == 200
+    else:
+        open_album(fast, "601")
+    settled(fast)
+    assert jobs(fast, "album_open") == [] and fast.downloads == []
+
+    # After raising quota back to reserve, reopening succeeds (failed quota check did not poison dedupe).
+    if reason == "quota":
+        set_quota(fast, 50)
+        open_album(fast, "601")
+        settled(fast)
+        assert songs_of(jobs(fast, "album_open")) == ["60101"]
+
+
+def test_open_album_rechecks_quota_before_starting_waiting_download(fast: Env) -> None:
+    configure(fast, ondemand_prefetch_album_first=True)
+    set_quota(fast, 50)  # exactly enough for 1 song; after 1st download remaining becomes 49 (< 50 reserve)
+    started = threading.Event()
+    release = threading.Event()
+    first = True
+
+    def before_download() -> None:
+        nonlocal first
+        if first:
+            first = False
+            started.set()
+            assert release.wait(15)
+
+    fast.before_download = before_download  # type: ignore[method-assign]
+    open_album(fast, "601")
+    assert started.wait(10)
+    open_album(fast, "602")  # queued as waiting while quota is still 50
+    release.set()
+    settled(fast)
+    assert songs_of(jobs(fast, "album_open")) == ["60101"]
+
+
+def test_open_album_failure_does_not_retry_on_repeated_opens(fast: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    configure(fast, ondemand_prefetch_album_first=True)
+    attempts: list[str] = []
+    from backend.apple.hiro_runner import HiroError
+
+    def failing_download(url: str, *args: Any, **kwargs: Any) -> Any:
+        attempts.append(url)
+        raise HiroError("模拟下载失败")
+
+    monkeypatch.setattr(fast.rt.hiro, "download_track", failing_download)
+    open_album(fast, "601")
+    settled(fast)
+    assert len(attempts) == 1
+    assert [j["status"] for j in jobs(fast, "album_open")] == ["failed"]
+
+    # Repeatedly opening the same album (via Subsonic and WebUI) must NOT retry.
+    for _ in range(4):
+        open_album(fast, "601")
+    body = {"kind": "album", "key": "US-601", "album_id": "601", "storefront": "US", "songs": [{"id": "am-song-60101"}]}
+    assert fast.web(ADMIN).post("/api/me/play-context", json=body).status_code == 200
+    settled(fast)
+    assert len(attempts) == 1
+
+
+def test_open_album_does_not_trigger_prefetch_autocomplete_or_play_history(fast: Env) -> None:
+    configure(fast, ondemand_prefetch_album_first=True, ondemand_prefetch_count=2, auto_complete_album_mode="all")
+    open_album(fast, "601")
+    settled(fast)
+    assert songs_of(jobs(fast, "album_open")) == ["60101"]
+    assert jobs(fast, "prefetch") == []
+    assert jobs(fast, "album_autocomplete") == []
+    with fast.rt.db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM user_play_history").fetchone()[0] == 0
+
+
+def test_non_album_endpoints_never_trigger_album_open(fast: Env) -> None:
+    configure(fast, ondemand_prefetch_album_first=True)
+    # 1. Chart / virtual playlist via Subsonic
+    fast.call("getPlaylist", id="am-chart-top-us")
+    # 2. Playlist via WebUI play-context
+    pl_body = {"kind": "playlist", "key": "pl1", "storefront": "US", "songs": [{"id": "am-song-60101"}, {"id": "am-song-60102"}]}
+    assert fast.web(ADMIN).post("/api/me/play-context", json=pl_body).status_code == 200
+    # 3. getAlbumInfo2 and getAlbumInfo
+    fast.call("getAlbumInfo2", id="am-album-us-601")
+    fast.call("getAlbumInfo", id="am-album-us-601")
+    # 4. Artist page
+    fast.call("getArtist", id="am-artist-us-100")
+    # 5. Search
+    fast.call("search3", query="专辑601")
+    settled(fast)
+    assert jobs(fast, "album_open") == [] and fast.downloads == []
+
+
+def test_get_album_response_does_not_wait_for_download(fast: Env) -> None:
+    configure(fast, ondemand_prefetch_album_first=True)
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocked_download() -> None:
+        started.set()
+        assert release.wait(15)
+
+    fast.before_download = blocked_download  # type: ignore[method-assign]
+    t0 = time.monotonic()
+    resp = fast.call("getAlbum", id="am-album-us-601")
+    elapsed = time.monotonic() - t0
+    assert resp["album"]["id"] == "am-album-us-601"
+    assert elapsed < 2.0  # returned immediately without waiting for release
+    assert started.wait(5)
+    assert not release.is_set()
+    release.set()
+    settled(fast)
+    assert songs_of(jobs(fast, "album_open")) == ["60101"]
+
+
+def test_next_song_prefetch_has_priority_over_album_open(fast: Env) -> None:
+    configure(fast, ondemand_prefetch_album_first=True, ondemand_prefetch_count=1)
+    # Pre-download 60101 so playing it triggers next-song prefetch for 60102 immediately without blocking on 60101.
+    play(fast, "60101")
+    settled(fast)
+
+    order: list[str] = []
+    first_started = threading.Event()
+    release_first = threading.Event()
+    orig_download = fast.rt.hiro.download_track
+
+    def tracked_download(url: str, *args: Any, **kwargs: Any) -> Any:
+        sid = url.split("i=")[-1]
+        order.append(sid)
+        if sid == "60201":
+            first_started.set()
+            assert release_first.wait(15)
+        return orig_download(url, *args, **kwargs)
+
+    fast.rt.hiro.download_track = tracked_download  # type: ignore[method-assign]
+    # 1. Start album_open for 602 (occupies the single prefetch worker).
+    open_album(fast, "602")
+    assert first_started.wait(10)
+    # 2. While 60201 is downloading, queue another album_open (60301) FIRST, then trigger next-song prefetch (60102).
+    open_album(fast, "603")
+    fast.rt.ondemand.contexts.remember(
+        fast.user("admin")["id"], "album", "am-album-us-601", [{"id": "am-song-60101"}, {"id": "am-song-60102"}], album_id="601", storefront="US"
+    )
+    fast.rt.ondemand._plays = RecentKeys(600)
+    play(fast, "60101")
+    fast.rt.ondemand._followups.submit(lambda: None).result(10)
+
+    # 3. Release 60201 -> prefetch (60102) MUST run before waiting album_open (60301).
+    release_first.set()
+    settled(fast)
+    assert order == ["60201", "60102", "60301"]
+
+
+def test_job_result_records_playable_secs(fast: Env, gate: Gate) -> None:
+    # FLAC + FastStream: playable_secs is recorded when FastStream is published, before slow archiving finishes.
+    play(fast, "60101", headers={**IPHONE, "Range": "bytes=0-1"})
+    assert gate.reached.wait(5)
+    time.sleep(0.35)
+    gate.open.set()
+    settled(fast)
+    flac_job = jobs(fast)[0]
+    flac_res = json.loads(flac_job["result_json"])
+    assert isinstance(flac_res["playable_secs"], float)
+    assert isinstance(flac_res["elapsed_secs"], float)
+    assert 0.1 <= flac_res["playable_secs"] < flac_res["elapsed_secs"]
+
+    # ALAC output (no FastStream): playable_secs equals elapsed_secs.
+    configure(fast, output_format="alac")
+    play(fast, "60102")
+    settled(fast)
+    alac_job = next(j for j in jobs(fast) if j["payload"]["apple_song_id"] == "60102")
+    alac_res = json.loads(alac_job["result_json"])
+    assert isinstance(alac_res["playable_secs"], float)
+    assert alac_res["playable_secs"] == alac_res["elapsed_secs"]
+
+
+# ---- 7. Real playback confirmation (scrobble now-playing) & completion dwell ----
+
+
+def scrobble_now_playing(env: Env, song: str | list[str], who: str = "admin", client: str = "Arpeggi") -> dict[str, Any]:
+    ids = [song] if isinstance(song, str) else song
+    formatted = [s if s.startswith(("trk_", "am-song-")) else f"am-song-{s}" for s in ids]
+    return env.call("scrobble", who, id=formatted, submission="false", c=client)
+
+
+def test_scrobbling_client_ignores_ahead_stream_preloads(fast: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Log replay: after client is known to scrobble, 1 real play + 5 stream-only preloads only trigger song 1."""
+    monkeypatch.setattr(ondemand_module, "STREAM_CONFIRM_DELAY_SECS", 0.15)
+    monkeypatch.setattr(ondemand_module, "ALBUM_COMPLETE_DWELL_SECS", 0.15)
+    configure(fast, ondemand_prefetch_count=1, auto_complete_album_mode="all")
+
+    aids = _add_albums(fast, 6, start=900)
+    # Each album has tracks 01, 02, 03; put [90001, 90002, 90101, 90102, ...] in playlist so every track 01 has an unstreamed next song 02.
+    playlist_songs = [{"id": f"am-song-{a}0{n}"} for a in aids for n in (1, 2)]
+    fast.rt.ondemand.contexts.remember(fast.user("admin")["id"], "playlist", "pl-log", playlist_songs, storefront="US")
+
+    # Song 1: stream + scrobble(submission=false)
+    play(fast, f"{aids[0]}01", c="Arpeggi")
+    scrobble_now_playing(fast, f"{aids[0]}01", client="Arpeggi")
+    # Now Arpeggi preloads 5 more songs via /rest/stream WITHOUT sending scrobble?submission=false.
+    for aid in aids[1:]:
+        play(fast, f"{aid}01", c="Arpeggi")
+
+    time.sleep(0.35)
+    settled(fast)
+
+    # Next-song prefetch triggered ONLY for song 1 (90001 -> 90002), not for 90101..90501.
+    assert songs_of(jobs(fast, "prefetch")) == [f"{aids[0]}02"]
+    # Album completion triggered ONLY for album 900 (90003; 90002 already prefetched), NOT for albums 901..905.
+    completed = songs_of(jobs(fast, "album_autocomplete"))
+    assert completed and all(s.startswith(aids[0]) for s in completed)
+
+
+def test_first_time_client_scrobble_after_stream_cancels_pending_stream_timers(
+    fast: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """First-time client: stream arrives first (+ 5 preloads), scrobble arrives 0.1s later -> only song 1 fires once."""
+    monkeypatch.setattr(ondemand_module, "STREAM_CONFIRM_DELAY_SECS", 0.4)
+    monkeypatch.setattr(ondemand_module, "ALBUM_COMPLETE_DWELL_SECS", 0.15)
+    configure(fast, ondemand_prefetch_count=1, auto_complete_album_mode="all")
+
+    aids = _add_albums(fast, 6, start=910)
+    playlist_songs = [{"id": f"am-song-{a}0{n}"} for a in aids for n in (1, 2)]
+    fast.rt.ondemand.contexts.remember(fast.user("admin")["id"], "playlist", "pl-first", playlist_songs, storefront="US")
+
+    # Client has NEVER been seen before: stream song 1 and 5 preloads before any scrobble arrives.
+    for aid in aids:
+        play(fast, f"{aid}01", c="NewArpeggi")
+    assert len(fast.rt.ondemand._pending_streams[(fast.user("admin")["id"], "subsonic:newarpeggi")]) == 6
+
+    # 0.1s later, now-playing arrives for song 1 only.
+    time.sleep(0.1)
+    scrobble_now_playing(fast, f"{aids[0]}01", client="NewArpeggi")
+    assert (fast.user("admin")["id"], "subsonic:newarpeggi") in fast.rt.ondemand._scrobbling_clients
+    assert (fast.user("admin")["id"], "subsonic:newarpeggi") not in fast.rt.ondemand._pending_streams
+
+    # Wait past both STREAM_CONFIRM_DELAY_SECS and ALBUM_COMPLETE_DWELL_SECS.
+    time.sleep(0.55)
+    settled(fast)
+
+    assert songs_of(jobs(fast, "prefetch")) == [f"{aids[0]}02"]
+    completed = songs_of(jobs(fast, "album_autocomplete"))
+    assert completed and all(s.startswith(aids[0]) for s in completed)
+    assert len([j for j in jobs(fast, "prefetch") if j["payload"]["apple_song_id"] == f"{aids[0]}02"]) == 1
+
+
+def test_non_scrobbling_client_still_triggers_prefetch_and_completion_after_delay(
+    fast: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ondemand_module, "STREAM_CONFIRM_DELAY_SECS", 0.15)
+    monkeypatch.setattr(ondemand_module, "ALBUM_COMPLETE_DWELL_SECS", 0.15)
+    configure(fast, ondemand_prefetch_count=1, auto_complete_album_mode="album_only")
+
+    open_album(fast, "601")
+    play(fast, "60101", c="SilentPlayer")
+    # Immediately after stream, delayed timer has not fired yet.
+    settled(fast)
+    assert jobs(fast, "prefetch") == [] and jobs(fast, "album_autocomplete") == []
+
+    # After STREAM_CONFIRM_DELAY_SECS + ALBUM_COMPLETE_DWELL_SECS, both prefetch and album completion fire.
+    until(lambda: songs_of(jobs(fast, "prefetch")) == ["60102"], timeout=5.0)
+    until(lambda: songs_of(jobs(fast, "album_autocomplete")) == ["60102", "60103", "60104", "60105"] or songs_of(jobs(fast, "album_autocomplete")) == ["60103", "60104", "60105"], timeout=5.0)
+    settled(fast)
+    assert songs_of(jobs(fast, "prefetch")) == ["60102"]
+    assert set(songs_of(jobs(fast, "album_autocomplete"))) >= {"60103", "60104", "60105"}
+
+
+@pytest.mark.parametrize("via", ["subsonic", "webui"])
+def test_rapid_skipping_only_completes_last_song_after_dwell(
+    fast: Env, monkeypatch: pytest.MonkeyPatch, via: str
+) -> None:
+    monkeypatch.setattr(ondemand_module, "STREAM_CONFIRM_DELAY_SECS", 0.2)
+    monkeypatch.setattr(ondemand_module, "ALBUM_COMPLETE_DWELL_SECS", 0.35)
+    configure(fast, ondemand_prefetch_count=1, auto_complete_album_mode="all")
+
+    aids = _add_albums(fast, 3, start=920)
+    web = fast.web(ADMIN)
+
+    # Rapidly skip across 3 songs (well within ALBUM_COMPLETE_DWELL_SECS).
+    for aid in aids:
+        if via == "subsonic":
+            scrobble_now_playing(fast, f"{aid}01", client="Arpeggi")
+        else:
+            assert web.post(f"/api/apple/ondemand/{aid}01", params={"context": "album"}).status_code == 200
+            assert web.get(f"/api/apple/stream/{aid}01", params={"context": "album"}).status_code == 200
+        time.sleep(0.05)
+
+    # Before dwell expires, nothing has been auto-completed yet.
+    settled(fast)
+    assert jobs(fast, "album_autocomplete") == []
+
+    # After dwell expires on song 3, ONLY album 3 (922) is completed; albums 1 & 2 were cancelled.
+    until(lambda: songs_of(jobs(fast, "album_autocomplete")) == [f"{aids[2]}02", f"{aids[2]}03"], timeout=5.0)
+    settled(fast)
+    assert songs_of(jobs(fast, "album_autocomplete")) == [f"{aids[2]}02", f"{aids[2]}03"]
+
+
+def test_cached_song_with_only_scrobble_triggers_prefetch_and_completion(
+    fast: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ondemand_module, "STREAM_CONFIRM_DELAY_SECS", 0.2)
+    monkeypatch.setattr(ondemand_module, "ALBUM_COMPLETE_DWELL_SECS", 0.15)
+    configure(fast, ondemand_prefetch_count=1, auto_complete_album_mode="album_only")
+
+    open_album(fast, "601")
+    # No /rest/stream at all — player had track 1 cached and only sent scrobble?submission=false.
+    scrobble_now_playing(fast, "60101", client="Arpeggi")
+
+    # Next-song prefetch runs immediately (without waiting for album dwell).
+    until(lambda: songs_of(jobs(fast, "prefetch")) == ["60102"], timeout=5.0)
+    # Album completion runs after dwell.
+    until(lambda: set(songs_of(jobs(fast, "album_autocomplete"))) >= {"60103", "60104", "60105"}, timeout=5.0)
+    settled(fast)
+    assert songs_of(jobs(fast, "prefetch")) == ["60102"]
+
+
+def test_scrobble_now_playing_multiple_ids_errors_history_and_api_token(
+    fast: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ondemand_module, "STREAM_CONFIRM_DELAY_SECS", 0.2)
+    monkeypatch.setattr(ondemand_module, "ALBUM_COMPLETE_DWELL_SECS", 0.05)
+    configure(fast, ondemand_prefetch_count=1, auto_complete_album_mode="all")
+
+    # Pre-import 60101 so we have a local trk_ ID for history verification.
+    play(fast, "60101")
+    settled(fast)
+    with fast.rt.db.read() as conn:
+        tid = conn.execute("SELECT id FROM tracks WHERE apple_song_id = '60101'").fetchone()["id"]
+    fast.rt.ondemand._plays = RecentKeys(600)
+    fast.rt.ondemand._completed_albums = RecentKeys(1800)
+
+    # 1. Invalid ID / missing ID keep existing Subsonic error codes.
+    assert fast.error("scrobble", submission="false") == 10
+    assert fast.error("scrobble", id="no-such-track", submission="false") == 70
+    assert fast.error("scrobble", id=[tid, "no-such-track"], submission="false") == 70
+
+    # 2. Multiple IDs on submission=false: only first ID triggers now-playing; no play history written.
+    aids = _add_albums(fast, 3, start=930)
+    scrobble_now_playing(fast, [f"{aids[0]}01", f"{aids[1]}01"], client="Arpeggi")
+    until(lambda: len(jobs(fast, "album_autocomplete")) > 0, timeout=5.0)
+    settled(fast)
+    assert songs_of(jobs(fast, "album_autocomplete")) == [f"{aids[0]}02", f"{aids[0]}03"]
+    with fast.rt.db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM user_play_history").fetchone()[0] == 0
+
+    # 3. submission=false on local track still does NOT write history; submission=true DOES write history.
+    scrobble_now_playing(fast, tid, client="Arpeggi")
+    with fast.rt.db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM user_play_history").fetchone()[0] == 0
+    fast.call("scrobble", id=tid, submission="true", c="Arpeggi")
+    with fast.rt.db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM user_play_history WHERE track_id = ?", (tid,)).fetchone()[0] == 1
+
+    # 4. API token principal never triggers play follow-ups.
+    api_user = {"id": "tok:1", "role": "library_write", "is_api_token": True}
+    fast.rt.ondemand.on_now_playing(api_user, f"am-song-{aids[2]}01", client="subsonic:bot")
+    fast.rt.ondemand.on_stream_play(api_user, f"am-song-{aids[2]}01", client="subsonic:bot")
+    fast.rt.ondemand.on_play(api_user, f"am-song-{aids[2]}01", context="album", client="web")
+    settled(fast)
+    assert not any(s.startswith(aids[2]) for s in songs_of(jobs(fast)))
+
+
+def test_delayed_play_constants_defaults() -> None:
+    assert ondemand_module.STREAM_CONFIRM_DELAY_SECS == 3.0
+    assert ondemand_module.ALBUM_COMPLETE_DWELL_SECS == 30.0
+
+
+def test_delayed_play_timers_cancel_cleanly_on_stop(
+    fast: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ondemand_module, "STREAM_CONFIRM_DELAY_SECS", 3.0)
+    monkeypatch.setattr(ondemand_module, "ALBUM_COMPLETE_DWELL_SECS", 30.0)
+
+    configure(fast, ondemand_prefetch_count=1, auto_complete_album_mode="all")
+    open_album(fast, "601")
+    # Arm both a 3s stream confirmation timer and a 30s album completion timer.
+    play(fast, "60101", c="SlowClient")
+    scrobble_now_playing(fast, "60201", client="Arpeggi")
+    fast.rt.ondemand._followups.submit(lambda: None).result(5)
+    assert fast.rt.ondemand._pending_streams
+    assert fast.rt.ondemand._pending_completions
+
+    t0 = time.monotonic()
+    fast.rt.ondemand.stop()
+    assert time.monotonic() - t0 < 2.0
+    assert not fast.rt.ondemand._pending_streams
+    assert not fast.rt.ondemand._pending_completions

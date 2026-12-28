@@ -628,12 +628,16 @@ async function enqueueCatalogSongs(items) {
   }
 }
 
-/** Tell the server which list is being played, so that it can fetch the next songs ahead. */
-async function sendPlayContext(songs, context) {
+/** Tell the server which list is being viewed or played, so it can prepare track 1 or prefetch the next songs. */
+async function sendPlayContext(songs, context, { prepareFirst = false } = {}) {
   try {
     await apiFetch("/api/me/play-context", {
       method: "POST",
-      body: { ...context, songs: songs.slice(0, 500).map((s) => ({ id: `am-song-${s.apple_song_id}`, isrc: s.isrc || "" })) },
+      body: {
+        ...context,
+        prepare_first: prepareFirst,
+        songs: songs.slice(0, 500).map((s) => ({ id: `am-song-${s.apple_song_id}`, isrc: s.isrc || "" })),
+      },
     });
   } catch (_) {} // only costs the prefetching
 }
@@ -677,7 +681,7 @@ async function playCatalogSong(it, songs, context) {
   const request = player.listRequests;
   const kind = context ? context.kind : "search";
   try {
-    if (context) await sendPlayContext(songs, context);
+    if (context) await sendPlayContext(songs, context, { prepareFirst: false });
     const params = new URLSearchParams({ storefront: it.storefront || "", context: kind });
     const res = await apiFetch(`/api/apple/ondemand/${encodeURIComponent(it.apple_song_id)}?${params}`, { method: "POST" });
     if (res.fetched) pollJobBadge();
@@ -950,6 +954,9 @@ async function renderDiscover(root) {
       storefront: res.storefront,
       album_id: res.kind === "album" ? res.resource_id : "",
     } : null;
+    if (res.kind === "album" && items.length && canOndemand()) {
+      void sendPlayContext(items, context, { prepareFirst: true });
+    }
     const list = renderCatalogSongs(previewBox.querySelector(".preview-rows"), items, { selectable: canQueue, context, onChange: () => sync() });
     act("close").addEventListener("click", () => {
       previewSeq += 1;
@@ -1798,7 +1805,7 @@ async function renderJobs(root) {
         ? `<span class="pill hires">Hi-Res ${r.bit_depth || 24}bit/${r.sample_rate ? `${(r.sample_rate / 1000).toFixed(r.sample_rate % 1000 ? 1 : 0)}kHz` : ""}</span>`
         : (r.quality_tier === "LOSSLESS" ? `<span class="pill lossless">${esc((r.codec || "FLAC").toUpperCase())}</span>` : "");
       const sizeTag = r.file_size ? `<span class="pill neutral">${esc(fmtBytes(r.file_size))}</span>` : "";
-      const kindLabel = { prefetch: "智能预取", album_autocomplete: "专辑补齐" }[p.source] || (j.kind === "ondemand" ? "在线点播" : "");
+      const kindLabel = { prefetch: "智能预取", album_open: "打开专辑", album_autocomplete: "专辑补齐" }[p.source] || (j.kind === "ondemand" ? "在线点播" : "");
       const kindTag = kindLabel ? `<span class="pill neutral">${kindLabel}</span>` : "";
       const timeTag = r.elapsed_secs ? `<span class="pill neutral">${esc(r.elapsed_secs)}s</span>` : "";
       const metaGapTags = (j.status === "succeeded" && (r.action === "imported" || r.action === "upgraded"))
@@ -2321,6 +2328,13 @@ async function renderSettings(root) {
 
     <div class="card" id="fastPlayCard">
       <div class="card-head"><h3 class="card-title">在线点播提速与专辑自动补全</h3></div>
+      <div class="field fastplay-toggle">
+        <label class="switch switch-title">
+          <input type="checkbox" role="switch" id="cfgAlbumFirst" ${s.ondemand_prefetch_album_first ? "checked" : ""} />
+          <span>打开专辑时提前备好第 1 首</span>
+        </label>
+        <span class="field-hint">打开在线专辑时在后台提前下载第 1 首，点击即可秒播。每打开一张第 1 首未入库的专辑会用掉 1 首日配额，剩余低于保底值时自动暂停。</span>
+      </div>
       <div class="settings-grid">
         <label class="field">
           <span>智能下一首预取</span>
@@ -2344,7 +2358,7 @@ async function renderSettings(root) {
         <label class="field">
           <span>自动任务日配额保底（首）</span>
           <input type="number" id="cfgQuotaReserve" value="${esc(s.auto_quota_reserve)}" min="0" max="400" step="1" inputmode="numeric" required />
-          <span class="field-hint">可用账号今日剩余总额低于此值时，暂停预取与自动补全专辑。</span>
+          <span class="field-hint">可用账号今日剩余总额低于此值时，暂停打开专辑预备、预取与自动补全专辑。</span>
         </label>
       </div>
       <div class="form-msg" id="fastPlayMsg" role="alert"></div>
@@ -2476,12 +2490,14 @@ async function renderSettings(root) {
       const { settings } = await apiFetch("/api/settings", {
         method: "PATCH",
         body: {
+          ondemand_prefetch_album_first: $("cfgAlbumFirst").checked,
           ondemand_prefetch_count: Number($("cfgPrefetch").value),
           auto_complete_album_mode: $("cfgAlbumMode").value,
           auto_complete_album_max_tracks: Number($("cfgAlbumMax").value),
           auto_quota_reserve: Number($("cfgQuotaReserve").value),
         },
       });
+      $("cfgAlbumFirst").checked = Boolean(settings.ondemand_prefetch_album_first);
       $("cfgPrefetch").value = String(settings.ondemand_prefetch_count);
       $("cfgAlbumMode").value = settings.auto_complete_album_mode;
       $("cfgAlbumMax").value = settings.auto_complete_album_max_tracks;

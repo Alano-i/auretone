@@ -14,7 +14,7 @@ import logging
 import re
 import threading
 import time
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import nullcontext
@@ -43,10 +43,16 @@ FALLBACK_STOREFRONTS = ("TW", "HK", "US", "JP", "CN")
 FORBIDDEN_MESSAGE = "仅管理员或已授权成员可点播库外歌曲"
 ARCHIVE_WORKERS = 2
 SHUTDOWN_GRACE_SECS = 8.0  # for unfinished archives; whatever is cut off is redone after the restart
-ONDEMAND_PRIORITY, PREFETCH_PRIORITY, AUTOCOMPLETE_PRIORITY = 0, 150, 200  # manual and subscription jobs have 100
+ONDEMAND_PRIORITY, PREFETCH_PRIORITY, ALBUM_OPEN_PRIORITY, AUTOCOMPLETE_PRIORITY = 0, 150, 175, 200  # manual and subscription jobs have 100
 PREFETCH_LOOKAHEAD = 50
 PLAY_TTL_SECS = 600.0  # a player's many requests for one song count as one play
+STREAM_CONFIRM_DELAY_SECS = 3.0  # wait for a client's "now playing" scrobble before acting on /rest/stream
+ALBUM_COMPLETE_DWELL_SECS = 30.0  # how long a user must stay on a song before auto-completing its album
+ALBUM_OPEN_TTL_SECS = 600.0  # repeated opens of one album in a short window trigger only once
+ALBUM_OPEN_FAIL_TTL_SECS = 1800.0  # failed album-open downloads do not retry on repeated opens
 AUTOCOMPLETE_TTL_SECS = 1800.0
+SCROBBLING_CLIENTS_MAX = 1000
+BACKGROUND_PREFETCH_SOURCES = ("prefetch", "album_open")
 VARIOUS_ARTISTS = {normalize_artist_token(n) for n in ("Various Artists", "Various", "V.A.", "V/A", "VA", "合辑", "合輯", "ヴァリアス・アーティスト")}
 VARIOUS_ARTISTS_WORDS = ("群星", "眾星", "variousartists")
 
@@ -71,6 +77,120 @@ class Playback:
 def is_various_artists(name: object) -> bool:
     norm = normalize_artist_token(name)
     return norm in VARIOUS_ARTISTS or any(word in norm for word in VARIOUS_ARTISTS_WORDS)
+
+
+def _first_album_song(songs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the album's track 1 in album order (by disc/track number when present, else the first entry)."""
+    if not songs:
+        return None
+    if all(int(s.get("track") or s.get("track_no") or 0) > 0 for s in songs):
+        return min(
+            songs,
+            key=lambda s: (int(s.get("discNumber") or s.get("disc_no") or 1), int(s.get("track") or s.get("track_no") or 0)),
+        )
+    return songs[0]
+
+
+class PrefetchWorker:
+    """Single background worker for automatic downloads: next-song prefetch first, then latest-opened album per user."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._high: deque[tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any], Future[Any]]] = deque()
+        self._albums: OrderedDict[str, Callable[[], None]] = OrderedDict()
+        self._running = False
+        self._stopped = False
+        self._thread: threading.Thread | None = None
+
+    def _ensure_started(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._run, name="ondemand-prefetch", daemon=True)
+            self._thread.start()
+
+    def submit(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> Future[T]:
+        """Queue a high-priority task (next-song prefetch), always served ahead of album-open preparation."""
+        future: Future[T] = Future()
+        with self._lock:
+            if self._stopped:
+                future.cancel()
+                return future
+            self._high.append((fn, args, kwargs, future))
+            self._ensure_started()
+            self._cond.notify_all()
+        return future
+
+    def schedule_album(self, user_id: str, fn: Callable[[], None]) -> None:
+        """Keep at most one waiting album-open task per user; a newer album replaces any unstarted one."""
+        with self._lock:
+            if self._stopped:
+                return
+            self._albums[user_id] = fn
+            self._ensure_started()
+            self._cond.notify_all()
+
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._lock:
+            while self._running or self._high or self._albums:
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return False
+                    self._cond.wait(rem)
+                else:
+                    self._cond.wait()
+            return True
+
+    def start(self) -> None:
+        with self._lock:
+            self._stopped = False
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+            while self._high:
+                _, _, _, fut = self._high.popleft()
+                fut.cancel()
+            self._albums.clear()
+            self._cond.notify_all()
+            thread = self._thread
+        if thread and thread.is_alive():
+            thread.join(timeout=2.0)
+
+    def _run(self) -> None:
+        while True:
+            high_item = None
+            album_fn = None
+            with self._lock:
+                while not self._stopped and not self._high and not self._albums:
+                    self._cond.wait()
+                if self._stopped:
+                    return
+                if self._high:
+                    high_item = self._high.popleft()
+                else:
+                    _, album_fn = self._albums.popitem(last=False)
+                self._running = True
+            try:
+                if high_item is not None:
+                    fn, args, kwargs, fut = high_item
+                    if fut.set_running_or_notify_cancel():
+                        try:
+                            res = fn(*args, **kwargs)
+                        except BaseException as exc:
+                            fut.set_exception(exc)
+                        else:
+                            fut.set_result(res)
+                elif album_fn is not None:
+                    album_fn()
+            except Exception:
+                logger.exception("Prefetch worker task failed")
+            finally:
+                with self._lock:
+                    self._running = False
+                    if not self._high and not self._albums:
+                        self._cond.notify_all()
 
 
 class SingleFlight:
@@ -130,25 +250,43 @@ class OnDemandStreamService:
         self.contexts = PlayContexts()
         self._archiver = ThreadPoolExecutor(max_workers=ARCHIVE_WORKERS, thread_name_prefix="ondemand-archive")
         self._followups = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ondemand-followup")
-        self._prefetcher = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ondemand-prefetch")
+        self._prefetcher = PrefetchWorker()
         self._archives: set[Future[Any]] = set()
         self._archives_lock = threading.Lock()
         self._wanted: Counter[Key] = Counter()  # recordings somebody waits for while the queue downloads them
         self._wanted_lock = threading.Lock()
         self._plays = RecentKeys(PLAY_TTL_SECS)
+        self._opened_albums = RecentKeys(ALBUM_OPEN_TTL_SECS)
+        self._album_open_failures = RecentKeys(ALBUM_OPEN_FAIL_TTL_SECS)
         self._completed_albums = RecentKeys(AUTOCOMPLETE_TTL_SECS)
+        self._play_lock = threading.Lock()
+        self._scrobbling_clients: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._pending_streams: dict[tuple[str, str], list[threading.Timer]] = {}
+        self._pending_completions: dict[tuple[str, str], tuple[str, threading.Timer]] = {}
         queue.on_source = self._offer_source
 
     def start(self) -> None:
         self._stopping = False
+        self._prefetcher.start()
         self.streams.open()
 
     def stop(self) -> None:
         self._stopping = True
+        self._cancel_delayed_plays()
+        self._prefetcher.stop()
         with self._archives_lock:
             pending = list(self._archives)
         wait([call for call in pending if not call.cancel()], timeout=SHUTDOWN_GRACE_SECS)
         self.streams.close()
+
+    def _cancel_delayed_plays(self) -> None:
+        with self._play_lock:
+            stream_timers = [t for group in self._pending_streams.values() for t in group]
+            self._pending_streams.clear()
+            comp_timers = [t for _, t in self._pending_completions.values()]
+            self._pending_completions.clear()
+        for timer in (*stream_timers, *comp_timers):
+            timer.cancel()
 
     def _forget_archive(self, call: Future[Any]) -> None:
         with self._archives_lock:
@@ -365,8 +503,8 @@ class OnDemandStreamService:
     def _obtain(self, song: dict[str, Any], user: dict[str, Any], source: str, timeout: float) -> Playback:
         deadline = time.monotonic() + timeout
         while True:
-            # Prefetching has a worker thread of its own, so it never takes a slot from somebody who is waiting.
-            with nullcontext() if source == "prefetch" else self._slots:
+            # Prefetching and album-open preparation have a worker thread of their own, so they never take a slot from somebody who is waiting.
+            with nullcontext() if source in BACKGROUND_PREFETCH_SOURCES else self._slots:
                 local = self.find_local(song)
                 if local:
                     return Playback(track=local)
@@ -381,7 +519,10 @@ class OnDemandStreamService:
                 stale = match_library_tracks(self.db, [song])[0]
                 if stale:  # indexed, but its file is gone: take over the row so favorites and playlists survive
                     payload["replace_track_id"] = stale["id"]
-                priority = PREFETCH_PRIORITY if source == "prefetch" else ONDEMAND_PRIORITY
+                priority = {
+                    "prefetch": PREFETCH_PRIORITY,
+                    "album_open": ALBUM_OPEN_PRIORITY,
+                }.get(source, ONDEMAND_PRIORITY)
                 job_id, mine = self.queue.claim_song(payload, user_id=user["id"], priority=priority)
                 if mine:
                     return self._run_job(job_id, song)
@@ -409,7 +550,9 @@ class OnDemandStreamService:
         if not self.background or source.output_format != "flac":
             return None
         try:
-            return self.streams.publish(source.result.audio_path, {**song, **{k: v for k, v in source.meta.items() if v}})
+            stream = self.streams.publish(source.result.audio_path, {**song, **{k: v for k, v in source.meta.items() if v}})
+            source.playable_at = time.monotonic()
+            return stream
         except Exception as exc:
             logger.warning("Apple song %s cannot be played before it is archived: %s", song.get("apple_song_id"), exc)
             return None
@@ -462,33 +605,240 @@ class OnDemandStreamService:
         stream = self._publish(source, source.meta) if wanted else None
         return (lambda outcome: self._settle(stream, outcome)) if stream else None
 
+    # ---- when an album is opened: prepare its first song ------------------
+
+    def on_open_album(self, user: dict[str, Any], album_key: str, songs: list[dict[str, Any]], *, storefront: str = "") -> None:
+        """Note that ``user`` opened an album; only enqueues track 1 in memory so the request returns immediately."""
+        if not self.background or self._stopping:
+            return
+        if user.get("is_api_token") or user.get("role") not in ("admin", "member") or not self.is_allowed(user):
+            return
+        first = _first_album_song(songs)
+        if not first:
+            return
+        first_id = str(first.get("id") or "")
+        if not first_id.startswith("am-song-"):
+            return
+        adam_id = first_id.removeprefix("am-song-").strip()
+        if not re.fullmatch(r"[0-9]{1,20}", adam_id):
+            return
+        dedupe_key = (user["id"], album_key)
+        if self._opened_albums.contains(dedupe_key) or self._album_open_failures.contains(adam_id):
+            return
+        self._prefetcher.schedule_album(
+            user["id"],
+            lambda: self._prepare_album_first(user, album_key, adam_id, storefront),
+        )
+
+    def _prepare_album_first(self, user: dict[str, Any], album_key: str, adam_id: str, storefront: str) -> None:
+        if self._stopping:
+            return
+        settings = self.queue.current_settings()
+        if not settings.get("ondemand_prefetch_album_first"):
+            return
+        if user.get("is_api_token") or not self.is_allowed(user) or not self._quota_allows(settings):
+            return
+        dedupe_key = (user["id"], album_key)
+        if self._opened_albums.contains(dedupe_key) or self._album_open_failures.contains(adam_id):
+            return
+        if (
+            self.find_local({"apple_song_id": adam_id})
+            or self.streams.find([("id", adam_id)], include_failed=True)
+            or self.queue.has_active_job({"apple_song_id": adam_id})
+        ):
+            return
+        try:
+            song = self.lookup_song(adam_id, storefront)
+        except Exception as exc:
+            self._opened_albums.add(dedupe_key)
+            self._album_open_failures.add(adam_id)
+            logger.warning("Preparing first song %s of album %s failed during lookup: %s", adam_id, album_key, exc)
+            return
+        if (
+            self.find_local(song)
+            or self.streams.find(recording_keys(song), include_failed=True)
+            or self.queue.has_active_job(song)
+        ):
+            return
+        # Re-check settings and daily quota right before actually starting the download.
+        settings = self.queue.current_settings()
+        if self._stopping or not settings.get("ondemand_prefetch_album_first") or not self._quota_allows(settings):
+            return
+        if not self._opened_albums.add(dedupe_key):
+            return
+        try:
+            self._fetch_remote(song["apple_song_id"], user=user, meta_hint=song, source="album_open")
+        except Exception as exc:
+            self._album_open_failures.add(adam_id)
+            logger.warning("Preparing first song %s of album %s failed: %s", song["apple_song_id"], album_key, exc)
+
     # ---- after a song was started: prefetch and album completion ----------
 
-    def on_play(self, user: dict[str, Any], song_id: str, *, context: str = "") -> None:
+    def _can_track_play(self, user: dict[str, Any]) -> bool:
+        return bool(self.background and not self._stopping and not user.get("is_api_token") and user.get("role") in ("admin", "member"))
+
+    @staticmethod
+    def _client_key(user: dict[str, Any], client: str) -> tuple[str, str]:
+        return (str(user["id"]), (client or "web").strip().lower())
+
+    def _submit_followup(self, fn: Callable[..., Any], *args: Any) -> None:
+        if self._stopping:
+            return
+        try:
+            self._followups.submit(fn, *args)
+        except RuntimeError:
+            pass  # shutting down
+
+    def on_play(self, user: dict[str, Any], song_id: str, *, context: str = "", client: str = "web") -> None:
         """Note that ``user`` started to play ``trk_…`` or ``am-song-…``; everything else happens in the background.
 
         ``context`` tells where the song was picked if the client knows: "album", "playlist", or e.g. "search" for none.
         """
-        if self.background and not self._stopping and user.get("role") in ("admin", "member"):
-            self._followups.submit(self._after_play, user, song_id, context)
+        if self._can_track_play(user):
+            self._submit_followup(self._after_play, user, song_id, context, self._client_key(user, client))
 
-    def _after_play(self, user: dict[str, Any], song_id: str, context: str) -> None:
+    def on_now_playing(self, user: dict[str, Any], song_id: str, *, client: str) -> None:
+        """Confirmed playback from OpenSubsonic ``scrobble?submission=false``.
+
+        Learns that this client reports now-playing, drops any pending stream-triggered timers for it, and runs play follow-ups.
+        """
+        if not self._can_track_play(user):
+            return
+        client_key = self._client_key(user, client)
+        with self._play_lock:
+            self._scrobbling_clients[client_key] = None
+            self._scrobbling_clients.move_to_end(client_key)
+            while len(self._scrobbling_clients) > SCROBBLING_CLIENTS_MAX:
+                self._scrobbling_clients.popitem(last=False)
+            dropped = self._pending_streams.pop(client_key, [])
+        for timer in dropped:
+            timer.cancel()
+        self._submit_followup(self._after_play, user, song_id, "", client_key)
+
+    def on_stream_play(self, user: dict[str, Any], song_id: str, *, client: str) -> None:
+        """OpenSubsonic ``/rest/stream`` request: ignored for known scrobbling clients, delayed briefly for unknown ones."""
+        if not self._can_track_play(user):
+            return
+        client_key = self._client_key(user, client)
+        delay = float(STREAM_CONFIRM_DELAY_SECS)
+        with self._play_lock:
+            if client_key in self._scrobbling_clients:
+                return
+            if delay <= 0:
+                immediate = True
+            else:
+                immediate = False
+                timer_box: list[threading.Timer] = []
+
+                def _fire_stream() -> None:
+                    timer = timer_box[0]
+                    with self._play_lock:
+                        group = self._pending_streams.get(client_key)
+                        if not group or timer not in group:
+                            return
+                        group.remove(timer)
+                        if not group:
+                            del self._pending_streams[client_key]
+                        if client_key in self._scrobbling_clients:
+                            return
+                    if not self._stopping:
+                        self._submit_followup(self._after_play, user, song_id, "", client_key)
+
+                timer = threading.Timer(delay, _fire_stream)
+                timer.daemon = True
+                timer_box.append(timer)
+                self._pending_streams.setdefault(client_key, []).append(timer)
+                timer.start()
+        if immediate:
+            self._submit_followup(self._after_play, user, song_id, "", client_key)
+
+    def _cancel_other_completion(self, client_key: tuple[str, str], *, keep_song_key: str) -> None:
+        old_timer: threading.Timer | None = None
+        with self._play_lock:
+            existing = self._pending_completions.get(client_key)
+            if existing and existing[0] != keep_song_key:
+                old_timer = self._pending_completions.pop(client_key)[1]
+        if old_timer is not None:
+            old_timer.cancel()
+
+    def _after_play(self, user: dict[str, Any], song_id: str, context: str, client_key: tuple[str, str]) -> None:
         try:
             song = self._played_song(song_id)
             if not song:
                 return
             aliases = [song_id, *(f"am-song-{v}" if k == "id" else f"isrc:{v}" for k, v in recording_keys(song))]
+            song_key = aliases[-1]
+            # Switching to another song on the same client cancels any pending dwell timer for the previous song.
+            self._cancel_other_completion(client_key, keep_song_key=song_key)
             found = None
             if not context or context in CONTEXT_KINDS:
                 found = self.contexts.find(user["id"], aliases, kind=context)
             ctx, index = found or (None, 0)
-            if not self._plays.add((user["id"], aliases[-1], ctx and ctx.key, context)):
+            if not self._plays.add((user["id"], song_key, ctx and ctx.key, context)):
                 return
             if ctx:
                 self._prefetch_after(user, ctx, index)
-            self._complete_album(user, song, song_id, ctx, context or (ctx.kind if ctx else ""))
+            self._schedule_album_completion(
+                user, song, song_id, ctx, context or (ctx.kind if ctx else ""), client_key, song_key
+            )
         except Exception as exc:
             logger.warning("Follow-up of playing %s failed: %s", song_id, exc)
+
+    def _schedule_album_completion(
+        self,
+        user: dict[str, Any],
+        song: dict[str, Any],
+        song_id: str,
+        ctx: PlayContext | None,
+        kind: str,
+        client_key: tuple[str, str],
+        song_key: str,
+    ) -> None:
+        settings = self.queue.current_settings()
+        mode = settings.get("auto_complete_album_mode")
+        wanted = kind == "album" if mode == "album_only" or song_id.startswith("trk_") else True
+        if user["role"] != "admin" or mode not in ("album_only", "all") or not wanted:
+            return
+        dwell = float(ALBUM_COMPLETE_DWELL_SECS)
+        if dwell <= 0:
+            self._complete_album(user, song, song_id, ctx, kind)
+            return
+        timer_box: list[threading.Timer] = []
+
+        def _fire_complete() -> None:
+            timer = timer_box[0]
+            with self._play_lock:
+                cur = self._pending_completions.get(client_key)
+                if not cur or cur[1] is not timer:
+                    return
+                del self._pending_completions[client_key]
+            if not self._stopping:
+                self._submit_followup(self._run_delayed_complete, user, song, song_id, ctx, kind)
+
+        timer = threading.Timer(dwell, _fire_complete)
+        timer.daemon = True
+        timer_box.append(timer)
+        old_timer: threading.Timer | None = None
+        with self._play_lock:
+            if self._stopping:
+                return
+            existing = self._pending_completions.get(client_key)
+            if existing:
+                if existing[0] == song_key:
+                    return  # already dwelling on the same song; do not reset the timer
+                old_timer = existing[1]
+            self._pending_completions[client_key] = (song_key, timer)
+            timer.start()
+        if old_timer is not None:
+            old_timer.cancel()
+
+    def _run_delayed_complete(
+        self, user: dict[str, Any], song: dict[str, Any], song_id: str, ctx: PlayContext | None, kind: str
+    ) -> None:
+        try:
+            self._complete_album(user, song, song_id, ctx, kind)
+        except Exception as exc:
+            logger.warning("Delayed album completion for %s failed: %s", song_id, exc)
 
     def _played_song(self, song_id: str) -> dict[str, Any] | None:
         if song_id.startswith("am-song-"):

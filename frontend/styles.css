@@ -918,6 +918,8 @@ input[type="range"] { accent-color: var(--accent); cursor: pointer; }
 .client-sync-panel .form-msg { min-height: 0; }
 .client-access > .btn { align-self: flex-start; }
 .switch { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-muted); cursor: pointer; }
+.switch-title { color: var(--text); font-weight: 500; }
+.fastplay-toggle { padding-bottom: 14px; border-bottom: 1px solid var(--border); }
 .switch input {
   appearance: none;
   position: relative;
