@@ -125,7 +125,9 @@ def _get_opencc_tw2s() -> OpenCC:
     if _OPENCC_TW2S is None:
         with _OPENCC_LOCK:
             if _OPENCC_TW2S is None:
-                _OPENCC_TW2S = OpenCC("tw2s")
+                converter = OpenCC("tw2s")
+                converter.convert("")  # it loads its dictionaries on first use, which is not thread-safe
+                _OPENCC_TW2S = converter
     return _OPENCC_TW2S
 
 
@@ -425,8 +427,12 @@ def atomic_write_tags_and_cover(
     cover_mime: str = "image/jpeg",
     lyrics_lrc: str = "",
 ) -> None:
-    """Atomically rewrite tags/cover/lyrics via a hidden same-directory temp copy so active readers or crashes never corrupt audio."""
+    """Atomically rewrite tags/cover/lyrics via a hidden same-directory temp copy so active readers or crashes never corrupt audio.
+
+    If another job (such as a quality upgrade) replaces the file meanwhile, the copy is stale and must not overwrite it.
+    """
     ext = audio_path.suffix.lower()
+    before = audio_path.stat()
     tmp_audio = audio_path.parent / f".auretone.{uuid.uuid4().hex}{ext}"
     try:
         shutil.copy2(str(audio_path), str(tmp_audio))
@@ -437,6 +443,9 @@ def atomic_write_tags_and_cover(
             cover_mime=cover_mime,
             lyrics_lrc=lyrics_lrc,
         )
+        now = audio_path.stat()
+        if (now.st_ino, now.st_mtime_ns, now.st_size) != (before.st_ino, before.st_mtime_ns, before.st_size):
+            raise RuntimeError("文件刚被其他任务更新，本次未写入，请稍后重试")
         os.replace(str(tmp_audio), str(audio_path))
     finally:
         if tmp_audio.exists():

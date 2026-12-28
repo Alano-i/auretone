@@ -8,10 +8,13 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from mutagen.flac import FLAC
 from PIL import Image
 
+import backend.pipeline.audio as audio_module
+import backend.pipeline.audit as audit_module
 from backend.app import create_app
 from backend.config import AuretoneConfig
 from backend.pipeline.audio import maybe_simplify_lyrics, simplify_chinese_lyrics, write_tags_and_cover
@@ -348,3 +351,46 @@ def test_bulk_simplify_cursor_pagination_concurrency_lock_and_symlink_escape_gua
         # 3) Symlink outside music_dir was NEVER modified!
         assert outside_secret.read_text(encoding="utf-8") == "[00:01.00]外部機密繁體文件絕不可被改寫\n"
 
+
+def test_tag_rewrite_never_overwrites_a_file_replaced_meanwhile(tmp_path: Path, monkeypatch) -> None:
+    song, upgraded = tmp_path / "song.flac", tmp_path / "upgraded.flac"
+    _make_flac(song)
+    _make_flac(upgraded)
+    write_tags_and_cover(upgraded, meta={"title": "升级后的版本"})
+    real_write = audio_module.write_tags_and_cover
+
+    def write_while_upgrade_lands(path: Path, **kwargs) -> None:
+        real_write(path, **kwargs)
+        os.replace(upgraded, song)
+
+    monkeypatch.setattr(audio_module, "write_tags_and_cover", write_while_upgrade_lands)
+    with pytest.raises(RuntimeError, match="其他任务更新"):
+        audio_module.atomic_write_tags_and_cover(song, meta={}, lyrics_lrc="[00:01.00]旧文件的歌词\n")
+    assert FLAC(str(song))["title"] == ["升级后的版本"]
+    assert list(tmp_path.glob(".auretone.*")) == []
+
+
+def test_bulk_simplify_pages_through_a_library_that_needs_no_change(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(audit_module, "SIMPLIFY_MAX_SCAN", 2)
+    music = tmp_path / "music"
+    for i in range(5):
+        song = music / "Z" / "歌手" / "专辑" / f"歌手 - 歌{i}.flac"
+        _make_flac(song)
+        write_tags_and_cover(
+            song,
+            meta={"title": f"歌{i}", "artists": ["歌手"], "album": "专辑", "album_artist": "歌手"},
+            lyrics_lrc="[00:01.00]窗外的麻雀\n",
+        )
+    cfg = AuretoneConfig(
+        data_dir=tmp_path / "data", music_dir=music, admin_user="admin", admin_password="admin-password", start_worker=False
+    )
+    rt = create_app(cfg).state.rt
+    rt.scanner.scan()
+    pages, after_id = [], ""
+    while True:
+        res = rt.audit.simplify_library_lyrics(after_id=after_id)
+        pages.append(res["scanned"])
+        if not res["has_more"]:
+            break
+        after_id = res["next_after_id"]
+    assert pages == [2, 2, 1]

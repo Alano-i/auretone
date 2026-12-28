@@ -52,6 +52,7 @@ from backend.workers.queue import JobQueueWorker
 logger = logging.getLogger(__name__)
 
 TAGGABLE_EXTENSIONS = (".flac", ".m4a", ".mp4")
+SIMPLIFY_MAX_SCAN = 200  # files read per request, so a large library that needs no change cannot time out
 MATCH_DURATION_TOLERANCE_MS = 10_000
 ENRICH_BATCH = 50
 LYRICS_PROBE_BUDGET_SECS = 10.0
@@ -1013,7 +1014,7 @@ class LibraryAuditService:
                 except Exception as exc:  # noqa: BLE001
                     errors.append({"track_id": tid, "reason": clean_one_line(exc, 200)})
 
-                if not clean_ids and converted >= write_cap and idx + 1 < len(rows):
+                if not clean_ids and (converted >= write_cap or scanned >= SIMPLIFY_MAX_SCAN) and idx + 1 < len(rows):
                     has_more = True
                     next_after_id = tid
                     break
