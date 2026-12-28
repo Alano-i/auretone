@@ -361,13 +361,14 @@ def test_multi_region_merge_rules_isrc_title_version_live_and_subset_coverage(tm
             assert items_live["am:CN:9005"]["state"] == "pending"
             assert items_live["am:CN:9005"]["is_duplicate"] is False
 
-            # Enabling compilation: US compilation Velvet Sky becomes duplicate of CN studio Velvet Sky (studio beats compilation!)
+            # Enabling compilation: both US compilation and CN studio Velvet Sky are now eligible ->
+            # primary storefront (US) wins over supplement (CN) even across album tiers!
             p_comp = cli.patch("/api/subscriptions/10001", json={"filter_rules": {"compilation": True}}).json()["subscription"]
             assert p_comp["pending"] == 5  # still 5, NOT 6
             items_comp = {it["ref_id"]: it for it in cli.get("/api/subscriptions/10001/items").json()["items"]}
-            assert items_comp["am:CN:9004"]["state"] == "pending"
-            assert items_comp["am:US:1003"]["state"] == "skipped" and items_comp["am:US:1003"]["is_duplicate"] is True
-            assert items_comp["am:US:1003"]["duplicate_of"] == "am:CN:9004"
+            assert items_comp["am:US:1003"]["state"] == "pending" and items_comp["am:US:1003"]["is_duplicate"] is False
+            assert items_comp["am:CN:9004"]["state"] == "skipped" and items_comp["am:CN:9004"]["is_duplicate"] is True
+            assert items_comp["am:CN:9004"]["duplicate_of"] == "am:US:1003"
 
             # No jobs auto-created by sync or rule edits
             assert cli.get("/api/jobs").json()["items"] == []
@@ -1066,3 +1067,331 @@ print("V073_ROLLBACK_OK")
         assert "V073_ROLLBACK_OK" in rb_proc.stdout
     finally:
         amp.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Rework 1: Primary region beats album tier; filtered primary still falls back to supplement
+# ---------------------------------------------------------------------------
+
+
+def test_primary_storefront_beats_album_tier_while_filtered_primary_falls_back_to_supplement(tmp_path: Path) -> None:
+    amp = MultiRegionMockCatalog()
+    try:
+        # US (primary) has "Solar Flare" on a Single, plus "Orbit" on both US Single and US Studio Album.
+        amp.register_artist(
+            "us",
+            "30001",
+            "Quartz Wave",
+            [
+                _mk_album("3101", "Solar Flare - Single", artist="Quartz Wave", release_date="2023-03-01", is_single=True),
+                _mk_album("3102", "Orbit - Single", artist="Quartz Wave", release_date="2023-01-01", is_single=True),
+                _mk_album("3103", "Orbit LP", artist="Quartz Wave", release_date="2023-06-01"),
+            ],
+        )
+        amp.register_tracks(
+            "us",
+            "3101",
+            [_mk_track("31001", "Solar Flare", "Solar Flare - Single", "3101", artist="Quartz Wave", isrc="QW_SOLAR", storefront="us")],
+        )
+        amp.register_tracks(
+            "us",
+            "3102",
+            [_mk_track("31002", "Orbit", "Orbit - Single", "3102", artist="Quartz Wave", isrc="QW_ORBIT", storefront="us")],
+        )
+        amp.register_tracks(
+            "us",
+            "3103",
+            [_mk_track("31003", "Orbit", "Orbit LP", "3103", artist="Quartz Wave", isrc="QW_ORBIT", storefront="us")],
+        )
+
+        # CN (supplement) has "Solar Flare" on a REGULAR Studio Album (not single -> not covered by US single {"single"} <= set() is False!)
+        amp.register_artist(
+            "cn",
+            "30001",
+            "Quartz Wave",
+            [_mk_album("3201", "Solar Album CN", artist="Quartz Wave", release_date="2023-05-01")],
+        )
+        amp.register_tracks(
+            "cn",
+            "3201",
+            [_mk_track("32001", "Solar Flare", "Solar Album CN", "3201", artist="Quartz Wave", isrc="QW_SOLAR", storefront="cn")],
+        )
+
+        cli, app = _make_client(tmp_path, amp.base)
+        with cli:
+            _add_ready_account(app, "US Main", "US", priority=10)
+            _add_ready_account(app, "CN Sup", "CN", priority=20)
+            cli.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+
+            sub = cli.post("/api/subscriptions", json={"artist_id": "30001", "name": "Quartz Wave"}).json()["subscription"]
+            assert sub["pending"] == 2  # Solar Flare (US Single) + Orbit (US Studio LP)
+            assert sub["supplement_total"] == 0
+
+            items = {it["ref_id"]: it for it in cli.get("/api/subscriptions/30001/items").json()["items"]}
+            # Across regions: US Single wins over CN Studio Album when both are eligible!
+            assert items["am:US:31001"]["state"] == "pending" and items["am:US:31001"]["is_duplicate"] is False
+            assert items["am:CN:32001"]["state"] == "skipped" and items["am:CN:32001"]["is_duplicate"] is True
+            assert items["am:CN:32001"]["duplicate_of"] == "am:US:31001"
+            # Within the same region (US): Studio LP STILL beats Single!
+            assert items["am:US:31003"]["state"] == "pending" and items["am:US:31003"]["is_duplicate"] is False
+            assert items["am:US:31002"]["state"] == "skipped" and items["am:US:31002"]["is_duplicate"] is True
+            assert items["am:US:31002"]["duplicate_of"] == "am:US:31003"
+
+            # Disable singles -> US Single becomes filtered, so CN Studio Album automatically becomes pending!
+            sub_nosingle = cli.patch("/api/subscriptions/30001", json={"filter_rules": {"single": False}}).json()["subscription"]
+            assert sub_nosingle["pending"] == 2
+            assert sub_nosingle["supplement_total"] == 1
+            items2 = {it["ref_id"]: it for it in cli.get("/api/subscriptions/30001/items").json()["items"]}
+            assert items2["am:US:31001"]["state"] == "skipped" and items2["am:US:31001"]["is_duplicate"] is False
+            assert items2["am:CN:32001"]["state"] == "pending" and items2["am:CN:32001"]["is_supplement"] is True
+    finally:
+        amp.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. Rework 1: Primary partial/total album failure defers supplements until next sync
+# ---------------------------------------------------------------------------
+
+
+def test_primary_partial_or_total_album_failure_defers_supplements_until_next_sync(tmp_path: Path) -> None:
+    amp = MultiRegionMockCatalog()
+    try:
+        # Artist A (30002): US has 2 albums (3301 OK, 3302 fails first); CN has 3302's song + CN-exclusive song
+        amp.register_artist(
+            "us",
+            "30002",
+            "Boreal Drift",
+            [
+                _mk_album("3301", "North I", artist="Boreal Drift"),
+                _mk_album("3302", "North II", artist="Boreal Drift"),
+            ],
+        )
+        amp.register_tracks("us", "3301", [_mk_track("33001", "Frostline", "North I", "3301", artist="Boreal Drift", isrc="BD_01", storefront="us")])
+        amp.register_tracks("us", "3302", [_mk_track("33002", "Glacier", "North II", "3302", artist="Boreal Drift", isrc="BD_02", storefront="us")])
+
+        amp.register_artist("cn", "30002", "Boreal Drift", [_mk_album("3401", "North CN", artist="Boreal Drift")])
+        amp.register_tracks(
+            "cn",
+            "3401",
+            [
+                _mk_track("34002", "Glacier", "North CN", "3401", artist="Boreal Drift", isrc="BD_02", storefront="cn", track_no=1),
+                _mk_track("34003", "Snow Bell", "North CN", "3401", artist="Boreal Drift", isrc="BD_CN3", storefront="cn", track_no=2),
+            ],
+        )
+
+        # Artist B (30003): US has 1 album whose tracks fail completely (failed_count=1, fetched={})
+        amp.register_artist("us", "30003", "Tidal Loom", [_mk_album("3501", "Loom US", artist="Tidal Loom")])
+        amp.register_tracks("us", "3501", [_mk_track("35001", "Current", "Loom US", "3501", artist="Tidal Loom", isrc="TL_01", storefront="us")])
+        amp.register_artist("cn", "30003", "Tidal Loom", [_mk_album("3601", "Loom CN", artist="Tidal Loom")])
+        amp.register_tracks("cn", "3601", [_mk_track("36001", "Current", "Loom CN", "3601", artist="Tidal Loom", isrc="TL_01", storefront="cn")])
+
+        cli, app = _make_client(tmp_path, amp.base)
+        with cli:
+            _add_ready_account(app, "US Main", "US", priority=10)
+            _add_ready_account(app, "CN Sup", "CN", priority=20)
+            cli.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+
+            # Case A: partial failure in US (album 3302 fails) -> NO CN tracks written, NO CN synced_region_albums recorded!
+            amp.fail_albums.add(("us", "3302"))
+            s1 = cli.post("/api/subscriptions", json={"artist_id": "30002", "name": "Boreal Drift"}).json()["subscription"]
+            assert s1["pending"] == 1  # only Frostline from US 3301
+            assert s1["supplement_total"] == 0
+            assert "主区有 1 张专辑没读到，补充区留到下次" in s1["sync_warning"]
+            items1 = {it["ref_id"] for it in cli.get("/api/subscriptions/30002/items").json()["items"]}
+            assert items1 == {"am:US:33001"}
+            with app.state.rt.db.read() as conn:
+                cn_synced = conn.execute(
+                    "SELECT album_id FROM synced_region_albums WHERE artist_id = '30002' AND storefront = 'CN'"
+                ).fetchall()
+                assert cn_synced == []
+
+            # Next sync after US 3302 recovers -> US Glacier saved first, CN synced, only CN-exclusive Snow Bell added!
+            amp.fail_albums.discard(("us", "3302"))
+            s2 = cli.post("/api/subscriptions/30002/sync").json()["subscription"]
+            assert s2["pending"] == 3  # Frostline (US) + Glacier (US) + Snow Bell (CN)
+            assert s2["supplement_total"] == 1
+            assert s2["sync_warning"] == ""
+            items2 = {it["ref_id"] for it in cli.get("/api/subscriptions/30002/items").json()["items"]}
+            assert items2 == {"am:US:33001", "am:US:33002", "am:CN:34003"}
+
+            # Case B: all US album tracks fail (3501 fails) -> CN MUST NOT be written or marked synced!
+            amp.fail_albums.add(("us", "3501"))
+            sb = cli.post("/api/subscriptions", json={"artist_id": "30003", "name": "Tidal Loom"}).json()["subscription"]
+            assert sb["pending"] == 0
+            assert "主区有 1 张专辑没读到，补充区留到下次" in sb["sync_warning"]
+            assert cli.get("/api/subscriptions/30003/items").json()["items"] == []
+            with app.state.rt.db.read() as conn:
+                cn_synced_b = conn.execute(
+                    "SELECT album_id FROM synced_region_albums WHERE artist_id = '30003' AND storefront = 'CN'"
+                ).fetchall()
+                assert cn_synced_b == []
+    finally:
+        amp.close()
+
+
+# ---------------------------------------------------------------------------
+# 11. Rework 1: Primary suddenly empty/404 when primary items already exist -> error, keep list, no promotion
+# ---------------------------------------------------------------------------
+
+
+def test_primary_suddenly_empty_or_404_with_existing_primary_items_fails_and_preserves_list(tmp_path: Path) -> None:
+    amp = MultiRegionMockCatalog()
+    try:
+        amp.register_artist("us", "30004", "Silver Spire", [_mk_album("3701", "Spire US", artist="Silver Spire")])
+        amp.register_tracks(
+            "us",
+            "3701",
+            [
+                _mk_track("37001", "Bell Tower", "Spire US", "3701", artist="Silver Spire", isrc="SS_01", storefront="us", track_no=1),
+                _mk_track("37002", "Clockwork", "Spire US", "3701", artist="Silver Spire", isrc="SS_02", storefront="us", track_no=2),
+            ],
+        )
+        amp.register_artist("cn", "30004", "Silver Spire", [_mk_album("3801", "Spire CN", artist="Silver Spire")])
+        amp.register_tracks(
+            "cn",
+            "3801",
+            [
+                _mk_track("38001", "Bell Tower", "Spire CN", "3801", artist="Silver Spire", isrc="SS_01", storefront="cn", track_no=1),
+                _mk_track("38003", "Night Chime", "Spire CN", "3801", artist="Silver Spire", isrc="SS_CN3", storefront="cn", track_no=2),
+            ],
+        )
+
+        cli, app = _make_client(tmp_path, amp.base)
+        with cli:
+            _add_ready_account(app, "US Main", "US", priority=10)
+            _add_ready_account(app, "CN Sup", "CN", priority=20)
+            cli.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+
+            s1 = cli.post("/api/subscriptions", json={"artist_id": "30004", "name": "Silver Spire"}).json()["subscription"]
+            assert s1["pending"] == 3  # Bell Tower (US) + Clockwork (US) + Night Chime (CN)
+            before_refs = {it["ref_id"] for it in cli.get("/api/subscriptions/30004/items").json()["items"]}
+            assert before_refs == {"am:US:37001", "am:US:37002", "am:CN:38003"}
+
+            # Now US suddenly returns 404 (artist vanished transiently) -> MUST fail with clear error, NOT promote CN or delete US items!
+            del amp.albums[("us", "30004")]
+            amp.reset_hits()
+            r_404 = cli.post("/api/subscriptions/30004/sync")
+            assert r_404.status_code == 502, r_404.text
+            assert r_404.json()["error"]["code"] == "primary_catalog_empty"
+            assert "主区" in r_404.json()["error"]["message"]
+            assert ("cn", "30004") not in amp.artist_album_hits  # did not even promote/fetch CN!
+            after_404_refs = {it["ref_id"] for it in cli.get("/api/subscriptions/30004/items").json()["items"]}
+            assert after_404_refs == before_refs
+
+            # Also test US returning empty list [] -> same protection!
+            amp.albums[("us", "30004")] = []
+            r_empty = cli.post("/api/subscriptions/30004/sync")
+            assert r_empty.status_code == 502
+            assert r_empty.json()["error"]["code"] == "primary_catalog_empty"
+            assert {it["ref_id"] for it in cli.get("/api/subscriptions/30004/items").json()["items"]} == before_refs
+    finally:
+        amp.close()
+
+
+# ---------------------------------------------------------------------------
+# 12. Rework 1: Primary OST (other_artist) already in library stays imported as primary, not CN supplement
+# ---------------------------------------------------------------------------
+
+
+def test_imported_ost_credited_to_other_artist_in_primary_stays_primary_not_supplement(tmp_path: Path) -> None:
+    amp = MultiRegionMockCatalog()
+    try:
+        # US (primary): OST track credited to "Film Orchestra" (other_artist + ost -> eligible=False under defaults)
+        amp.register_artist(
+            "us",
+            "30005",
+            "Lunar Tide",
+            [
+                _mk_album("3901", "Lunar LP", artist="Lunar Tide"),
+                _mk_album("3902", "Moonlight (Original Motion Picture Soundtrack)", artist="Various Artists"),
+            ],
+        )
+        amp.register_tracks(
+            "us",
+            "3901",
+            [_mk_track("39001", "High Water", "Lunar LP", "3901", artist="Lunar Tide", isrc="LT_01", storefront="us")],
+        )
+        amp.register_tracks(
+            "us",
+            "3902",
+            [
+                _mk_track(
+                    "39002",
+                    "Cinema Theme",
+                    "Moonlight (Original Motion Picture Soundtrack)",
+                    "3902",
+                    artist="Film Orchestra",
+                    isrc="LT_OST_THEME",
+                    storefront="us",
+                )
+            ],
+        )
+
+        # CN (supplement): SAME recording (ISRC LT_OST_THEME) on a Regular album credited to "Lunar Tide" (eligible=True!)
+        amp.register_artist("cn", "30005", "Lunar Tide", [_mk_album("3951", "Lunar Collection CN", artist="Lunar Tide")])
+        amp.register_tracks(
+            "cn",
+            "3951",
+            [
+                _mk_track(
+                    "39502",
+                    "Cinema Theme",
+                    "Lunar Collection CN",
+                    "3951",
+                    artist="Lunar Tide",
+                    isrc="LT_OST_THEME",
+                    storefront="cn",
+                )
+            ],
+        )
+
+        # Put "Cinema Theme" in local library!
+        _make_flac(
+            tmp_path / "music" / "L" / "Lunar Tide" / "Moonlight OST" / "Lunar Tide - Cinema Theme.flac",
+            title="Cinema Theme",
+            artist="Lunar Tide",
+            album="Moonlight OST",
+            isrc="LT_OST_THEME",
+        )
+
+        cli, app = _make_client(tmp_path, amp.base)
+        with cli:
+            _add_ready_account(app, "US Main", "US", priority=10)
+            _add_ready_account(app, "CN Sup", "CN", priority=20)
+            cli.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+            cli.post("/api/library/scan")
+
+            sub = cli.post("/api/subscriptions", json={"artist_id": "30005", "name": "Lunar Tide"}).json()["subscription"]
+            assert sub["imported"] == 1
+            assert sub["pending"] == 1  # High Water (US)
+            # Supplement count MUST be 0 — Cinema Theme is owned via US primary, NOT a CN supplement!
+            assert sub["supplement_total"] == 0
+            assert sub["supplement_counts"] == {}
+
+            imported_items = cli.get("/api/subscriptions/30005/items", params={"state": "imported"}).json()["items"]
+            assert len(imported_items) == 1
+            assert imported_items[0]["ref_id"] == "am:US:39002"
+            assert imported_items[0]["storefront"] == "US"
+            assert imported_items[0]["is_supplement"] is False
+
+            all_items = {it["ref_id"]: it for it in cli.get("/api/subscriptions/30005/items").json()["items"]}
+            assert all_items["am:CN:39502"]["state"] == "skipped"
+            assert all_items["am:CN:39502"]["is_duplicate"] is True
+            assert all_items["am:CN:39502"]["duplicate_of"] == "am:US:39002"
+    finally:
+        amp.close()
+
+
+# ---------------------------------------------------------------------------
+# 13. Rework 1: Frontend first-sync duration hint & disabled guard
+# ---------------------------------------------------------------------------
+
+
+def test_frontend_first_sync_progress_copy_and_syntax() -> None:
+    app_js = Path(__file__).resolve().parents[1] / "frontend" / "app.js"
+    src = app_js.read_text(encoding="utf-8")
+    assert src.count("首次约需 1 分钟") >= 3
+    assert "syncingSubs" in src
+    proc = subprocess.run(["node", "--check", str(app_js)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+

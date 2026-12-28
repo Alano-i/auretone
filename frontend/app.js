@@ -1286,6 +1286,7 @@ async function renderSubscriptions(root) {
 
   // Per-artist UI state preserved across in-place re-renders
   const expandedSubs = new Set();
+  const syncingSubs = new Set(); // artist_ids currently running a catalog sync
   const drafts = new Map(); // artist_id -> { preferred_storefront, enabled, filter_rules }
   const itemsCache = new Map(); // artist_id -> { loading, error, items }
   const activeTabs = new Map(); // artist_id -> "pending" | "skipped" | "imported" | "queued"
@@ -1412,7 +1413,7 @@ async function renderSubscriptions(root) {
         `;
         row.querySelector("button").addEventListener("click", async (e) => {
           e.target.disabled = true;
-          e.target.textContent = "同步中…";
+          e.target.textContent = "同步中（首次约需 1 分钟）…";
           try {
             const added = await apiFetch("/api/subscriptions", {
               method: "POST",
@@ -1769,17 +1770,18 @@ async function renderSubscriptions(root) {
       enabledCats.forEach((lbl) => pills.push(`<span class="pill ok">含${esc(lbl)}</span>`));
       const supSummary = formatSupplementStatsText(s);
 
+      const isSyncing = syncingSubs.has(s.artist_id);
       const top = document.createElement("div");
       top.className = "sub-row-top";
       top.innerHTML = `
         <div class="row-item-main">
           <div class="row-item-title">${esc(s.name)} ${pills.join(" ")}</div>
           <div class="row-item-sub">共 ${s.total} 首${supSummary ? ` · ${esc(supSummary)}` : ""} · 待下载 ${s.pending} · 已入队 ${s.queued} · 已入库 ${s.imported}${s.skipped ? ` · 已过滤 ${s.skipped}` : ""}${s.last_error ? ` · 上次同步失败：${esc(s.last_error)}` : ""}</div>
-          ${s.sync_warning ? `<div class="sub-sync-warning">补充区提示：${esc(s.sync_warning)}</div>` : ""}
+          ${s.sync_warning ? `<div class="sub-sync-warning">同步提示：${esc(s.sync_warning)}</div>` : ""}
         </div>
         <div class="row-actions">
           <button class="btn btn-primary btn-sm" data-enq type="button" ${s.pending ? "" : "disabled"}>后台入队 (${s.pending})</button>
-          <button class="btn btn-sm" data-sync type="button">同步新歌</button>
+          <button class="btn btn-sm" data-sync type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? "同步中（首次约需 1 分钟）…" : "同步新歌"}</button>
           <button class="btn btn-sm ${isExpanded ? "btn-primary" : ""}" data-edit type="button" aria-expanded="${isExpanded ? "true" : "false"}">${isExpanded ? "收起" : "编辑"}</button>
           <button class="btn btn-sm btn-danger-ghost" data-del type="button">取消订阅</button>
         </div>
@@ -1803,20 +1805,23 @@ async function renderSubscriptions(root) {
       });
 
       top.querySelector("[data-sync]").addEventListener("click", async (e) => {
+        if (syncingSubs.has(s.artist_id)) return;
+        syncingSubs.add(s.artist_id);
         e.target.disabled = true;
-        e.target.textContent = "同步中…";
+        e.target.textContent = "同步中（首次约需 1 分钟）…";
         try {
           const r = await apiFetch(`/api/subscriptions/${encodeURIComponent(s.artist_id)}/sync`, { method: "POST" });
           if (r.subscription) replaceSubInList(r.subscription);
           const syncWarn = r.subscription && r.subscription.sync_warning ? `（${r.subscription.sync_warning}）` : "";
           toast(`同步完成：新增 ${r.subscription.new_tracks || 0} 首${syncWarn}`, "ok");
           itemsCache.delete(s.artist_id);
+          syncingSubs.delete(s.artist_id);
           if (expandedSubs.has(s.artist_id)) await loadItemsForArtist(s.artist_id, { force: true });
           else renderSubList();
         } catch (err) {
+          syncingSubs.delete(s.artist_id);
           toast(err.message, "err");
-          e.target.disabled = false;
-          e.target.textContent = "同步新歌";
+          renderSubList();
         }
       });
 
@@ -1963,7 +1968,7 @@ async function renderSubscriptions(root) {
           const beforePending = Number(s.pending || 0);
 
           btn.disabled = true;
-          btn.textContent = sfChanged ? "切换区服并同步中…" : "保存中…";
+          btn.textContent = sfChanged ? "切换区服并同步中（首次约需 1 分钟）…" : "保存中…";
           try {
             const r = await apiFetch(`/api/subscriptions/${encodeURIComponent(s.artist_id)}`, {
               method: "PATCH",

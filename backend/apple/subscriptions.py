@@ -210,7 +210,7 @@ def _dedup_rank(
     entry: dict[str, Any],
     storefront_order: list[str] | None = None,
 ) -> tuple[int, int, int, int, int, str, str]:
-    """Lower tuple wins recording deduplication: studio > single > compilation > non-studio, primary region > supplement, earlier release."""
+    """Lower tuple wins recording deduplication: primary region > supplement, then studio > single > compilation > non-studio, then earlier release."""
     row = entry["row"]
     cat_set = set(entry["cats"])
     is_comp = bool(row["is_compilation"])
@@ -236,7 +236,7 @@ def _dedup_rank(
         except ValueError:
             region_tier = len(storefront_order)
     rel = str(row["release_date"] or "")
-    return (non_studio_penalty, album_tier, kind_tier, region_tier, 0 if rel else 1, rel, entry["ref_id"])
+    return (region_tier, non_studio_penalty, album_tier, kind_tier, 0 if rel else 1, rel, entry["ref_id"])
 
 
 class SubscriptionService:
@@ -407,9 +407,11 @@ class SubscriptionService:
                 resolved: dict[str, tuple[str, int, str]] = {}
 
                 if in_lib_entries:
-                    preferred_lib = [e for e in in_lib_entries if e["eligible"] or e["is_queued"]]
-                    pool_lib = preferred_lib or in_lib_entries
-                    winner = min(pool_lib, key=lambda e: (0 if e["is_imported"] else 1, rank_key(e)))
+                    def _lib_winner_key(e: dict[str, Any]) -> tuple[Any, ...]:
+                        rank = rank_key(e)
+                        return (0 if e["is_imported"] else 1, rank[0], 0 if (e["eligible"] or e["is_queued"]) else 1, rank[1:])
+
+                    winner = min(in_lib_entries, key=_lib_winner_key)
                     resolved[winner["ref_id"]] = ("imported", 0, "")
                     for e in entries:
                         if e["ref_id"] == winner["ref_id"]:
@@ -690,17 +692,22 @@ class SubscriptionService:
         lang: str,
         *,
         synced_by_region: dict[str, set[str]] | None = None,
+        existing_storefronts: set[str] | None = None,
     ) -> dict[str, Any]:
         """Fetch catalog serially across regions (max 6 concurrent album track requests inside each region).
 
         - If the primary storefront (index 0) fails with a network/HTTP error, raise immediately.
-        - If the primary storefront returns 404/empty and a later region has albums, that first non-empty region
-          becomes the effective primary for this sync.
+        - If a primary storefront returns 404/empty while this subscription already has items from it, treat as a
+          transient failure and raise SubscriptionError instead of promoting a supplement region.
+        - Only when no items exist from the primary storefront may the first non-empty later region act as primary.
+        - If the effective primary has any failed album fetches (failed_count > 0), defer supplement regions to the
+          next sync so missing primary tracks are never shadowed by supplement copies.
         - If a supplement region fails (network error or album track errors), record a clear warning and continue
           so the primary result still commits and existing supplement items are never cleared.
         - A supplement region returning 404/empty is normal and produces no warning.
         """
         synced_map = synced_by_region or {}
+        existing_sfs = {normalize_storefront(sf) for sf in (existing_storefronts or set())} - {""}
         effective_primary: str | None = None
         primary_data: dict[str, Any] | None = None
         supplements: list[dict[str, Any]] = []
@@ -728,6 +735,12 @@ class SubscriptionService:
                 continue
 
             if not all_albums:
+                if effective_primary is None and sf in existing_sfs:
+                    raise SubscriptionError(
+                        "primary_catalog_empty",
+                        f"主区（{_storefront_cn_label(sf)}）未返回该歌手的专辑，但当前订阅已有主区曲目，已保留原有列表",
+                        502,
+                    )
                 continue
 
             if effective_primary is None:
@@ -739,6 +752,15 @@ class SubscriptionService:
                     "fetched": fetched,
                     "failed_count": failed_count,
                 }
+                if failed_count > 0 and idx < len(target_storefronts) - 1:
+                    warnings.append(f"主区有 {failed_count} 张专辑没读到，补充区留到下次")
+                    logger.warning(
+                        "Primary storefront %s had %d failed album(s) for artist %s; deferring supplements",
+                        sf,
+                        failed_count,
+                        artist_id,
+                    )
+                    break
             else:
                 if failed_count > 0:
                     failed_supplements.add(sf)
@@ -990,8 +1012,9 @@ class SubscriptionService:
                     conn.execute("DELETE FROM subscription_items WHERE artist_id = ? AND ref_id = ?", (aid, ref_id))
                     existing_refs.discard(ref_id)
 
-        # 3) Supplement regions: only insert tracks not already covered by an existing recording with subset categories.
-        if supplements:
+        # 3) Supplement regions: only insert tracks not already covered by an existing recording with subset categories,
+        #    and never write supplement tracks/synced state when the primary storefront had any failed albums.
+        if supplements and primary["failed_count"] == 0:
             coverage = _RecordingCoverageIndex()
             for r in conn.execute(
                 "SELECT ref_id, apple_song_id, isrc, title, artist, album, is_single, is_compilation "
@@ -1337,8 +1360,12 @@ class SubscriptionService:
         cat_ver = int(sub["catalog_version"] or 0) if "catalog_version" in sub.keys() else 0
 
         synced_by_region: dict[str, set[str]] = {}
-        if not force:
-            with self.db.read() as conn:
+        with self.db.read() as conn:
+            existing_storefronts = {
+                _storefront_from_ref_id(r[0])
+                for r in conn.execute("SELECT ref_id FROM subscription_items WHERE artist_id = ?", (aid,)).fetchall()
+            } - {""}
+            if not force:
                 for r in conn.execute(
                     "SELECT storefront, album_id FROM synced_region_albums WHERE artist_id = ? AND synced_version >= ?",
                     (aid, CURRENT_CATALOG_VERSION),
@@ -1346,7 +1373,11 @@ class SubscriptionService:
                     synced_by_region.setdefault(str(r["storefront"]).upper(), set()).add(str(r["album_id"]))
 
         bundle = self._fetch_multi_region_catalog(
-            aid, target_sfs, lang, synced_by_region=synced_by_region
+            aid,
+            target_sfs,
+            lang,
+            synced_by_region=synced_by_region,
+            existing_storefronts=existing_storefronts,
         )
         effective_primary = bundle["effective_primary"]
         primary = bundle["primary"]
