@@ -541,12 +541,161 @@ async function renderFavorites(root) {
 // Views: Discover & URL Import (Admin)
 // ---------------------------------------------------------------------------
 
+const DISCOVER_CATEGORIES = [
+  ["featured", "热门榜单"],
+  ["mandopop", "华语金曲"],
+  ["cantopop", "粤语港乐"],
+  ["western", "欧美流行"],
+  ["jpop_kpop", "日韩精选"],
+  ["mood", "场景与原声"],
+];
+const DISCOVER_STOREFRONTS = [["US", "美区 US"], ["TW", "台区 TW"], ["HK", "港区 HK"], ["CN", "国区 CN"], ["JP", "日区 JP"]];
+const DISCOVER_SF_KEY = "auretone_discover_storefront";
+const DISCOVER_CACHE_MS = 10 * 60 * 1000;
+const DISCOVER_FEATURED_PLAYLISTS = 12; // fills whole rows of the 6/4/3/2-column .catalog-grid
+const discoverCache = new Map();
+const discoverQueued = new Set(); // ref_ids queued in this session, so a cached page cannot queue them twice
+let discoverCategory = "featured";
+
+function storefrontOptions(selected) {
+  const known = DISCOVER_STOREFRONTS.some(([id]) => id === selected);
+  const list = known || !selected ? DISCOVER_STOREFRONTS : [...DISCOVER_STOREFRONTS, [selected, `${selected} 区`]];
+  return list.map(([id, label]) => `<option value="${esc(id)}" ${id === selected ? "selected" : ""}>${esc(label)}</option>`).join("");
+}
+
+/** Catalog artwork is served at any size; lists only need a small thumbnail. */
+function thumbUrl(url, size = 120) {
+  return String(url || "").replace(/\/\d+x\d+(?=[A-Za-z.\d]*\.(?:jpe?g|png|webp)(?:\?|$))/i, `/${size}x${size}`);
+}
+
+function traitPillHtml(traits) {
+  const list = traits || [];
+  if (list.includes("hi-res-lossless")) return `<span class="pill hires">Hi-Res</span>`;
+  return list.includes("lossless") ? `<span class="pill lossless">无损</span>` : "";
+}
+
+function isNewSong(it) {
+  return !it.in_library && !discoverQueued.has(it.ref_id);
+}
+
+/** Queue catalog songs for download. Returns true on success; errors are shown as a toast. */
+async function enqueueCatalogSongs(items) {
+  if (!items.length) return false;
+  try {
+    const payload = items.map(({ rank, in_library, ...song }) => song);
+    const res = await apiFetch("/api/jobs/download", { method: "POST", body: { items: payload } });
+    items.forEach((it) => discoverQueued.add(it.ref_id));
+    const skipped = res.skipped ? `（跳过已存在 ${res.skipped} 首）` : "";
+    toast(res.queued ? `已后台入队 ${res.queued} 首${skipped}` : "所选曲目均已在曲库中", "ok");
+    pollJobBadge();
+    return true;
+  } catch (err) {
+    toast(err.message, "err");
+    return false;
+  }
+}
+
+/**
+ * Render catalog songs as rows. `selectable` adds a checkbox per song, otherwise the chart rank is shown.
+ * Returns { selected(), select(predicate), refresh() }.
+ */
+function renderCatalogSongs(container, songs, { selectable = false, onChange = () => {} } = {}) {
+  container.innerHTML = "";
+  const rows = songs.map((it, i) => {
+    const row = document.createElement("div");
+    row.className = "catalog-row";
+    row.innerHTML = `
+      ${selectable
+        ? `<input type="checkbox" aria-label="选择 ${esc(it.title)}" />`
+        : `<span class="catalog-rank">${it.rank || i + 1}</span>`}
+      <div class="tr-main">
+        <div class="tr-thumb">${it.cover_url ? `<img src="${esc(thumbUrl(it.cover_url))}" loading="lazy" alt="" />` : "♫"}</div>
+        <div class="tr-text">
+          <div class="tr-title">${esc(it.title)}</div>
+          <div class="tr-artist">${esc(it.artist)}</div>
+        </div>
+      </div>
+      <div class="tr-album">${esc(it.album)}</div>
+      <div class="catalog-badges">${traitPillHtml(it.audio_traits)}${it.in_library ? `<span class="pill ok">已在库</span>` : ""}</div>
+      <div class="tr-dur">${fmtDurationMs(it.duration_ms)}</div>
+      <div class="catalog-actions">
+        ${it.preview_url ? `<button class="icon-btn" data-prev type="button" title="试听 30 秒" aria-label="试听 ${esc(it.title)}">▶</button>` : ""}
+        <button class="btn btn-sm" data-dl type="button"></button>
+      </div>
+    `;
+    const box = row.querySelector("input");
+    const dl = row.querySelector("[data-dl]");
+    const refresh = () => {
+      dl.disabled = !isNewSong(it);
+      dl.textContent = it.in_library ? "已在库" : (discoverQueued.has(it.ref_id) ? "已入队" : "入库");
+      if (box && discoverQueued.has(it.ref_id)) box.checked = false;
+      if (box) box.disabled = discoverQueued.has(it.ref_id);
+    };
+    if (box) {
+      box.checked = isNewSong(it);
+      box.addEventListener("change", onChange);
+    }
+    if (it.preview_url) row.querySelector("[data-prev]").addEventListener("click", () => player.playPreview(it.preview_url, it));
+    dl.addEventListener("click", async () => {
+      dl.disabled = true;
+      await enqueueCatalogSongs([it]);
+      refresh();
+      onChange();
+    });
+    refresh();
+    container.appendChild(row);
+    return { it, box, refresh };
+  });
+  return {
+    selected: () => rows.filter((r) => r.box && r.box.checked).map((r) => r.it),
+    select: (predicate) => rows.forEach((r) => { if (r.box && !r.box.disabled) r.box.checked = predicate(r.it); }),
+    refresh: () => rows.forEach((r) => r.refresh()),
+  };
+}
+
+function catalogCardHtml({ cover_url, title, badge = "", sub = "", note = "" }) {
+  return `
+    <span class="album-art">${cover_url ? `<img src="${esc(cover_url)}" loading="lazy" alt="" />` : "♫"}</span>
+    <span class="album-title">${esc(title)}</span>
+    ${badge}
+    ${sub ? `<span class="album-meta">${esc(sub)}</span>` : ""}
+    ${note ? `<span class="album-meta">${esc(note)}</span>` : ""}
+  `;
+}
+
+function appendCatalogCards(container, items, toHtml, onOpen) {
+  items.forEach((item) => {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "album-card catalog-card";
+    card.innerHTML = toHtml(item);
+    card.title = item.description || item.name;
+    card.addEventListener("click", () => onOpen(item));
+    container.appendChild(card);
+  });
+}
+
+function playlistCardHtml(pl) {
+  const curator = pl.curator_name || "Apple Music";
+  return catalogCardHtml({
+    cover_url: pl.cover_url,
+    title: pl.name,
+    badge: `<span class="pill ${pl.is_apple_music ? "curator" : "neutral"}">${esc(curator)}</span>`,
+    note: pl.description,
+  });
+}
+
+function albumCardHtml(alb) {
+  const facts = [(alb.release_date || "").slice(0, 4), alb.track_count ? `${alb.track_count} 首` : ""].filter(Boolean);
+  return catalogCardHtml({ cover_url: alb.cover_url, title: alb.name, sub: alb.artist_name, note: facts.join(" · ") });
+}
+
 async function renderDiscover(root) {
   root.innerHTML = `
     <div class="page-head">
       <div>
         <h1 class="page-title">发现与链接导入</h1>
-        <p class="page-sub">搜索 Apple Music 目录或粘贴单曲 / 专辑 / 歌单 / 歌手链接一键入队（支持跨区 ISRC 自动补缺）</p>
+        <p class="page-sub">逛官方榜单与精选歌单，搜索目录，或粘贴单曲 / 专辑 / 歌单 / 歌手链接一键入队（支持跨区 ISRC 自动补缺）</p>
       </div>
     </div>
 
@@ -560,136 +709,274 @@ async function renderDiscover(root) {
     </div>
 
     <div class="card">
-      <div class="card-head"><h3 class="card-title">搜索 Apple Music 曲目</h3></div>
+      <div class="card-head"><h3 class="card-title">搜索 Apple Music</h3></div>
       <div class="toolbar">
-        <input type="text" id="appleSearchInput" class="grow" placeholder="搜歌名或歌手，例如 周杰伦 七里香" />
-        <select id="appleSfSelect" style="width:120px;">
+        <input type="text" id="appleSearchInput" class="grow" placeholder="搜歌名、歌手或歌单，例如 周杰伦 七里香" />
+        <select id="appleKindSelect" style="width:96px;" aria-label="搜索类型">
+          <option value="songs">单曲</option>
+          <option value="playlists">歌单</option>
+        </select>
+        <select id="appleSfSelect" style="width:120px;" aria-label="搜索区服">
           <option value="">自动区服</option>
-          <option value="US">美区 US</option>
-          <option value="TW">台区 TW</option>
-          <option value="HK">港区 HK</option>
-          <option value="CN">国区 CN</option>
-          <option value="JP">日区 JP</option>
+          ${storefrontOptions("")}
         </select>
         <button class="btn btn-primary" id="appleSearchBtn" type="button">搜索</button>
       </div>
       <div id="appleSearchResults"></div>
     </div>
+
+    <section class="card" id="discoverHub" aria-label="官方榜单与精选歌单广场">
+      <div class="card-head">
+        <h3 class="card-title">官方榜单 &amp; 精选歌单广场</h3>
+        <label class="discover-region">逛榜地区 <select id="discoverSfSelect"></select></label>
+      </div>
+      <div class="discover-chips" id="discoverChips">
+        ${DISCOVER_CATEGORIES.map(([id, label]) => `<button class="discover-chip" data-cat="${id}" type="button">${label}</button>`).join("")}
+      </div>
+      <p class="discover-hint">浏览该区榜单/歌单，入库时仍由你的多区账号池自动匹配。</p>
+      <div class="discover-body" id="discoverBody"></div>
+    </section>
   `;
 
-  $("parseUrlBtn").addEventListener("click", async () => {
-    const url = $("urlInput").value.trim();
-    if (!url) return;
-    const box = $("urlPreviewBox");
-    box.innerHTML = `<div class="empty-state">正在解析 Apple Music 链接…</div>`;
+  // ---- Link preview panel (shared by pasted links, playlist search and the hub) ----
+  const previewBox = $("urlPreviewBox");
+  const canvas = root.closest(".main-canvas");
+  let previewSeq = 0;
+
+  const openAppleUrl = async (url, { label = "", fromCard = false } = {}) => {
+    const seq = ++previewSeq;
+    const returnTo = fromCard && canvas ? canvas.scrollTop : null;
+    previewBox.innerHTML = `<div class="empty-state">正在展开${label ? `「${esc(label)}」` : " Apple Music 链接"}…</div>`;
+    if (fromCard) previewBox.closest(".card").scrollIntoView({ block: "start" });
+    let res;
     try {
-      const res = await apiFetch("/api/apple/parse-url", { method: "POST", body: { url } });
-      if (res.kind === "artist") {
-        box.innerHTML = `
-          <div class="row-item">
-            <div class="row-item-main">
-              <div class="row-item-title">${esc(res.title)} <span class="pill neutral">${esc(res.storefront)}</span></div>
-              <div class="row-item-sub">${esc(res.subtitle)} · 艺人 ID: ${esc(res.artist_id)}</div>
-            </div>
-            <button class="btn btn-primary btn-sm" id="subFromUrlBtn" type="button">直接订阅该歌手</button>
-          </div>
-        `;
-        $("subFromUrlBtn").addEventListener("click", async () => {
-          await apiFetch("/api/subscriptions", { method: "POST", body: { artist_id: res.artist_id, name: res.title, preferred_storefront: res.storefront } });
-          toast(`已订阅「${res.title}」`, "ok");
-          navigate("subscriptions");
-        });
-        return;
-      }
-      const pendingItems = (res.items || []).filter((it) => !it.in_library);
-      box.innerHTML = `
-        <div class="row-item" style="margin-bottom:10px;">
-          <div class="row-item-main">
-            <div class="row-item-title">${esc(res.title)} <span class="pill neutral">${esc(res.storefront)} · ${esc(res.kind)}</span></div>
-            <div class="row-item-sub">${esc(res.subtitle)}（未入库 ${pendingItems.length} 首 / 已在库 ${(res.items || []).length - pendingItems.length} 首）</div>
-          </div>
-          <button class="btn btn-primary btn-sm" id="enqUrlAllBtn" type="button" ${pendingItems.length ? "" : "disabled"}>一键全部后台入队 (${pendingItems.length})</button>
+      res = await apiFetch("/api/apple/parse-url", { method: "POST", body: { url } });
+    } catch (err) {
+      if (seq === previewSeq) previewBox.innerHTML = `<div class="callout">${esc(err.message)}</div>`;
+      return;
+    }
+    if (seq !== previewSeq || !previewBox.isConnected) return;
+    if (res.kind === "artist") renderArtistPreview(res);
+    else renderSongsPreview(res, returnTo);
+  };
+
+  const renderArtistPreview = (res) => {
+    previewBox.innerHTML = `
+      <div class="row-item">
+        <div class="row-item-main">
+          <div class="row-item-title">${esc(res.title)} <span class="pill neutral">${esc(res.storefront)}</span></div>
+          <div class="row-item-sub">${esc(res.subtitle)} · 艺人 ID: ${esc(res.artist_id)}</div>
         </div>
-        <div id="urlTrackRows" style="display:flex;flex-direction:column;gap:6px;"></div>
-      `;
-      $("enqUrlAllBtn").addEventListener("click", async () => {
-        const enq = await apiFetch("/api/jobs/download", { method: "POST", body: { items: pendingItems } });
-        toast(`已后台入队 ${enq.queued} 首（跳过已存在 ${enq.skipped} 首）`, "ok");
-        pollJobBadge();
-      });
-      const rows = $("urlTrackRows");
-      (res.items || []).forEach((it) => {
-        const row = document.createElement("div");
-        row.className = "row-item";
-        row.innerHTML = `
+        <button class="btn btn-primary btn-sm" id="subFromUrlBtn" type="button">直接订阅该歌手</button>
+      </div>
+    `;
+    $("subFromUrlBtn").addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      try {
+        await apiFetch("/api/subscriptions", { method: "POST", body: { artist_id: res.artist_id, name: res.title, preferred_storefront: res.storefront } });
+        toast(`已订阅「${res.title}」`, "ok");
+        navigate("subscriptions");
+      } catch (err) {
+        e.target.disabled = false;
+        toast(err.message, "err");
+      }
+    });
+  };
+
+  const renderSongsPreview = (res, returnTo) => {
+    const items = res.items || [];
+    const owned = items.filter((it) => it.in_library).length;
+    previewBox.innerHTML = `
+      <div class="preview-panel">
+        <div class="preview-head">
+          <div class="preview-cover">${res.cover_url ? `<img src="${esc(thumbUrl(res.cover_url, 240))}" alt="" />` : "♫"}</div>
           <div class="row-item-main">
-            <div class="row-item-title">${esc(it.title)} ${it.in_library ? `<span class="pill ok">已在曲库</span>` : ""}</div>
-            <div class="row-item-sub">${esc(it.artist)} · ${esc(it.album)} · ${fmtDurationMs(it.duration_ms)}</div>
+            <div class="row-item-title">${esc(res.title)} <span class="pill neutral">${esc(res.storefront)}</span></div>
+            <div class="row-item-sub">${esc(res.subtitle)}</div>
+            <div class="preview-summary">已在库 ${owned} 首 · 可新增 ${items.length - owned} 首</div>
           </div>
           <div class="row-actions">
-            ${it.preview_url ? `<button class="btn btn-sm" data-prev type="button">试听</button>` : ""}
-            <button class="btn btn-sm btn-primary" data-dl type="button" ${it.in_library ? "disabled" : ""}>入队下载</button>
+            <button class="btn btn-sm" data-act="new" type="button">全选未入库</button>
+            <button class="btn btn-sm" data-act="none" type="button">全不选</button>
+            <button class="btn btn-sm btn-primary" data-act="go" type="button"></button>
+            <button class="icon-btn" data-act="close" type="button" title="收起" aria-label="收起曲目预览">✕</button>
           </div>
-        `;
-        if (it.preview_url) row.querySelector("[data-prev]").addEventListener("click", () => player.playPreview(it.preview_url, it));
-        row.querySelector("[data-dl]").addEventListener("click", async (e) => {
-          e.target.disabled = true;
-          await apiFetch("/api/jobs/download", { method: "POST", body: { items: [it] } });
-          toast(`已入队：${it.title}`, "ok");
-          pollJobBadge();
-        });
-        rows.appendChild(row);
-      });
-    } catch (err) {
-      box.innerHTML = `<div class="callout">${esc(err.message)}</div>`;
-    }
-  });
+        </div>
+        <div class="preview-rows"></div>
+      </div>
+    `;
+    const act = (name) => previewBox.querySelector(`[data-act="${name}"]`);
+    const go = act("go");
+    const sync = () => {
+      const n = list.selected().length;
+      go.textContent = `立即入队 (${n})`;
+      go.disabled = n === 0;
+    };
+    const list = renderCatalogSongs(previewBox.querySelector(".preview-rows"), items, { selectable: true, onChange: () => sync() });
+    act("new").addEventListener("click", () => { list.select(isNewSong); sync(); });
+    act("none").addEventListener("click", () => { list.select(() => false); sync(); });
+    act("close").addEventListener("click", () => {
+      previewSeq += 1;
+      previewBox.innerHTML = "";
+      if (returnTo !== null) canvas.scrollTop = returnTo;
+    });
+    go.addEventListener("click", async () => {
+      go.disabled = true;
+      await enqueueCatalogSongs(list.selected());
+      list.refresh();
+      sync();
+    });
+    sync();
+  };
 
+  const parseTypedUrl = () => {
+    const url = $("urlInput").value.trim();
+    if (url) openAppleUrl(url);
+  };
+  $("parseUrlBtn").addEventListener("click", parseTypedUrl);
+  $("urlInput").addEventListener("keydown", (e) => { if (e.key === "Enter") parseTypedUrl(); });
+
+  const openCard = (item) => openAppleUrl(item.url, { label: item.name, fromCard: true });
+
+  // ---- Catalog search ----
+  let searchSeq = 0;
   const runSearch = async () => {
     const q = $("appleSearchInput").value.trim();
     if (!q) return;
+    const seq = ++searchSeq;
+    const kind = $("appleKindSelect").value;
     const sf = $("appleSfSelect").value;
     const box = $("appleSearchResults");
     box.innerHTML = `<div class="empty-state">正在搜索 Apple Music…</div>`;
     try {
-      const res = await apiFetch(`/api/apple/search?q=${encodeURIComponent(q)}&type=songs&storefront=${encodeURIComponent(sf)}&limit=20`);
+      const res = await apiFetch(`/api/apple/search?q=${encodeURIComponent(q)}&kind=${kind}&storefront=${encodeURIComponent(sf)}&limit=20`);
+      if (seq !== searchSeq) return;
       box.innerHTML = "";
       if (!res.items.length) {
-        box.innerHTML = `<div class="empty-state">没有找到匹配曲目</div>`;
-        return;
+        box.innerHTML = `<div class="empty-state">没有找到匹配${kind === "playlists" ? "歌单" : "曲目"}</div>`;
+      } else if (kind === "playlists") {
+        const grid = document.createElement("div");
+        grid.className = "album-grid catalog-grid";
+        appendCatalogCards(grid, res.items, playlistCardHtml, openCard);
+        box.appendChild(grid);
+      } else {
+        renderCatalogSongs(box, res.items);
       }
-      res.items.forEach((it) => {
-        const row = document.createElement("div");
-        row.className = "row-item";
-        row.style.marginTop = "6px";
-        const traits = (it.audio_traits || []).includes("hi-res-lossless")
-          ? `<span class="pill hires">Hi-Res</span>`
-          : ((it.audio_traits || []).includes("lossless") ? `<span class="pill lossless">无损</span>` : "");
-        row.innerHTML = `
-          <div class="row-item-main">
-            <div class="row-item-title">${esc(it.title)} ${traits}</div>
-            <div class="row-item-sub">${esc(it.artist)} · ${esc(it.album)} · ${esc(it.storefront)} · ${fmtDurationMs(it.duration_ms)}</div>
-          </div>
-          <div class="row-actions">
-            ${it.preview_url ? `<button class="btn btn-sm" data-prev type="button">试听 30s</button>` : ""}
-            <button class="btn btn-sm btn-primary" data-dl type="button">后台下载</button>
-          </div>
-        `;
-        if (it.preview_url) row.querySelector("[data-prev]").addEventListener("click", () => player.playPreview(it.preview_url, it));
-        row.querySelector("[data-dl]").addEventListener("click", async (e) => {
-          e.target.disabled = true;
-          const r = await apiFetch("/api/jobs/download", { method: "POST", body: { items: [it] } });
-          toast(r.skipped ? "曲库已存在该曲目" : `已后台入队：${it.title}`, "ok");
-          pollJobBadge();
-        });
-        box.appendChild(row);
-      });
     } catch (err) {
-      box.innerHTML = `<div class="callout">${esc(err.message)}</div>`;
+      if (seq === searchSeq) box.innerHTML = `<div class="callout">${esc(err.message)}</div>`;
     }
   };
   $("appleSearchBtn").addEventListener("click", runSearch);
   $("appleSearchInput").addEventListener("keydown", (e) => { if (e.key === "Enter") runSearch(); });
+
+  // ---- Charts & curated playlists hub (loads in the background, never blocks the page) ----
+  const hubBody = $("discoverBody");
+  const sfSelect = $("discoverSfSelect");
+  let hubSeq = 0;
+  let hubSf = localStorage.getItem(DISCOVER_SF_KEY) || "";
+  sfSelect.innerHTML = storefrontOptions(hubSf);
+
+  const hubSection = (title, extra = "") => {
+    const sec = document.createElement("div");
+    sec.innerHTML = `<div class="section-head"><h4 class="section-title">${esc(title)}</h4>${extra}</div>`;
+    hubBody.appendChild(sec);
+    return sec;
+  };
+
+  const renderHub = (page) => {
+    hubBody.innerHTML = "";
+    if (page.warning) {
+      const note = document.createElement("div");
+      note.className = "callout discover-warning";
+      note.innerHTML = `<span>${esc(page.warning)}</span><button class="btn btn-sm" type="button">重试</button>`;
+      note.querySelector("button").addEventListener("click", () => loadHub());
+      hubBody.appendChild(note);
+    }
+    const { playlists = [], albums = [], songs = [] } = page;
+    if (playlists.length) {
+      const collapsed = page.category === "featured" && playlists.length > DISCOVER_FEATURED_PLAYLISTS;
+      const sec = hubSection("精选歌单", collapsed ? `<button class="btn btn-sm" type="button">展开全部 ${playlists.length} 张</button>` : "");
+      const grid = document.createElement("div");
+      grid.className = "album-grid catalog-grid";
+      appendCatalogCards(grid, collapsed ? playlists.slice(0, DISCOVER_FEATURED_PLAYLISTS) : playlists, playlistCardHtml, openCard);
+      sec.appendChild(grid);
+      if (collapsed) {
+        sec.querySelector(".section-head button").addEventListener("click", (e) => {
+          e.target.remove();
+          appendCatalogCards(grid, playlists.slice(DISCOVER_FEATURED_PLAYLISTS), playlistCardHtml, openCard);
+        });
+      }
+    }
+    if (albums.length) {
+      const grid = document.createElement("div");
+      grid.className = "album-grid catalog-grid";
+      appendCatalogCards(grid, albums, albumCardHtml, openCard);
+      hubSection("热门专辑").appendChild(grid);
+    }
+    if (songs.length) {
+      const sec = hubSection(`热门单曲 Top ${songs.length}`, `<button class="btn btn-sm btn-primary" type="button"></button>`);
+      const allBtn = sec.querySelector("button");
+      const sync = () => {
+        const n = songs.filter(isNewSong).length;
+        allBtn.textContent = n ? `一键入队全部未入库曲目 (${n})` : "榜单曲目均已入库或入队";
+        allBtn.disabled = n === 0;
+      };
+      const rows = document.createElement("div");
+      sec.appendChild(rows);
+      const list = renderCatalogSongs(rows, songs, { onChange: sync });
+      allBtn.addEventListener("click", async () => {
+        allBtn.disabled = true;
+        await enqueueCatalogSongs(songs.filter(isNewSong));
+        list.refresh();
+        sync();
+      });
+      sync();
+    }
+    if (!playlists.length && !albums.length && !songs.length && !page.warning) {
+      hubBody.innerHTML = `<div class="empty-state">该地区暂无此分类内容，换个地区或分类看看吧。</div>`;
+    }
+  };
+
+  const loadHub = async () => {
+    const seq = ++hubSeq;
+    const category = discoverCategory;
+    root.querySelectorAll(".discover-chip").forEach((chip) => {
+      chip.classList.toggle("active", chip.dataset.cat === category);
+      chip.setAttribute("aria-pressed", String(chip.dataset.cat === category));
+    });
+    const hit = discoverCache.get(`${hubSf}|${category}`);
+    if (hit && Date.now() - hit.at < DISCOVER_CACHE_MS) {
+      renderHub(hit.page);
+      return;
+    }
+    hubBody.innerHTML = `<div class="album-grid catalog-grid" role="status" aria-label="正在加载榜单与歌单">${
+      `<div class="album-card discover-skeleton"><span class="album-art"></span><span></span><span></span></div>`.repeat(12)}</div>`;
+    try {
+      const page = await apiFetch(`/api/apple/discover?category=${category}&storefront=${encodeURIComponent(hubSf)}`);
+      if (!page.warning) discoverCache.set(`${page.storefront}|${category}`, { at: Date.now(), page });
+      if (seq !== hubSeq || !hubBody.isConnected) return;
+      if (!hubSf) { // first visit: the server picked the storefront of the preferred account
+        hubSf = page.storefront;
+        sfSelect.innerHTML = storefrontOptions(hubSf);
+      }
+      renderHub(page);
+    } catch (err) {
+      if (seq === hubSeq) renderHub({ warning: err.message });
+    }
+  };
+
+  $("discoverChips").addEventListener("click", (e) => {
+    const chip = e.target.closest("[data-cat]");
+    if (!chip) return;
+    discoverCategory = chip.dataset.cat;
+    loadHub();
+  });
+  sfSelect.addEventListener("change", () => {
+    hubSf = sfSelect.value;
+    localStorage.setItem(DISCOVER_SF_KEY, hubSf);
+    loadHub();
+  });
+  loadHub();
 }
 
 // ---------------------------------------------------------------------------

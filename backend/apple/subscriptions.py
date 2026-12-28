@@ -547,11 +547,6 @@ class SubscriptionService:
         else:
             raise SubscriptionError("invalid_url", "不支持的链接类型")
 
-        annotated = []
-        for it in items:
-            row = dict(it)
-            row["in_library"] = self.queue.find_existing_track(it) is not None
-            annotated.append(row)
         return {
             "kind": kind,
             "storefront": sf,
@@ -559,5 +554,5 @@ class SubscriptionService:
             "title": title,
             "subtitle": subtitle,
             "cover_url": cover_url,
-            "items": annotated,
+            "items": self.queue.annotate_in_library(items),
         }

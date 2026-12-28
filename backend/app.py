@@ -16,8 +16,9 @@ from pydantic import BaseModel, Field
 
 from backend import __version__
 from backend.apple.account_pool import AccountPool, AccountPoolError
-from backend.apple.amp_client import AmpCatalogClient
+from backend.apple.amp_client import DISCOVER_CATEGORIES, AmpCatalogClient, AmpHttpError
 from backend.apple.hiro_runner import HiroRunner
+from backend.apple.storefronts import STOREFRONT_COUNTRY_CODES, normalize_storefront
 from backend.apple.subscriptions import SubscriptionError, SubscriptionService
 from backend.auth import SESSION_COOKIE_NAME, AuthError, AuthService
 from backend.config import AuretoneConfig
@@ -256,6 +257,11 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     @app.exception_handler(AuditError)
     async def _audit_exc(_req: Request, exc: AuditError):
         return JSONResponse(status_code=exc.status, content={"ok": False, "error": {"code": exc.code, "message": exc.message}})
+
+    @app.exception_handler(AmpHttpError)
+    async def _amp_exc(_req: Request, exc: AmpHttpError):
+        message = "Apple Music 请求过于频繁，请稍后再试" if exc.status == 429 else f"Apple Music 目录暂时不可用（HTTP {exc.status}）"
+        return JSONResponse(status_code=502, content={"ok": False, "error": {"code": "apple_catalog_error", "message": message}})
 
     def get_optional_user(request: Request) -> dict[str, Any] | None:
         raw = request.cookies.get(SESSION_COOKIE_NAME)
@@ -790,17 +796,45 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     def apple_search(
         q: str = Query(..., min_length=1),
         type: str = Query(default="songs"),
+        kind: str = Query(default="", description="songs | artists | playlists; takes precedence over `type`"),
         storefront: str = Query(default=""),
         limit: int = Query(default=15, ge=1, le=25),
         _obs: dict[str, Any] = Depends(require_observer),
     ) -> dict[str, Any]:
         sf = (storefront or rt.pool.default_storefront()).upper()
         lang = str(rt.queue.current_settings().get("metadata_lang") or rt.cfg.default_metadata_lang)
-        if type == "artists":
+        wanted = kind or type
+        if wanted == "artists":
             items = rt.amp.search_artists(q.strip(), sf, lang, limit)
+        elif wanted == "playlists":
+            items = rt.amp.search_playlists(q.strip(), sf, lang, limit)
         else:
-            items = rt.amp.search_songs(q.strip(), sf, lang, limit)
+            items = rt.queue.annotate_in_library(rt.amp.search_songs(q.strip(), sf, lang, limit))
         return {"ok": True, "storefront": sf, "lang": lang, "items": items}
+
+    @app.get("/api/apple/discover")
+    def apple_discover(
+        category: str = Query(default="featured"),
+        storefront: str = Query(default=""),
+        lang: str = Query(default="", max_length=16),
+        _admin: dict[str, Any] = Depends(require_admin),
+    ) -> dict[str, Any]:
+        """Browse official charts and curated playlists. Upstream failures degrade to a `warning`."""
+        if category not in DISCOVER_CATEGORIES:
+            raise HTTPException(status_code=400, detail=f"未知的发现分类：{category}")
+        sf = normalize_storefront(storefront) if storefront else (rt.pool.default_storefront() or "US")
+        if sf not in STOREFRONT_COUNTRY_CODES.values():
+            raise HTTPException(status_code=400, detail=f"不支持的区服：{storefront or sf}")
+        # Chart songs can be enqueued directly and their titles become file tags, so follow the metadata language
+        # setting. Apple falls back to the storefront's own language (zh-Hant in TW/HK, ja in JP) if unsupported.
+        effective_lang = lang or str(rt.queue.current_settings().get("metadata_lang") or rt.cfg.default_metadata_lang)
+        page = rt.amp.discover_catalog(category, sf, effective_lang)
+        page["songs"] = rt.queue.annotate_in_library(page["songs"])
+        return {
+            "ok": True,
+            "categories": [{"id": cid, "label": meta["label"]} for cid, meta in DISCOVER_CATEGORIES.items()],
+            **page,
+        }
 
     @app.get("/api/jobs")
     def list_jobs(

@@ -180,6 +180,45 @@ class JobQueueWorker:
                     return dict(row)
         return None
 
+    def annotate_in_library(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Return copies of catalog songs with `in_library` set, using a few batched queries.
+
+        Covers every match find_existing_track() makes (so nothing shown as new is skipped on enqueue), and also
+        matches on the track artist, e.g. a song that is only filed under a "Various Artists" compilation.
+        """
+        isrcs = {clean_one_line(it.get("isrc"), 32).upper() for it in items} - {""}
+        apple_ids = {clean_one_line(it.get("apple_song_id"), 32) for it in items} - {""}
+        titles = {normalize_title(it.get("title")) for it in items} - {""}
+        known_songs: set[tuple[str, str]] = set()
+
+        with self.db.read() as conn:
+
+            def _select(sql: str, values: set[str]) -> list[Any]:
+                ordered = sorted(values)
+                rows: list[Any] = []
+                for i in range(0, len(ordered), 500):
+                    chunk = ordered[i : i + 500]
+                    rows += conn.execute(sql.format(",".join("?" * len(chunk))), chunk).fetchall()
+                return rows
+
+            known_isrcs = {r["code"] for r in _select("SELECT UPPER(isrc) AS code FROM tracks WHERE UPPER(isrc) IN ({})", isrcs)}
+            known_ids = {r["apple_song_id"] for r in _select("SELECT apple_song_id FROM tracks WHERE apple_song_id IN ({})", apple_ids)}
+            for r in _select("SELECT title_norm, artist, album_artist_norm FROM tracks WHERE title_norm IN ({})", titles):
+                known_songs.add((r["title_norm"], r["album_artist_norm"]))
+                known_songs.add((r["title_norm"], normalize_artist_token(r["artist"])))
+
+        out: list[dict[str, Any]] = []
+        for it in items:
+            title = normalize_title(it.get("title"))
+            artists = {normalize_artist_token(it.get("artist")), normalize_artist_token(it.get("album_artist"))} - {""}
+            found = (
+                clean_one_line(it.get("isrc"), 32).upper() in known_isrcs
+                or clean_one_line(it.get("apple_song_id"), 32) in known_ids
+                or any((title, a) in known_songs for a in artists)
+            )
+            out.append({**it, "in_library": found})
+        return out
+
     def enqueue_batch(self, items: list[dict[str, Any]], *, user_id: str = "", priority: int = 100) -> dict[str, Any]:
         now = int(time.time())
         queued_ids: list[str] = []

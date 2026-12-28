@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import base64
+import html
 import json
+import logging
 import re
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
 
 from backend.config import AuretoneConfig
 from backend.pipeline.filters import clean_one_line
+
+logger = logging.getLogger(__name__)
 
 AMP_JS_ASSET_RE = re.compile(r'/assets/index~[^"\']+\.js')
 AMP_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
@@ -21,6 +26,29 @@ USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36
 MAX_AMP_BYTES = 8 * 1024 * 1024
 MAX_COVER_BYTES = 12 * 1024 * 1024
 ALLOWED_APPLE_HOSTS = ("music.apple.com", "itunes.apple.com")
+DISCOVER_TTL_SECS = 900.0
+DISCOVER_DEADLINE_SECS = 25.0
+DISCOVER_MAX_PLAYLISTS = 20
+DISCOVER_FEATURED_FALLBACK_TERMS = ("Top 100", "今日热门")
+
+# Search terms were picked by probing the live catalog: Apple matches Chinese and English genre terms in
+# every storefront, so one list per category works for US/TW/HK/CN/JP alike.
+DISCOVER_CATEGORIES: dict[str, dict[str, Any]] = {
+    "featured": {"label": "热门榜单", "terms": ()},
+    "mandopop": {"label": "华语金曲", "terms": ("Mandopop", "国语流行", "华语金曲")},
+    "cantopop": {"label": "粤语港乐", "terms": ("Cantopop", "粤语流行", "廣東歌")},
+    "western": {"label": "欧美流行", "terms": ("欧美流行", "Pop Hits", "A-List Pop")},
+    "jpop_kpop": {"label": "日韩精选", "terms": ("J-Pop", "K-Pop")},
+    "mood": {"label": "场景与原声", "terms": ("Soundtrack", "Chill", "专注")},
+}
+
+
+class AmpHttpError(RuntimeError):
+    """Apple's catalog API answered with an HTTP error status."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(f"Apple Music amp-api HTTP {status}")
+        self.status = status
 
 
 def parse_apple_music_url(url: str) -> dict[str, str]:
@@ -78,6 +106,93 @@ def parse_apple_music_url(url: str) -> dict[str, str]:
     raise ValueError(f"暂不支持的 Apple Music 链接类型：{kind}")
 
 
+def _strip_lang_query(url: object) -> str:
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    parsed = urllib.parse.urlsplit(text)
+    query = [(k, v) for k, v in urllib.parse.parse_qsl(parsed.query) if k != "l"]
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(query), ""))
+
+
+def _artwork_url(attrs: dict[str, Any], size: int) -> str:
+    art = attrs.get("artwork") if isinstance(attrs.get("artwork"), dict) else {}
+    url = str(art.get("url") or "").strip()
+    for placeholder, value in (("{w}", str(size)), ("{h}", str(size)), ("{c}", "bb"), ("{f}", "jpg")):
+        url = url.replace(placeholder, value)
+    return url
+
+
+def _plain_text(raw: object, max_chars: int) -> str:
+    """Editorial copy may contain inline HTML such as <b>…</b>."""
+    return clean_one_line(html.unescape(re.sub(r"<[^>]+>", "", str(raw or ""))), max_chars)
+
+
+def normalize_amp_playlist(item: dict[str, Any], storefront: str) -> dict[str, Any] | None:
+    attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
+    pid = str(item.get("id") or "").strip()
+    name = clean_one_line(attrs.get("name"), 300)
+    if not pid.startswith("pl.") or not name:
+        return None
+    desc = attrs.get("description") if isinstance(attrs.get("description"), dict) else {}
+    curator = clean_one_line(attrs.get("curatorName"), 200)
+    return {
+        "playlist_id": pid,
+        "name": name,
+        "curator_name": curator,
+        "is_apple_music": "apple music" in curator.lower() and not pid.startswith("pl.u-"),
+        "playlist_type": clean_one_line(attrs.get("playlistType"), 40),
+        "is_chart": bool(attrs.get("isChart")),
+        "description": _plain_text(desc.get("short") or desc.get("standard"), 200),
+        "cover_url": _artwork_url(attrs, 500),
+        "url": _strip_lang_query(attrs.get("url")) or f"https://music.apple.com/{storefront.lower()}/playlist/{pid}",
+        "storefront": storefront.upper(),
+    }
+
+
+def normalize_amp_album_card(item: dict[str, Any], storefront: str) -> dict[str, Any] | None:
+    attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
+    cid = str(item.get("id") or "").strip()
+    name = clean_one_line(attrs.get("name"), 300)
+    if not cid.isdigit() or not name:
+        return None
+    traits = attrs.get("audioTraits") if isinstance(attrs.get("audioTraits"), list) else []
+    return {
+        "album_id": cid,
+        "name": name,
+        "artist_name": clean_one_line(attrs.get("artistName"), 200),
+        "release_date": str(attrs.get("releaseDate") or "")[:10],
+        "track_count": int(attrs.get("trackCount") or 0),
+        "audio_traits": [str(t) for t in traits if t],
+        "cover_url": _artwork_url(attrs, 500),
+        "url": _strip_lang_query(attrs.get("url")) or f"https://music.apple.com/{storefront.lower()}/album/{cid}",
+        "storefront": storefront.upper(),
+    }
+
+
+def _curation_tier(playlist: dict[str, Any]) -> int:
+    """Apple Music's own playlists, then other editorial, then label/third-party, then user-made (pl.u-)."""
+    if playlist["playlist_id"].startswith("pl.u-"):
+        return 3
+    if playlist["is_apple_music"]:
+        return 0
+    return 2 if playlist["playlist_type"] == "external" else 1
+
+
+def merge_playlists(groups: list[list[dict[str, Any]]], limit: int) -> list[dict[str, Any]]:
+    """Deduplicate ranked lists; order by curation quality, then number of lists hit, then best rank."""
+    best: dict[str, tuple[int, dict[str, Any]]] = {}
+    hits: dict[str, int] = {}
+    for group in groups:
+        for rank, pl in enumerate(group):
+            pid = pl["playlist_id"]
+            hits[pid] = hits.get(pid, 0) + 1
+            if pid not in best or rank < best[pid][0]:
+                best[pid] = (rank, pl)
+    ordered = sorted(best.values(), key=lambda e: (_curation_tier(e[1]), -hits[e[1]["playlist_id"]], e[0]))
+    return [pl for _, pl in ordered[:limit]]
+
+
 def normalize_amp_song(song: dict[str, Any], storefront: str, lang: str) -> dict[str, Any] | None:
     attrs = song.get("attributes") if isinstance(song.get("attributes"), dict) else {}
     song_id = str(song.get("id") or attrs.get("id") or "").strip()
@@ -87,13 +202,7 @@ def normalize_amp_song(song: dict[str, Any], storefront: str, lang: str) -> dict
     artist = clean_one_line(attrs.get("artistName"), 200)
     if not title or not artist:
         return None
-    view_url = str(attrs.get("url") or "").strip()
-    if view_url:
-        parsed = urllib.parse.urlsplit(view_url)
-        query = [(k, v) for k, v in urllib.parse.parse_qsl(parsed.query) if k != "l"]
-        view_url = urllib.parse.urlunsplit(
-            (parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(query), "")
-        )
+    view_url = _strip_lang_query(attrs.get("url"))
     preview_url = ""
     previews = attrs.get("previews")
     if isinstance(previews, list):
@@ -206,16 +315,22 @@ class AmpCatalogClient:
                     continue
                 if exc.code == 404:
                     return {}
-                raise RuntimeError(f"Apple Music amp-api HTTP {exc.code}") from exc
+                raise AmpHttpError(exc.code) from exc
         return {}
 
-    def _cached(self, key: tuple[Any, ...], ttl: float, loader: Any) -> Any:
+    def _cached(self, key: tuple[Any, ...], ttl: float, loader: Any, *, stale_on_error: bool = False) -> Any:
         now = time.time()
         with self._cache_lock:
             hit = self._cache.get(key)
             if hit and now - hit[0] < ttl:
                 return hit[1]
-        val = loader()
+        try:
+            val = loader()
+        except Exception as exc:
+            if not (stale_on_error and hit):
+                raise
+            logger.warning("Apple catalog request %s failed (%s); serving the expired copy", key, exc)
+            return hit[1]
         with self._cache_lock:
             self._cache[key] = (now, val)
             if len(self._cache) > 512:
@@ -234,6 +349,117 @@ class AmpCatalogClient:
             return [x for x in (normalize_amp_song(s, storefront.upper(), lang) for s in raw if isinstance(s, dict)) if x]
 
         return self._cached(("search_songs", query, cc, lang, lim), 300.0, _load)
+
+    def search_playlists(self, query: str, storefront: str, lang: str, limit: int = 16) -> list[dict[str, Any]]:
+        """Search catalog playlists, Apple Music editorial ones first."""
+        cc = (storefront or "US").lower()
+        lim = max(1, min(25, int(limit)))
+
+        def _load() -> list[dict[str, Any]]:
+            parsed = self._get_json(f"/v1/catalog/{cc}/search", {"term": query, "types": "playlists", "limit": str(lim), "l": lang})
+            raw = (((parsed.get("results") or {}).get("playlists") or {}).get("data")) or []
+            found = [x for x in (normalize_amp_playlist(p, cc) for p in raw if isinstance(p, dict)) if x]
+            return merge_playlists([found], lim)
+
+        return self._cached(("search_playlists", query, cc, lang, lim), DISCOVER_TTL_SECS, _load, stale_on_error=True)
+
+    def charts(self, storefront: str, lang: str, limit: int = 25) -> dict[str, Any]:
+        """Most-played songs, albums and playlists of a storefront."""
+        cc = (storefront or "US").lower()
+        lim = max(1, min(50, int(limit)))
+
+        def _fetch(types: str) -> dict[str, Any]:
+            parsed = self._get_json(f"/v1/catalog/{cc}/charts", {"types": types, "limit": str(lim), "l": lang})
+            return parsed.get("results") if isinstance(parsed.get("results"), dict) else {}
+
+        def _load() -> dict[str, Any]:
+            try:
+                results = _fetch("songs,albums,playlists")
+            except AmpHttpError as exc:
+                if exc.status != 400:
+                    raise
+                results = {}
+            if not results:  # storefront without playlist charts
+                results = _fetch("songs,albums")
+
+            def _rows(kind: str) -> list[dict[str, Any]]:
+                groups = results.get(kind) if isinstance(results.get(kind), list) else []
+                data = groups[0].get("data") if groups and isinstance(groups[0], dict) else None
+                return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+
+            songs = [x for x in (normalize_amp_song(s, cc.upper(), lang) for s in _rows("songs")) if x]
+            return {
+                "storefront": cc.upper(),
+                "songs": [{**song, "rank": i} for i, song in enumerate(songs, 1)],
+                "albums": [x for x in (normalize_amp_album_card(a, cc) for a in _rows("albums")) if x],
+                "playlists": [x for x in (normalize_amp_playlist(p, cc) for p in _rows("playlists")) if x],
+            }
+
+        return self._cached(("charts", cc, lang, lim), DISCOVER_TTL_SECS, _load, stale_on_error=True)
+
+    def _gather(self, loaders: list[Any]) -> tuple[list[Any], list[BaseException]]:
+        """Run loaders concurrently within the discover deadline; return (successful results, errors)."""
+        executor = ThreadPoolExecutor(max_workers=max(1, len(loaders)), thread_name_prefix="discover")
+        try:
+            futures = [executor.submit(fn) for fn in loaders]
+            wait(futures, timeout=DISCOVER_DEADLINE_SECS)
+            results: list[Any] = []
+            errors: list[BaseException] = []
+            for future in futures:
+                if not future.done():
+                    errors.append(TimeoutError("Apple Music 目录响应超时"))
+                elif future.exception() is not None:
+                    errors.append(future.exception())
+                else:
+                    results.append(future.result())
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+        for exc in errors:
+            logger.warning("Apple catalog discover request failed: %s", exc)
+        return results, errors
+
+    def discover_catalog(self, category: str, storefront: str, lang: str) -> dict[str, Any]:
+        """Aggregate one browse category. Upstream failures become a `warning`, never an exception.
+
+        Each upstream request is cached on its own, so a partially failed page is retried next time.
+        """
+        if category not in DISCOVER_CATEGORIES:
+            raise ValueError(f"未知的发现分类：{category}")
+        cc = (storefront or "US").upper()
+        songs: list[dict[str, Any]] = []
+        albums: list[dict[str, Any]] = []
+        playlists: list[dict[str, Any]] = []
+        errors: list[BaseException] = []
+        terms = DISCOVER_CATEGORIES[category]["terms"]
+
+        if category == "featured":
+            charts, errors = self._gather([lambda: self.charts(cc, lang)])
+            if charts:
+                songs, albums = charts[0]["songs"][:25], charts[0]["albums"][:12]
+            if charts and charts[0]["playlists"]:
+                playlists = charts[0]["playlists"][:DISCOVER_MAX_PLAYLISTS]  # keep Apple's chart order
+            else:
+                terms = DISCOVER_FEATURED_FALLBACK_TERMS
+        if terms:
+            groups, missed = self._gather([lambda t=t: self.search_playlists(t, cc, lang) for t in terms])
+            errors += missed
+            playlists = merge_playlists(groups, DISCOVER_MAX_PLAYLISTS)
+
+        warning = ""
+        if errors:
+            throttled = any(isinstance(e, AmpHttpError) and e.status == 429 for e in errors)
+            reason = "Apple Music 请求过于频繁" if throttled else "Apple Music 目录暂时不可达"
+            has_any = bool(songs or albums or playlists)
+            warning = f"{reason}，仅显示已加载的部分内容" if has_any else f"{reason}，请稍后重试"
+        return {
+            "category": category,
+            "storefront": cc,
+            "lang": lang,
+            "songs": songs,
+            "albums": albums,
+            "playlists": playlists,
+            "warning": warning,
+        }
 
     def search_artists(self, query: str, storefront: str, lang: str, limit: int = 15) -> list[dict[str, Any]]:
         cc = (storefront or "US").lower()
