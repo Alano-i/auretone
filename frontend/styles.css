@@ -521,6 +521,9 @@ fieldset.field { margin: 0; padding: 0; border: 0; min-inline-size: 0; align-sel
 fieldset.field legend { padding: 0; margin-bottom: 6px; }
 fieldset.field .check-row { min-height: 38px; gap: 8px 16px; color: var(--text); }
 .check-row label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, max(270px, 40%)), 1fr)); gap: 16px 20px; align-items: start; }
+.settings-grid select, .settings-grid input { width: 100%; }
+#fastPlayMsg:empty { display: none; }
 .code-inline {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;

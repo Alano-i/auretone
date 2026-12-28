@@ -4,6 +4,9 @@
 
 const LRC_TAG_RE = /\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]/g;
 
+/** Safari plays the ALAC originals of songs that are still being archived; Chrome and Firefox need them as FLAC. */
+const CAN_PLAY_ALAC = Boolean(document.createElement("audio").canPlayType('audio/mp4; codecs="alac"'));
+
 export function fmtTime(secs) {
   const s = Number.isFinite(secs) && secs >= 0 ? Math.floor(secs) : 0;
   const m = Math.floor(s / 60);
@@ -65,6 +68,7 @@ export class AuretonePlayer {
     this.lyricsData = { timed: false, lines: [] };
     this.activeLyricIdx = -1;
     this.seeking = false;
+    this.pendingSeek = null; // wanted position in a song that cannot be seeked until it is archived
 
     this._bindDom();
     this._bindAudio();
@@ -91,14 +95,12 @@ export class AuretonePlayer {
     const seek = this._el("seekBar");
     seek.addEventListener("input", () => {
       this.seeking = true;
-      if (this.audio.duration) {
-        this._el("timeCur").textContent = fmtTime((seek.value / 1000) * this.audio.duration);
-      }
+      const dur = this._duration();
+      if (dur) this._el("timeCur").textContent = fmtTime((seek.value / 1000) * dur);
     });
     seek.addEventListener("change", () => {
-      if (this.audio.duration) {
-        this.audio.currentTime = (seek.value / 1000) * this.audio.duration;
-      }
+      const dur = this._duration();
+      if (dur) this.seekTo((seek.value / 1000) * dur);
       this.seeking = false;
     });
 
@@ -136,15 +138,19 @@ export class AuretonePlayer {
     });
     this.audio.addEventListener("ended", () => {
       if (this.repeat === "one") {
-        this.audio.currentTime = 0;
-        this.audio.play().catch(() => {});
+        if (Number.isFinite(this.audio.duration)) {
+          this.audio.currentTime = 0;
+          this.audio.play().catch(() => {});
+        } else {
+          this._loadCurrent();
+        }
       } else {
         this.next(true);
       }
     });
     this.audio.addEventListener("timeupdate", () => {
       const cur = this.audio.currentTime || 0;
-      const dur = this.audio.duration || 0;
+      const dur = this._duration();
       if (!this.seeking) {
         this._el("timeCur").textContent = fmtTime(cur);
         this._el("timeDur").textContent = fmtTime(dur);
@@ -154,9 +160,50 @@ export class AuretonePlayer {
     });
   }
 
-  playList(tracks, startIndex = 0) {
+  /** Length in seconds. A song transcoded on the fly does not tell its own, but the server knows it. */
+  _duration() {
+    if (Number.isFinite(this.audio.duration)) return this.audio.duration;
+    return this.audio.src && this.currentTrack ? (this.currentTrack.duration_ms || 0) / 1000 : 0;
+  }
+
+  seekTo(secs) {
+    const track = this.currentTrack;
+    if (!track) return;
+    if (Number.isFinite(this.audio.duration)) {
+      this.audio.currentTime = secs;
+    } else if (track.archiving) {
+      this.pendingSeek = secs; // done by adoptTrack() a moment later
+    } else if (!track.stream_url) {
+      const resume = !this.audio.paused;
+      this.audio.src = this._sourceUrl(track);
+      this.audio.currentTime = secs; // becomes the initial position
+      if (resume) this.audio.play().catch(() => {});
+    }
+  }
+
+  _sourceUrl(track) {
+    const params = new URLSearchParams({ context: track.play_context || "playlist" });
+    if (track.stream_url && !CAN_PLAY_ALAC) params.set("transcode", "flac");
+    return `${track.stream_url || `/api/stream/${encodeURIComponent(track.id)}`}?${params}`;
+  }
+
+  /** A song that was played while being archived is in the library now. The running playback goes on undisturbed. */
+  adoptTrack(track, libraryTrack) {
+    Object.assign(track, libraryTrack, { stream_url: "", archiving: false });
+    if (this.currentTrack !== track) return;
+    this._renderNowPlaying();
+    this._renderQueueDrawer();
+    this._updateMediaSession(track);
+    this.onStateChange();
+    this._trackDetails(track);
+    if (this.pendingSeek !== null) this.seekTo(this.pendingSeek);
+    this.pendingSeek = null;
+  }
+
+  /** `context` is "album" when playing from an album page, which the server may take as a reason to complete the album. */
+  playList(tracks, startIndex = 0, context = "playlist") {
     if (!tracks || !tracks.length) return;
-    this.queue = tracks.slice();
+    this.queue = tracks.map((t) => ({ ...t, play_context: context }));
     this.index = Math.max(0, Math.min(startIndex, tracks.length - 1));
     this.listRequests += 1;
     this._loadCurrent();
@@ -180,20 +227,26 @@ export class AuretonePlayer {
     const track = this.queue[this.index];
     if (!track) return;
     this.currentTrack = track;
-    this.audio.src = `/api/stream/${encodeURIComponent(track.id)}`;
+    this.pendingSeek = null;
+    this.audio.src = this._sourceUrl(track);
     this.audio.play().catch((err) => { if (err.name === "NotAllowedError") this.onAutoplayBlocked(); });
     this._renderNowPlaying();
     this._renderQueueDrawer();
     this._updateMediaSession(track);
     this.onStateChange();
 
+    this.lyricsData = { timed: false, lines: [] };
+    this.activeLyricIdx = -1;
+    this._renderLyrics();
+    if (!track.stream_url) await this._trackDetails(track); // otherwise adoptTrack() does it
+  }
+
+  /** What needs the song to be in the library: play history and lyrics. */
+  async _trackDetails(track) {
     // Record per-user play history asynchronously
     this.apiFetch(`/api/me/history/${encodeURIComponent(track.id)}`, { method: "POST" }).catch(() => {});
 
     // Load synced or embedded lyrics
-    this.lyricsData = { timed: false, lines: [] };
-    this.activeLyricIdx = -1;
-    this._renderLyrics();
     try {
       const res = await this.apiFetch(`/api/library/tracks/${encodeURIComponent(track.id)}/lyrics`);
       if (this.currentTrack && this.currentTrack.id === track.id) {
@@ -214,7 +267,7 @@ export class AuretonePlayer {
   prev() {
     if (!this.queue.length) return;
     if (this.audio.currentTime > 4) {
-      this.audio.currentTime = 0;
+      this.seekTo(0);
       return;
     }
     this.index = (this.index - 1 + this.queue.length) % this.queue.length;
@@ -247,7 +300,7 @@ export class AuretonePlayer {
       btn.classList.remove("loved");
       return;
     }
-    btn.disabled = false;
+    btn.disabled = Boolean(this.currentTrack.stream_url); // favorites need a library track
     const loved = this.isFavorite(this.currentTrack.id);
     btn.textContent = loved ? "♥" : "♡";
     btn.classList.toggle("loved", loved);
@@ -328,7 +381,7 @@ export class AuretonePlayer {
       div.textContent = line.text;
       if (line.time !== null) {
         div.addEventListener("click", () => {
-          this.audio.currentTime = line.time;
+          this.seekTo(line.time);
           if (this.audio.paused) this.audio.play().catch(() => {});
         });
       }

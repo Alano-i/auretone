@@ -150,7 +150,7 @@ function qualityPillHtml(t) {
   return t.codec ? `<span class="pill neutral">${esc(t.codec.toUpperCase())}</span>` : "";
 }
 
-function renderTrackList(container, tracks, { showAlbum = true } = {}) {
+function renderTrackList(container, tracks, { showAlbum = true, context = "playlist" } = {}) {
   container.innerHTML = "";
   if (!tracks.length) {
     container.innerHTML = `<div class="empty-state">暂无曲目</div>`;
@@ -191,7 +191,7 @@ function renderTrackList(container, tracks, { showAlbum = true } = {}) {
         openTrackEditModal(t);
         return;
       }
-      player.playList(tracks, idx);
+      player.playList(tracks, idx, context);
     });
     container.appendChild(row);
   });
@@ -508,8 +508,8 @@ async function renderAlbumDetail(root, alb) {
     <div class="card"><div id="albumTracks" class="track-list"></div></div>
   `;
   $("backAlbums").addEventListener("click", () => navigate("albums"));
-  $("playAlbumAll").addEventListener("click", () => player.playList(tracks, 0));
-  renderTrackList($("albumTracks"), tracks, { showAlbum: false });
+  $("playAlbumAll").addEventListener("click", () => player.playList(tracks, 0, "album"));
+  renderTrackList($("albumTracks"), tracks, { showAlbum: false, context: "album" });
 }
 
 async function renderTracks(root) {
@@ -627,34 +627,81 @@ async function enqueueCatalogSongs(items) {
   }
 }
 
-/** Play a catalog song in full, fetching it into the library first if needed. Returns true once it is in there. */
-async function playCatalogSong(it) {
+/** Tell the server which list is being played, so that it can fetch the next songs ahead. */
+async function sendPlayContext(songs, context) {
+  try {
+    await apiFetch("/api/me/play-context", {
+      method: "POST",
+      body: { ...context, songs: songs.slice(0, 500).map((s) => ({ id: `am-song-${s.apple_song_id}`, isrc: s.isrc || "" })) },
+    });
+  } catch (_) {} // only costs the prefetching
+}
+
+/** Wait until a song that is already playing has been archived. Resolves to whether it made it into the library. */
+async function followArchive(track) {
+  const url = `/api/apple/ondemand/${encodeURIComponent(track.apple_song_id)}`;
+  const deadline = Date.now() + 6 * 60 * 1000;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    let res;
+    try {
+      res = await apiFetch(url);
+    } catch (err) {
+      if (err.status === 401) return false;
+      continue;
+    }
+    if (res.state === "archiving") continue;
+    if (res.track) player.adoptTrack(track, res.track);
+    else {
+      track.archiving = false;
+      toast(`「${track.title}」入库失败，原因见「后台任务」`, "warn");
+    }
+    pollJobBadge();
+    return Boolean(res.track);
+  }
+  return false;
+}
+
+/**
+ * Play a catalog song in full, fetching it into the library on the way if needed. Playback starts before the song is
+ * archived. Returns null on failure, else { archived }: a promise of whether the song is in the library.
+ */
+async function playCatalogSong(it, songs, context) {
   if (!it.in_library && !canOndemand()) {
     toast(ONDEMAND_DENIED, "warn");
-    return false;
+    return null;
   }
   if (!it.in_library) toast("正在获取无损音频并入库…", "ok");
   player.listRequests += 1;
   const request = player.listRequests;
+  const kind = context ? context.kind : "search";
   try {
-    const url = `/api/apple/ondemand/${encodeURIComponent(it.apple_song_id)}?storefront=${encodeURIComponent(it.storefront || "")}`;
-    const res = await apiFetch(url, { method: "POST" });
+    if (context) await sendPlayContext(songs, context);
+    const params = new URLSearchParams({ storefront: it.storefront || "", context: kind });
+    const res = await apiFetch(`/api/apple/ondemand/${encodeURIComponent(it.apple_song_id)}?${params}`, { method: "POST" });
     if (res.fetched) pollJobBadge();
+    res.track.play_context = kind;
+    let archived = Promise.resolve(true);
+    if (res.stream_url.startsWith("/api/apple/")) { // not in the library yet
+      Object.assign(res.track, { stream_url: res.stream_url, archiving: res.archiving });
+      archived = res.archiving ? followArchive(res.track) : Promise.resolve(false);
+    }
     // Fetching takes a while: do not interrupt what the user picked in the meantime.
     if (player.listRequests === request) player.playNow(res.track);
-    else toast(`「${res.track.title}」已入库`, "ok");
-    return true;
+    else archived.then((ok) => { if (ok) toast(`「${res.track.title}」已入库`, "ok"); });
+    return { archived };
   } catch (err) {
     toast(err.message, "err");
-    return false;
+    return null;
   }
 }
 
 /**
  * Render catalog songs as rows. `selectable` adds a checkbox per song, otherwise the chart rank is shown.
+ * `context` describes the album or playlist the songs are: { kind, key, storefront, album_id }.
  * Returns { selected(), select(predicate), refresh() }.
  */
-function renderCatalogSongs(container, songs, { selectable = false, onChange = () => {} } = {}) {
+function renderCatalogSongs(container, songs, { selectable = false, context = null, onChange = () => {} } = {}) {
   container.innerHTML = "";
   const rows = songs.map((it, i) => {
     const row = document.createElement("div");
@@ -704,14 +751,17 @@ function renderCatalogSongs(container, songs, { selectable = false, onChange = (
       fetching = true;
       refresh();
       const wasNew = !it.in_library;
-      const owned = await playCatalogSong(it);
+      const played = await playCatalogSong(it, songs, context);
       fetching = false;
-      if (owned && wasNew) {
-        it.in_library = true;
-        if (box) box.checked = false;
-      }
       refresh();
+      if (!played || !wasNew) return;
+      if (box) box.checked = false;
       onChange();
+      if (await played.archived) {
+        it.in_library = true;
+        refresh();
+        onChange();
+      }
     });
     if (dl) dl.addEventListener("click", async () => {
       dl.disabled = true;
@@ -892,7 +942,14 @@ async function renderDiscover(root) {
       go.textContent = `立即入队 (${n})`;
       go.disabled = n === 0;
     };
-    const list = renderCatalogSongs(previewBox.querySelector(".preview-rows"), items, { selectable: canQueue, onChange: () => sync() });
+    const isList = res.kind === "album" || res.kind === "playlist";
+    const context = isList ? {
+      kind: res.kind,
+      key: `${res.storefront}-${res.resource_id}`,
+      storefront: res.storefront,
+      album_id: res.kind === "album" ? res.resource_id : "",
+    } : null;
+    const list = renderCatalogSongs(previewBox.querySelector(".preview-rows"), items, { selectable: canQueue, context, onChange: () => sync() });
     act("close").addEventListener("click", () => {
       previewSeq += 1;
       previewBox.innerHTML = "";
@@ -1006,7 +1063,8 @@ async function renderDiscover(root) {
       };
       const rows = document.createElement("div");
       sec.appendChild(rows);
-      const list = renderCatalogSongs(rows, songs, { onChange: sync });
+      const context = { kind: "playlist", key: `chart-${page.storefront}-${page.category}`, storefront: page.storefront };
+      const list = renderCatalogSongs(rows, songs, { context, onChange: sync });
       if (allBtn) allBtn.addEventListener("click", async () => {
         allBtn.disabled = true;
         await enqueueCatalogSongs(songs.filter(isNewSong));
@@ -1739,7 +1797,8 @@ async function renderJobs(root) {
         ? `<span class="pill hires">Hi-Res ${r.bit_depth || 24}bit/${r.sample_rate ? `${(r.sample_rate / 1000).toFixed(r.sample_rate % 1000 ? 1 : 0)}kHz` : ""}</span>`
         : (r.quality_tier === "LOSSLESS" ? `<span class="pill lossless">${esc((r.codec || "FLAC").toUpperCase())}</span>` : "");
       const sizeTag = r.file_size ? `<span class="pill neutral">${esc(fmtBytes(r.file_size))}</span>` : "";
-      const kindTag = j.kind === "ondemand" ? `<span class="pill neutral">在线点播</span>` : "";
+      const kindLabel = { prefetch: "智能预取", album_autocomplete: "专辑补齐" }[p.source] || (j.kind === "ondemand" ? "在线点播" : "");
+      const kindTag = kindLabel ? `<span class="pill neutral">${kindLabel}</span>` : "";
       const timeTag = r.elapsed_secs ? `<span class="pill neutral">${esc(r.elapsed_secs)}s</span>` : "";
       const metaGapTags = (j.status === "succeeded" && (r.action === "imported" || r.action === "upgraded"))
         ? `${r.has_cover === false ? `<span class="pill warn">缺封面</span>` : ""}${r.has_embedded_lyrics === false ? `<span class="pill neutral">无内嵌词</span>` : ""}`
@@ -2259,6 +2318,38 @@ async function renderSettings(root) {
       <div><button class="btn btn-primary" id="saveSettingsBtn" type="button">保存全局配置</button></div>
     </div>
 
+    <div class="card" id="fastPlayCard">
+      <div class="card-head"><h3 class="card-title">在线点播提速与专辑自动补全</h3></div>
+      <div class="settings-grid">
+        <label class="field">
+          <span>智能下一首预取</span>
+          <select id="cfgPrefetch">
+            ${[[0, "关闭"], [1, "预取下 1 首（推荐）"], [2, "预取下 2 首"]].map(([n, label]) => `<option value="${n}" ${s.ondemand_prefetch_count === n ? "selected" : ""}>${label}</option>`).join("")}
+          </select>
+          <span class="field-hint">听在线专辑、榜单或歌单时，提前备好后面未入库的歌，切歌即播。</span>
+        </label>
+        <label class="field">
+          <span>播放后自动补齐整张专辑</span>
+          <select id="cfgAlbumMode">
+            ${[["off", "关闭"], ["album_only", "仅从专辑页点播时补齐（推荐）"], ["all", "所有管理员点播均补齐"]].map(([id, label]) => `<option value="${id}" ${s.auto_complete_album_mode === id ? "selected" : ""}>${label}</option>`).join("")}
+          </select>
+          <span class="field-hint">仅管理员点播会触发，并以最低优先级排队；群星合辑自动跳过。</span>
+        </label>
+        <label class="field">
+          <span>单专辑自动补齐上限（首）</span>
+          <input type="number" id="cfgAlbumMax" value="${esc(s.auto_complete_album_max_tracks)}" min="1" max="50" step="1" inputmode="numeric" required />
+          <span class="field-hint">曲目数超过此值的精选集、豪华版不会自动补齐。</span>
+        </label>
+        <label class="field">
+          <span>自动任务日配额保底（首）</span>
+          <input type="number" id="cfgQuotaReserve" value="${esc(s.auto_quota_reserve)}" min="0" max="400" step="1" inputmode="numeric" required />
+          <span class="field-hint">可用账号今日剩余总额低于此值时，暂停预取与自动补全专辑。</span>
+        </label>
+      </div>
+      <div class="form-msg" id="fastPlayMsg" role="alert"></div>
+      <div><button class="btn btn-primary" id="saveFastPlayBtn" type="button">保存点播配置</button></div>
+    </div>
+
     <div class="card">
       <div class="card-head"><h3 class="card-title">多用户管理（${usrRes.users.length}）</h3></div>
       <div class="toolbar">
@@ -2365,6 +2456,41 @@ async function renderSettings(root) {
     });
     $("cfgAutoSyncHours").value = saved.settings.auto_sync_interval_hours; // the server clamps it to 6–168
     toast("全局配置已保存", "ok");
+  });
+
+  $("saveFastPlayBtn").addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    const msg = $("fastPlayMsg");
+    msg.textContent = "";
+    for (const [id, label] of [["cfgAlbumMax", "单专辑自动补齐上限"], ["cfgQuotaReserve", "自动任务日配额保底"]]) {
+      const input = $(id);
+      if (!input.checkValidity()) {
+        msg.textContent = `${label}必须是 ${input.min}–${input.max} 的整数`;
+        input.focus();
+        return;
+      }
+    }
+    btn.disabled = true;
+    try {
+      const { settings } = await apiFetch("/api/settings", {
+        method: "PATCH",
+        body: {
+          ondemand_prefetch_count: Number($("cfgPrefetch").value),
+          auto_complete_album_mode: $("cfgAlbumMode").value,
+          auto_complete_album_max_tracks: Number($("cfgAlbumMax").value),
+          auto_quota_reserve: Number($("cfgQuotaReserve").value),
+        },
+      });
+      $("cfgPrefetch").value = String(settings.ondemand_prefetch_count);
+      $("cfgAlbumMode").value = settings.auto_complete_album_mode;
+      $("cfgAlbumMax").value = settings.auto_complete_album_max_tracks;
+      $("cfgQuotaReserve").value = settings.auto_quota_reserve;
+      toast("点播配置已保存", "ok");
+    } catch (err) {
+      msg.textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   $("createUserBtn").addEventListener("click", async () => {
