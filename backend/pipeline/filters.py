@@ -36,11 +36,17 @@ _REMASTER_NOTE_RE = re.compile(
     rf"|[(\[]\s*{_YEAR}\s*[)\]]\s*{_REMASTER_WORD}"
     rf"|(?:{_YEAR}\s+)?{_REMASTER_WORD}(?:\s+(?:in\s+)?{_YEAR})?"
 )
+_WORD_CHAR_RE = re.compile(rf"[{_LATIN}0-9\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 _TOUR_PREFIX = (
     rf"(?:{_LB}(?:world|dome|arena|stadium|hall|asia|asian|japan|korea|china|taiwan|"
     rf"national|global|live|concert|budokan|theater|theatre){_RB}[\s・\-/]*"
     r"|(?:ワールド|ドーム|アリーナ|スタジアム|ホール|アジア|ジャパン|日本|全国|ライブ|ライヴ|コンサート|単独)[\s・\-/]*)"
 )
+# Rule A excludes "Tour Edition / Version / 版" studio reissues and requires
+# preceding text (letter/digit/CJK) so bare titles like "World Tour - EP" or
+# "•world tour•" without a year are kept.
+_TOUR_EDITION_GUARD = rf"(?![\s\-:]*(?:{_LB}(?:edition|version){_RB}|版))"
+TOUR_PREFIX_LIVE_RE = re.compile(rf"{_TOUR_PREFIX}{_TOUR}{_TOUR_EDITION_GUARD}")
 _TOUR_SEP = r"[\s:\-–—/~〜·•・()\[\]'\"「」『』]+"
 _TOUR_SEP_OPT = r"[\s:\-–—/~〜·•・()\[\]'\"「」『』]*"
 _TOUR_PLACE = (
@@ -55,8 +61,7 @@ _TOUR_SUFFIX = (
     rf"|{_TOUR_SEP_OPT}(?:{_LB}(?:in|at){_RB}|@)\s*{_TOUR_PLACE})"
 )
 TOUR_LIVE_RE = re.compile(
-    rf"{_TOUR_PREFIX}{_TOUR}"
-    rf"|{_TOUR}{_TOUR_SEP_OPT}{_YEAR}"
+    rf"{_TOUR}{_TOUR_SEP_OPT}{_YEAR}"
     rf"|{_TOUR}{_TOUR_SUFFIX}"
 )
 
@@ -144,7 +149,13 @@ def normalize_artist_token(raw: object) -> str:
 def _has_live_tour(low: str) -> bool:
     if not _TOUR_RE.search(low):
         return False
-    return bool(TOUR_LIVE_RE.search(_REMASTER_NOTE_RE.sub(" ", low)))
+    stripped = _REMASTER_NOTE_RE.sub(" ", low)
+    if TOUR_LIVE_RE.search(stripped):
+        return True
+    first_word = _WORD_CHAR_RE.search(stripped)
+    if not first_word:
+        return False
+    return any(m.start() > first_word.start() for m in TOUR_PREFIX_LIVE_RE.finditer(stripped))
 
 
 def is_non_studio(text: str) -> bool:
