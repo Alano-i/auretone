@@ -288,9 +288,9 @@ def write_tags_and_cover(
         if isrc:
             audio["----:com.apple.iTunes:ISRC"] = [isrc.encode("utf-8")]
         if apple_song_id:
-            audio["----:com.sonora:APPLE_SONG_ID"] = [apple_song_id.encode("utf-8")]
+            audio["----:com.auretone:APPLE_SONG_ID"] = [apple_song_id.encode("utf-8")]
         if source_storefront:
-            audio["----:com.sonora:SOURCE_STOREFRONT"] = [source_storefront.encode("utf-8")]
+            audio["----:com.auretone:SOURCE_STOREFRONT"] = [source_storefront.encode("utf-8")]
         if cover_bytes:
             fmt = MP4Cover.FORMAT_PNG if cover_mime == "image/png" else MP4Cover.FORMAT_JPEG
             audio["covr"] = [MP4Cover(cover_bytes, imageformat=fmt)]
@@ -314,7 +314,7 @@ def atomic_install_track(
 ) -> Path | None:
     """Atomically install audio (and optional sidecar .lrc) via same-directory .part swap."""
     dest_audio.parent.mkdir(parents=True, exist_ok=True)
-    tmp_audio = dest_audio.parent / f".sonora.{uuid.uuid4().hex}.part"
+    tmp_audio = dest_audio.parent / f".auretone.{uuid.uuid4().hex}.part"
     try:
         shutil.copy2(str(staged_audio), str(tmp_audio))
         os.replace(str(tmp_audio), str(dest_audio))
@@ -327,7 +327,7 @@ def atomic_install_track(
 
     if write_lrc and lyrics_lrc.strip():
         dest_lrc = dest_audio.with_suffix(".lrc")
-        tmp_lrc = dest_lrc.parent / f".sonora.{uuid.uuid4().hex}.lrc.part"
+        tmp_lrc = dest_lrc.parent / f".auretone.{uuid.uuid4().hex}.lrc.part"
         try:
             tmp_lrc.write_text(lyrics_lrc, encoding="utf-8")
             os.replace(str(tmp_lrc), str(dest_lrc))
@@ -442,8 +442,8 @@ def probe_audio_file(path: Path, music_root: Path) -> dict[str, Any]:
         if isinstance(disk, list) and disk and isinstance(disk[0], tuple):
             disc_no = int(disk[0][0] or 1)
         isrc = _first_str(tags.get("----:com.apple.iTunes:ISRC"))
-        apple_song_id = _first_str(tags.get("----:com.sonora:APPLE_SONG_ID"))
-        source_storefront = _first_str(tags.get("----:com.sonora:SOURCE_STOREFRONT")).upper()
+        apple_song_id = _first_str(tags.get("----:com.auretone:APPLE_SONG_ID"))
+        source_storefront = _first_str(tags.get("----:com.auretone:SOURCE_STOREFRONT")).upper()
         lyrics = _first_str(tags.get("\xa9lyr"))
         covr = tags.get("covr")
         if isinstance(covr, list) and covr:

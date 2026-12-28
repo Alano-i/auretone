@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fake Hiro CLI for Sonora tests: supports storefront-aware behavior, real ALAC audio, and TTML lyrics."""
+"""Fake Hiro CLI for Auretone tests: supports storefront-aware behavior, real ALAC audio, and TTML lyrics."""
 
 from __future__ import annotations
 

@@ -6,10 +6,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1 \
     HOME=/data \
-    SONORA_DATA_DIR=/data \
-    SONORA_MUSIC_DIR=/music \
-    SONORA_BIND=0.0.0.0 \
-    SONORA_PORT=8780
+    AURETONE_DATA_DIR=/data \
+    AURETONE_MUSIC_DIR=/music \
+    AURETONE_BIND=0.0.0.0 \
+    AURETONE_PORT=8780
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
@@ -26,7 +26,7 @@ RUN pip install --no-cache-dir -r /app/requirements.txt \
 COPY backend /app/backend
 COPY frontend /app/frontend
 
-RUN useradd --uid 10001 --home-dir /data --no-create-home --shell /usr/sbin/nologin sonora \
+RUN useradd --uid 10001 --home-dir /data --no-create-home --shell /usr/sbin/nologin auretone \
     && mkdir -p /data /music \
     && chown -R 10001:10001 /data /app
 

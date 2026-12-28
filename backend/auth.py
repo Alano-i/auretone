@@ -11,13 +11,13 @@ import time
 import uuid
 from typing import Any
 
-from backend.config import SonoraConfig
+from backend.config import AuretoneConfig
 from backend.db import Database
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,31}$")
 MIN_PASSWORD_LEN = 6
 MAX_PASSWORD_LEN = 128
-SESSION_COOKIE_NAME = "sonora_session"
+SESSION_COOKIE_NAME = "auretone_session"
 
 
 class AuthError(Exception):
@@ -86,7 +86,7 @@ def _public_user(row: Any) -> dict[str, Any]:
 
 
 class AuthService:
-    def __init__(self, db: Database, cfg: SonoraConfig) -> None:
+    def __init__(self, db: Database, cfg: AuretoneConfig) -> None:
         self.db = db
         self.cfg = cfg
 

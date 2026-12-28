@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.apple.storefronts import detect_storefront_from_state_dir, is_state_ready, normalize_storefront
-from backend.config import SonoraConfig
+from backend.config import AuretoneConfig
 from backend.db import Database
 
 
@@ -27,7 +27,7 @@ def _today_str() -> str:
 
 
 class AccountPool:
-    def __init__(self, db: Database, cfg: SonoraConfig) -> None:
+    def __init__(self, db: Database, cfg: AuretoneConfig) -> None:
         self.db = db
         self.cfg = cfg
 

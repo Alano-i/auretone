@@ -1,5 +1,5 @@
 /**
- * Sonora lossless audio player, play queue, MediaSession integration, and synced LRC lyrics engine.
+ * Auretone lossless audio player, play queue, MediaSession integration, and synced LRC lyrics engine.
  */
 
 const LRC_TAG_RE = /\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]/g;
@@ -47,7 +47,7 @@ export function parseLrc(text) {
   return { timed: false, lines: plainLines };
 }
 
-export class SonoraPlayer {
+export class AuretonePlayer {
   constructor({ apiFetch, onStateChange, isFavorite, onToggleFavorite }) {
     this.apiFetch = apiFetch;
     this.onStateChange = onStateChange || (() => {});

@@ -8,7 +8,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from backend.config import SonoraConfig
+from backend.config import AuretoneConfig
 from backend.pipeline.audio import AUDIO_EXTENSIONS, ttml_to_lrc
 from backend.pipeline.filters import clean_one_line
 
@@ -29,7 +29,7 @@ class HiroError(Exception):
 
 
 class HiroRunner:
-    def __init__(self, cfg: SonoraConfig) -> None:
+    def __init__(self, cfg: AuretoneConfig) -> None:
         self.cfg = cfg
 
     def is_available(self) -> bool:
@@ -73,7 +73,7 @@ class HiroRunner:
         quality_chain: tuple[str, ...] = ("hi-res", "alac", "aac"),
     ) -> HiroDownloadResult:
         if not self.is_available():
-            raise HiroError("找不到 Hiro 可执行文件，请检查 SONORA_HIRO_BIN 配置")
+            raise HiroError("找不到 Hiro 可执行文件，请检查 AURETONE_HIRO_BIN 配置")
 
         last_err = "hiro 未生成音频文件"
         for q in quality_chain:

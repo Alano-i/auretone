@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from backend.config import SonoraConfig
+from backend.config import AuretoneConfig
 from backend.pipeline.filters import clean_one_line
 
 AMP_JS_ASSET_RE = re.compile(r'/assets/index~[^"\']+\.js')
@@ -134,7 +134,7 @@ def normalize_amp_song(song: dict[str, Any], storefront: str, lang: str) -> dict
 
 
 class AmpCatalogClient:
-    def __init__(self, cfg: SonoraConfig, *, timeout: float = 15.0) -> None:
+    def __init__(self, cfg: AuretoneConfig, *, timeout: float = 15.0) -> None:
         self.cfg = cfg
         self.timeout = timeout
         self._token = ""

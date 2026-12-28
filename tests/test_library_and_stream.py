@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from backend.app import create_app
-from backend.config import SonoraConfig
+from backend.config import AuretoneConfig
 from backend.pipeline.audio import write_tags_and_cover
 
 
@@ -78,7 +78,7 @@ def test_scan_existing_music_and_http_range_stream(tmp_path: Path) -> None:
     )
     alac_path.with_suffix(".lrc").write_text("[00:02.50]Let's go party party all night\n", encoding="utf-8")
 
-    cfg = SonoraConfig(
+    cfg = AuretoneConfig(
         data_dir=tmp_path / "data",
         music_dir=music_dir,
         admin_user="admin",

@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from backend.app import create_app
 from backend.apple.amp_client import parse_apple_music_url
-from backend.config import SonoraConfig
+from backend.config import AuretoneConfig
 from backend.pipeline.audio import write_tags_and_cover
 
 
@@ -142,7 +142,7 @@ def test_subscriptions_url_parse_and_multi_user_favorites(tmp_path: Path) -> Non
             meta={"title": "晴天", "artists": ["周杰伦"], "album": "叶惠美", "album_artist": "周杰伦", "isrc": "TWK970300503"},
         )
 
-        cfg = SonoraConfig(
+        cfg = AuretoneConfig(
             data_dir=tmp_path / "data",
             music_dir=music_dir,
             admin_user="admin",

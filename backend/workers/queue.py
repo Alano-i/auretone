@@ -15,7 +15,7 @@ from typing import Any
 from backend.apple.account_pool import AccountPool
 from backend.apple.amp_client import AmpCatalogClient
 from backend.apple.hiro_runner import HiroError, HiroRunner
-from backend.config import SonoraConfig
+from backend.config import AuretoneConfig
 from backend.db import Database
 from backend.pipeline.audio import atomic_install_track, prepare_cover_bytes, transcode_or_remux, write_tags_and_cover
 from backend.pipeline.filters import build_target_relpath, clean_one_line, normalize_artist_token, normalize_title
@@ -26,7 +26,7 @@ class JobQueueWorker:
     def __init__(
         self,
         db: Database,
-        cfg: SonoraConfig,
+        cfg: AuretoneConfig,
         pool: AccountPool,
         amp: AmpCatalogClient,
         hiro: HiroRunner,
@@ -416,8 +416,8 @@ class JobQueueWorker:
             return
         self._stop.clear()
         conc = max(1, min(4, int(self.current_settings().get("concurrency") or self.cfg.default_concurrency)))
-        self._executor = ThreadPoolExecutor(max_workers=conc, thread_name_prefix="sonora-dl")
-        self._thread = threading.Thread(target=self._loop, name="sonora-queue", daemon=True)
+        self._executor = ThreadPoolExecutor(max_workers=conc, thread_name_prefix="auretone-dl")
+        self._thread = threading.Thread(target=self._loop, name="auretone-queue", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:

@@ -1,6 +1,6 @@
-# Sonora
+# Auretone
 
-**Sonora** 是一台自托管、专为 Apple Music 生态打造的个人无损音乐站（单 Docker 容器），集成了**多地区 Apple Music 账号池、跨区 ISRC 自动补缺、歌手订阅追更、链接整单导入、本地曲库接管与 Apple Music 质感网页播控（含同步滚动歌词）**。
+**Auretone** 是一台自托管、专为 Apple Music 生态打造的个人无损音乐站（单 Docker 容器），集成了**多地区 Apple Music 账号池、跨区 ISRC 自动补缺、歌手订阅追更、链接整单导入、本地曲库接管与 Apple Music 质感网页播控（含同步滚动歌词）**。
 
 ## Phase 1 核心能力
 - **多地区 Apple Music 账号池**：同时绑定美区（`US`）、台区（`TW`）、港区（`HK`）、国区（`CN`）、日区（`JP`）等独立 Hiro 会话目录，自动探测 `storefront`，每个账号独立日配额（默认 500 首/天）与 HTTP 429 指数退避冷却。

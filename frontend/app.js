@@ -1,8 +1,8 @@
 /**
- * Sonora Apple Music-style WebUI SPA controller.
+ * Auretone Apple Music-style WebUI SPA controller.
  */
 
-import { SonoraPlayer, fmtDurationMs } from "/static/player.js?v=0.1.1";
+import { AuretonePlayer, fmtDurationMs } from "/static/player.js?v=0.1.2";
 
 const state = {
   user: null,
@@ -61,7 +61,7 @@ async function apiFetch(url, opts = {}) {
   return data;
 }
 
-const player = new SonoraPlayer({
+const player = new AuretonePlayer({
   apiFetch,
   isFavorite: (id) => state.favorites.has(id),
   onToggleFavorite: (id) => toggleFavorite(id),
@@ -164,10 +164,10 @@ function renderTrackList(container, tracks, { showAlbum = true } = {}) {
 function applyTheme(mode) {
   if (mode === "light" || mode === "dark") {
     document.documentElement.setAttribute("data-theme", mode);
-    localStorage.setItem("sonora_theme", mode);
+    localStorage.setItem("auretone_theme", mode);
   } else {
     document.documentElement.removeAttribute("data-theme");
-    localStorage.removeItem("sonora_theme");
+    localStorage.removeItem("auretone_theme");
   }
 }
 
@@ -1110,7 +1110,7 @@ function bindGlobalEvents() {
         method: "POST",
         body: { username: $("setupUser").value.trim(), display_name: $("setupDisplay").value.trim(), password: p1 },
       });
-      toast("管理员初始化成功，欢迎使用 Sonora！", "ok");
+      toast("管理员初始化成功，欢迎使用 Auretone！", "ok");
       enterApp(res.user);
     } catch (err) {
       msg.textContent = err.message;
@@ -1177,7 +1177,7 @@ function bindGlobalEvents() {
 }
 
 async function boot() {
-  const savedTheme = localStorage.getItem("sonora_theme");
+  const savedTheme = localStorage.getItem("auretone_theme");
   if (savedTheme) applyTheme(savedTheme);
   bindGlobalEvents();
   try {
@@ -1187,7 +1187,7 @@ async function boot() {
     else showAuthGate(false);
   } catch (err) {
     showAuthGate(false);
-    $("loginMsg").textContent = "无法连接 Sonora 服务：" + err.message;
+    $("loginMsg").textContent = "无法连接 Auretone 服务：" + err.message;
   }
 }
 

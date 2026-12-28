@@ -1,4 +1,4 @@
-"""FastAPI application factory and REST/streaming routes for Sonora."""
+"""FastAPI application factory and REST/streaming routes for Auretone."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from backend.apple.amp_client import AmpCatalogClient
 from backend.apple.hiro_runner import HiroRunner
 from backend.apple.subscriptions import SubscriptionError, SubscriptionService
 from backend.auth import SESSION_COOKIE_NAME, AuthError, AuthService
-from backend.config import SonoraConfig
+from backend.config import AuretoneConfig
 from backend.db import Database
 from backend.pipeline.audio import probe_audio_file
 from backend.pipeline.scanner import LibraryScanner
@@ -128,8 +128,8 @@ class ParseUrlRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class SonoraRuntime:
-    def __init__(self, cfg: SonoraConfig) -> None:
+class AuretoneRuntime:
+    def __init__(self, cfg: AuretoneConfig) -> None:
         self.cfg = cfg
         self.cfg.ensure_dirs()
         self.db = Database(cfg.db_path)
@@ -144,7 +144,7 @@ class SonoraRuntime:
         self.subs = SubscriptionService(self.db, self.pool, self.amp, self.queue)
 
 
-def _set_session_cookie(response: Response, token: str, cfg: SonoraConfig) -> None:
+def _set_session_cookie(response: Response, token: str, cfg: AuretoneConfig) -> None:
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
@@ -193,9 +193,9 @@ def _format_track_row(row: Any) -> dict[str, Any]:
     }
 
 
-def create_app(cfg: SonoraConfig | None = None) -> FastAPI:
-    config = cfg or SonoraConfig()
-    rt = SonoraRuntime(config)
+def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
+    config = cfg or AuretoneConfig()
+    rt = AuretoneRuntime(config)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -206,7 +206,7 @@ def create_app(cfg: SonoraConfig | None = None) -> FastAPI:
         finally:
             rt.queue.stop()
 
-    app = FastAPI(title="Sonora", version=__version__, lifespan=lifespan)
+    app = FastAPI(title="Auretone", version=__version__, lifespan=lifespan)
     app.state.rt = rt
 
     @app.exception_handler(AuthError)
@@ -227,7 +227,7 @@ def create_app(cfg: SonoraConfig | None = None) -> FastAPI:
 
     def require_user(user: dict[str, Any] | None = Depends(get_optional_user)) -> dict[str, Any]:
         if not user:
-            raise AuthError("unauthorized", "请先登录 Sonora", 401)
+            raise AuthError("unauthorized", "请先登录 Auretone", 401)
         return user
 
     def require_admin(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
@@ -241,7 +241,7 @@ def create_app(cfg: SonoraConfig | None = None) -> FastAPI:
     def health() -> dict[str, Any]:
         return {
             "ok": True,
-            "service": "sonora",
+            "service": "auretone",
             "version": __version__,
             "needs_setup": rt.auth.needs_setup(),
             "hiro_available": rt.hiro.is_available(),
@@ -868,6 +868,6 @@ def create_app(cfg: SonoraConfig | None = None) -> FastAPI:
         idx = FRONTEND_DIR / "index.html"
         if idx.is_file():
             return FileResponse(idx, media_type="text/html; charset=utf-8")
-        return HTMLResponse("<h1>Sonora API Ready</h1>")
+        return HTMLResponse("<h1>Auretone API Ready</h1>")
 
     return app

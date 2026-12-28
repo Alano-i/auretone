@@ -1,25 +1,25 @@
 services:
-  sonora:
+  auretone:
     build:
       context: .
-    image: sonora:0.1.1
-    container_name: sonora
+    image: auretone:0.1.2
+    container_name: auretone
     restart: unless-stopped
     ports:
       - "8780:8780"
     environment:
       TZ: "Asia/Shanghai"
-      SONORA_DATA_DIR: "/data"
-      SONORA_MUSIC_DIR: "/music"
+      AURETONE_DATA_DIR: "/data"
+      AURETONE_MUSIC_DIR: "/music"
       # Optional: pre-seed the initial admin account on first boot.
       # Leave empty to create the first admin account interactively in the WebUI.
-      SONORA_ADMIN_USER: ""
-      SONORA_ADMIN_PASSWORD: ""
+      AURETONE_ADMIN_USER: ""
+      AURETONE_ADMIN_PASSWORD: ""
       # Preferred metadata language regardless of which region account downloads the audio
-      SONORA_METADATA_LANG: "zh-Hans-CN"
+      AURETONE_METADATA_LANG: "zh-Hans-CN"
       # flac (default, universal lossless/Hi-Res) or alac (zero-transcode Apple M4A)
-      SONORA_OUTPUT_FORMAT: "flac"
-      SONORA_HIRO_BIN: "hiro"
+      AURETONE_OUTPUT_FORMAT: "flac"
+      AURETONE_HIRO_BIN: "hiro"
     volumes:
       - ./data:/data
       - /path/to/your/music:/music

@@ -7,11 +7,11 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
-from backend.config import SonoraConfig
+from backend.config import AuretoneConfig
 
 
 def _make_client(tmp_path: Path) -> TestClient:
-    cfg = SonoraConfig(
+    cfg = AuretoneConfig(
         data_dir=tmp_path / "data",
         music_dir=tmp_path / "music",
         admin_user="",
@@ -72,7 +72,7 @@ def test_first_boot_setup_and_self_service_username_password_change(tmp_path: Pa
 
 
 def test_multi_user_rbac_and_last_admin_protection(tmp_path: Path) -> None:
-    cfg = SonoraConfig(
+    cfg = AuretoneConfig(
         data_dir=tmp_path / "data",
         music_dir=tmp_path / "music",
         admin_user="admin",

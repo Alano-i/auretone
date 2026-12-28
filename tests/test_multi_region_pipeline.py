@@ -17,7 +17,7 @@ from mutagen.mp4 import MP4
 from PIL import Image
 
 from backend.app import create_app
-from backend.config import SonoraConfig
+from backend.config import AuretoneConfig
 from backend.pipeline.filters import artist_matches, is_non_studio, is_soundtrack
 
 FAKE_HIRO = Path(__file__).resolve().parent / "fake_hiro.py"
@@ -182,7 +182,7 @@ def test_multi_region_isrc_fallback_flac_and_alac_pipeline(tmp_path: Path, monke
         monkeypatch.setenv("FAKE_HIRO_TTML_FILE", str(ttml_file))
         monkeypatch.setenv("FAKE_HIRO_RULES", str(rules_file))
 
-        cfg = SonoraConfig(
+        cfg = AuretoneConfig(
             data_dir=tmp_path / "data",
             music_dir=tmp_path / "music",
             admin_user="admin",
@@ -374,7 +374,7 @@ def test_auto_discover_existing_hiro_state_dirs(tmp_path: Path) -> None:
     us_dir.mkdir(parents=True, exist_ok=True)
     (us_dir / "session.json").write_text(json.dumps({"storefront": "143441-1,31"}), encoding="utf-8")
 
-    cfg = SonoraConfig(
+    cfg = AuretoneConfig(
         data_dir=tmp_path / "data",
         music_dir=tmp_path / "music",
         admin_user="admin",

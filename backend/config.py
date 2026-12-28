@@ -1,4 +1,4 @@
-"""Runtime configuration for Sonora."""
+"""Runtime configuration for Auretone."""
 
 from __future__ import annotations
 
@@ -31,42 +31,42 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 @dataclass
-class SonoraConfig:
-    data_dir: Path = field(default_factory=lambda: Path(os.environ.get("SONORA_DATA_DIR") or "./data").expanduser().resolve())
-    music_dir: Path = field(default_factory=lambda: Path(os.environ.get("SONORA_MUSIC_DIR") or "./music").expanduser().resolve())
-    bind: str = field(default_factory=lambda: os.environ.get("SONORA_BIND") or "0.0.0.0")
-    port: int = field(default_factory=lambda: _env_int("SONORA_PORT", 8780, 1, 65535))
+class AuretoneConfig:
+    data_dir: Path = field(default_factory=lambda: Path(os.environ.get("AURETONE_DATA_DIR") or "./data").expanduser().resolve())
+    music_dir: Path = field(default_factory=lambda: Path(os.environ.get("AURETONE_MUSIC_DIR") or "./music").expanduser().resolve())
+    bind: str = field(default_factory=lambda: os.environ.get("AURETONE_BIND") or "0.0.0.0")
+    port: int = field(default_factory=lambda: _env_int("AURETONE_PORT", 8780, 1, 65535))
 
     # Auth / sessions
-    admin_user: str = field(default_factory=lambda: (os.environ.get("SONORA_ADMIN_USER") or "").strip())
-    admin_password: str = field(default_factory=lambda: os.environ.get("SONORA_ADMIN_PASSWORD") or "")
-    session_ttl_days: int = field(default_factory=lambda: _env_int("SONORA_SESSION_TTL_DAYS", 30, 1, 365))
-    cookie_secure: bool = field(default_factory=lambda: _env_bool("SONORA_COOKIE_SECURE", False))
+    admin_user: str = field(default_factory=lambda: (os.environ.get("AURETONE_ADMIN_USER") or "").strip())
+    admin_password: str = field(default_factory=lambda: os.environ.get("AURETONE_ADMIN_PASSWORD") or "")
+    session_ttl_days: int = field(default_factory=lambda: _env_int("AURETONE_SESSION_TTL_DAYS", 30, 1, 365))
+    cookie_secure: bool = field(default_factory=lambda: _env_bool("AURETONE_COOKIE_SECURE", False))
 
     # Audio & metadata defaults (can also be overridden in DB settings)
     default_output_format: str = field(
-        default_factory=lambda: (os.environ.get("SONORA_OUTPUT_FORMAT") or "flac").strip().lower()
+        default_factory=lambda: (os.environ.get("AURETONE_OUTPUT_FORMAT") or "flac").strip().lower()
     )
     default_metadata_lang: str = field(
-        default_factory=lambda: (os.environ.get("SONORA_METADATA_LANG") or "zh-Hans-CN").strip() or "zh-Hans-CN"
+        default_factory=lambda: (os.environ.get("AURETONE_METADATA_LANG") or "zh-Hans-CN").strip() or "zh-Hans-CN"
     )
-    default_write_lrc: bool = field(default_factory=lambda: _env_bool("SONORA_WRITE_LRC", True))
-    default_concurrency: int = field(default_factory=lambda: _env_int("SONORA_CONCURRENCY", 2, 1, 4))
-    default_throttle_min_secs: float = field(default_factory=lambda: _env_float("SONORA_THROTTLE_MIN_SECS", 2.0, 0.0, 60.0))
-    default_throttle_max_secs: float = field(default_factory=lambda: _env_float("SONORA_THROTTLE_MAX_SECS", 5.0, 0.0, 120.0))
+    default_write_lrc: bool = field(default_factory=lambda: _env_bool("AURETONE_WRITE_LRC", True))
+    default_concurrency: int = field(default_factory=lambda: _env_int("AURETONE_CONCURRENCY", 2, 1, 4))
+    default_throttle_min_secs: float = field(default_factory=lambda: _env_float("AURETONE_THROTTLE_MIN_SECS", 2.0, 0.0, 60.0))
+    default_throttle_max_secs: float = field(default_factory=lambda: _env_float("AURETONE_THROTTLE_MAX_SECS", 5.0, 0.0, 120.0))
 
     # External binaries & Apple catalog endpoints
-    hiro_bin: str = field(default_factory=lambda: (os.environ.get("SONORA_HIRO_BIN") or "hiro").strip() or "hiro")
-    ffmpeg_bin: str = field(default_factory=lambda: (os.environ.get("SONORA_FFMPEG_BIN") or "ffmpeg").strip() or "ffmpeg")
+    hiro_bin: str = field(default_factory=lambda: (os.environ.get("AURETONE_HIRO_BIN") or "hiro").strip() or "hiro")
+    ffmpeg_bin: str = field(default_factory=lambda: (os.environ.get("AURETONE_FFMPEG_BIN") or "ffmpeg").strip() or "ffmpeg")
     amp_api_base: str = field(
-        default_factory=lambda: (os.environ.get("SONORA_AMP_API_BASE") or "https://amp-api.music.apple.com").rstrip("/")
+        default_factory=lambda: (os.environ.get("AURETONE_AMP_API_BASE") or "https://amp-api.music.apple.com").rstrip("/")
     )
     amp_web_base: str = field(
-        default_factory=lambda: (os.environ.get("SONORA_AMP_WEB_BASE") or "https://music.apple.com").rstrip("/")
+        default_factory=lambda: (os.environ.get("AURETONE_AMP_WEB_BASE") or "https://music.apple.com").rstrip("/")
     )
-    amp_token_override: str = field(default_factory=lambda: (os.environ.get("SONORA_AMP_TOKEN") or "").strip())
-    job_timeout_secs: float = field(default_factory=lambda: _env_float("SONORA_JOB_TIMEOUT_SECS", 600.0, 15.0, 3600.0))
-    start_worker: bool = field(default_factory=lambda: _env_bool("SONORA_START_WORKER", True))
+    amp_token_override: str = field(default_factory=lambda: (os.environ.get("AURETONE_AMP_TOKEN") or "").strip())
+    job_timeout_secs: float = field(default_factory=lambda: _env_float("AURETONE_JOB_TIMEOUT_SECS", 600.0, 15.0, 3600.0))
+    start_worker: bool = field(default_factory=lambda: _env_bool("AURETONE_START_WORKER", True))
 
     def __post_init__(self) -> None:
         if self.default_output_format not in ("flac", "alac"):
@@ -76,7 +76,7 @@ class SonoraConfig:
 
     @property
     def db_path(self) -> Path:
-        return self.data_dir / "sonora.db"
+        return self.data_dir / "auretone.db"
 
     @property
     def accounts_dir(self) -> Path:

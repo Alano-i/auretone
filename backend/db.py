@@ -1,4 +1,4 @@
-"""SQLite WAL persistence layer for Sonora."""
+"""SQLite WAL persistence layer for Auretone."""
 
 from __future__ import annotations
 

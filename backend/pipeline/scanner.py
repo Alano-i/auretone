@@ -7,13 +7,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from backend.config import SonoraConfig
+from backend.config import AuretoneConfig
 from backend.db import Database
 from backend.pipeline.audio import AUDIO_EXTENSIONS, prepare_cover_bytes, probe_audio_file
 
 
 class LibraryScanner:
-    def __init__(self, db: Database, cfg: SonoraConfig) -> None:
+    def __init__(self, db: Database, cfg: AuretoneConfig) -> None:
         self.db = db
         self.cfg = cfg
 
