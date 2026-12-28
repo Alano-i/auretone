@@ -511,3 +511,33 @@ class LibraryAuditService:
 
         indexed = self.scanner.index_single_file(final_path)
         return {"track": indexed, "moved": moved}
+
+    def batch_normalize_paths(self, track_ids: list[str]) -> dict[str, Any]:
+        """Batch-normalize disk paths, gracefully skipping conflicting targets without aborting the batch."""
+        clean_ids = list(dict.fromkeys(str(tid).strip() for tid in track_ids if str(tid).strip()))[:300]
+        if not clean_ids:
+            raise AuditError("empty_selection", "请选择需要归正路径的曲目")
+        moved = 0
+        unchanged = 0
+        conflicts: list[dict[str, str]] = []
+        errors: list[dict[str, str]] = []
+        for tid in clean_ids:
+            try:
+                res = self.edit_track(tid, normalize_path=True)
+                if res.get("moved"):
+                    moved += 1
+                else:
+                    unchanged += 1
+            except AuditError as exc:
+                if exc.code == "path_conflict":
+                    conflicts.append({"track_id": tid, "reason": exc.message})
+                else:
+                    errors.append({"track_id": tid, "reason": exc.message})
+            except Exception as exc:  # noqa: BLE001
+                errors.append({"track_id": tid, "reason": clean_one_line(exc, 200)})
+        return {
+            "moved": moved,
+            "unchanged": unchanged,
+            "conflicts": conflicts,
+            "errors": errors,
+        }

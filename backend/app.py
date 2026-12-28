@@ -620,6 +620,14 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         res = rt.audit.trash_tracks(req.track_ids)
         return {"ok": True, **res}
 
+    @app.post("/api/audit/normalize-paths")
+    def audit_batch_normalize_paths(
+        req: AuditTrashRequest,
+        _admin: dict[str, Any] = Depends(require_admin),
+    ) -> dict[str, Any]:
+        res = rt.audit.batch_normalize_paths(req.track_ids)
+        return {"ok": True, **res}
+
     @app.get("/api/library/tracks/{track_id}/lyrics")
     def library_track_lyrics(track_id: str, _user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
         with rt.db.read() as conn:

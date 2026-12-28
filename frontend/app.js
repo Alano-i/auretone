@@ -2,7 +2,7 @@
  * Auretone Apple Music-style WebUI SPA controller.
  */
 
-import { AuretonePlayer, fmtDurationMs } from "/static/player.js?v=0.2.0";
+import { AuretonePlayer, fmtDurationMs } from "/static/player.js?v=0.2.2";
 
 const state = {
   user: null,
@@ -1033,7 +1033,13 @@ async function renderAudit(root) {
     }
     box.innerHTML = `
       <div class="card">
-        <div class="card-head"><h3 class="card-title">磁盘路径与标准模板不一致（前 ${items.length} 首）</h3></div>
+        <div class="card-head">
+          <h3 class="card-title">磁盘路径与标准模板不一致（${items.length} 首）</h3>
+          <div class="row-actions">
+            <button class="btn btn-sm" id="toggleAllPathsBtn" type="button">全选 / 取消全选</button>
+            <button class="btn btn-sm btn-primary" id="batchFixPathsBtn" type="button">一键批量归正已选 (${items.length})</button>
+          </div>
+        </div>
         <div id="pathMismatchList" style="display:flex;flex-direction:column;gap:8px;"></div>
       </div>
     `;
@@ -1042,11 +1048,14 @@ async function renderAudit(root) {
       const row = document.createElement("div");
       row.className = "row-item";
       row.innerHTML = `
-        <div class="row-item-main">
-          <div class="row-item-title">${esc(it.title)} <span class="page-sub">· ${esc(it.artist)}</span></div>
-          <div class="row-item-sub">当前：<span class="code-inline">${esc(it.current_path)}</span><br/>规范：<span class="code-inline">${esc(it.expected_path)}</span></div>
-        </div>
-        <button class="btn btn-sm btn-primary" data-fix-path type="button">一键归正路径</button>
+        <label style="display:flex;align-items:flex-start;gap:10px;flex:1;min-width:220px;cursor:pointer;">
+          <input type="checkbox" class="audit-path-chk" value="${esc(it.id)}" checked style="margin-top:4px;" />
+          <div class="row-item-main">
+            <div class="row-item-title">${esc(it.title)} <span class="page-sub">· ${esc(it.artist)}</span></div>
+            <div class="row-item-sub">当前：<span class="code-inline">${esc(it.current_path)}</span><br/>规范：<span class="code-inline">${esc(it.expected_path)}</span></div>
+          </div>
+        </label>
+        <button class="btn btn-sm" data-fix-path type="button">单条归正</button>
       `;
       row.querySelector("[data-fix-path]").addEventListener("click", async (e) => {
         e.target.disabled = true;
@@ -1061,6 +1070,42 @@ async function renderAudit(root) {
         }
       });
       listEl.appendChild(row);
+    });
+
+    const syncBatchLabel = () => {
+      const n = box.querySelectorAll(".audit-path-chk:checked").length;
+      $("batchFixPathsBtn").textContent = `一键批量归正已选 (${n})`;
+      $("batchFixPathsBtn").disabled = n === 0;
+    };
+    box.querySelectorAll(".audit-path-chk").forEach((c) => c.addEventListener("change", syncBatchLabel));
+
+    $("toggleAllPathsBtn").addEventListener("click", () => {
+      const chks = Array.from(box.querySelectorAll(".audit-path-chk"));
+      const allChecked = chks.every((c) => c.checked);
+      chks.forEach((c) => { c.checked = !allChecked; });
+      syncBatchLabel();
+    });
+
+    $("batchFixPathsBtn").addEventListener("click", async (e) => {
+      const ids = Array.from(box.querySelectorAll(".audit-path-chk:checked")).map((c) => c.value);
+      if (!ids.length) return;
+      if (!confirm(`确认批量归正这 ${ids.length} 首曲目的磁盘路径并清理空目录？（遇同名冲突会自动跳过）`)) return;
+      e.target.disabled = true;
+      e.target.textContent = "批量归正中…";
+      try {
+        const res = await apiFetch("/api/audit/normalize-paths", { method: "POST", body: { track_ids: ids } });
+        const cCnt = (res.conflicts || []).length;
+        const eCnt = (res.errors || []).length;
+        let msg = `批量归正完成：成功挪正 ${res.moved} 首`;
+        if (cCnt) msg += `，跳过目标冲突 ${cCnt} 首（可先在「同曲去重」留高配）`;
+        if (eCnt) msg += `，失败 ${eCnt} 首`;
+        toast(msg, cCnt || eCnt ? "warn" : "ok");
+        report = await apiFetch("/api/audit/report?limit=250");
+        draw();
+      } catch (err) {
+        toast(err.message, "err");
+        syncBatchLabel();
+      }
     });
   }
 

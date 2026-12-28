@@ -132,6 +132,23 @@ def test_audit_duplicates_trash_and_light_tag_editor_with_path_normalization(tmp
         assert len(fl.pictures) == 1
         assert "结婚歌词" in fl["lyrics"][0]
 
+        # 4) Batch path normalization skips conflicts gracefully while moving valid files
+        mis1 = music / "Q" / "七叔" / "踏山河" / "01 - 七叔 - 踏山河.flac"
+        conflict_src = music / "L" / "Old" / "1701" / "李志 - 定西.flac"
+        _make_flac(mis1)
+        _make_flac(conflict_src)
+        write_tags_and_cover(mis1, meta={"title": "踏山河", "artists": ["七叔"], "album": "踏山河", "album_artist": "七叔"})
+        write_tags_and_cover(conflict_src, meta={"title": "定西", "artists": ["李志"], "album": "1701", "album_artist": "李志"})
+        admin_cli.post("/api/library/scan")
+        rep_batch = admin_cli.get("/api/audit/report").json()
+        m_ids = [m["id"] for m in rep_batch["path_mismatches"]]
+        assert len(m_ids) == 2
+        assert bot_cli.post("/api/audit/normalize-paths", json={"track_ids": m_ids}, headers=hdrs).status_code == 403
+        bres = admin_cli.post("/api/audit/normalize-paths", json={"track_ids": m_ids}).json()
+        assert bres["moved"] == 1
+        assert len(bres["conflicts"]) == 1
+        assert (music / "Q" / "七叔" / "踏山河" / "七叔 - 踏山河.flac").is_file()
+
 
 def test_apple_upgrade_match_and_in_place_replacement_job(tmp_path: Path, monkeypatch) -> None:
     os.chmod(FAKE_HIRO, 0o755)
