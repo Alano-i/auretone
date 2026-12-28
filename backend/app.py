@@ -1002,6 +1002,21 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     if FRONTEND_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
 
+    # Browsers and iOS probe these well-known root paths directly; serving the
+    # manifest from the root also keeps it alongside its scope of "/".
+    @app.get("/favicon.ico", include_in_schema=False)
+    def serve_favicon():
+        return FileResponse(FRONTEND_DIR / "favicon.ico", media_type="image/x-icon")
+
+    @app.get("/apple-touch-icon.png", include_in_schema=False)
+    @app.get("/apple-touch-icon-precomposed.png", include_in_schema=False)
+    def serve_apple_touch_icon():
+        return FileResponse(FRONTEND_DIR / "icons" / "apple-touch-icon.png", media_type="image/png")
+
+    @app.get("/manifest.webmanifest", include_in_schema=False)
+    def serve_manifest():
+        return FileResponse(FRONTEND_DIR / "manifest.webmanifest", media_type="application/manifest+json")
+
     @app.get("/", include_in_schema=False)
     def serve_index():
         idx = FRONTEND_DIR / "index.html"
