@@ -20,10 +20,12 @@ def resolve_music_file(music_dir: Path, rel_path: str) -> Path | None:
 
 
 def read_track_lyrics(music_dir: Path, row: Any) -> tuple[str, str]:
-    """Return (source, text), where source is "sidecar_lrc", "embedded" or "none"."""
+    """Return (source, text), where source is "sidecar_lrc", "embedded" or "none". A blank sidecar is ignored."""
     lrc_file = resolve_music_file(music_dir, row["lrc_path"])
     if lrc_file:
-        return "sidecar_lrc", lrc_file.read_text(encoding="utf-8", errors="replace")
+        text = lrc_file.read_text(encoding="utf-8", errors="replace")
+        if text.strip():
+            return "sidecar_lrc", text
     audio_file = resolve_music_file(music_dir, row["file_path"])
     if audio_file:
         text = probe_audio_file(audio_file, music_dir)["embedded_lyrics"]

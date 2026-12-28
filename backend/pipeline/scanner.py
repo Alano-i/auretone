@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.config import AuretoneConfig
-from backend.db import Database
+from backend.db import EMBEDDED_LYRICS_UNKNOWN, Database
 from backend.pipeline.audio import AUDIO_EXTENSIONS, prepare_cover_bytes, probe_audio_file
 
 
@@ -39,7 +39,7 @@ class LibraryScanner:
                 isrc, apple_song_id, source_storefront,
                 codec, bit_depth, sample_rate, bitrate_bps, channels, quality_tier,
                 file_path, file_size, mtime_ns,
-                has_cover, cover_hash, has_lyrics, has_lrc, lrc_path,
+                has_cover, cover_hash, has_lyrics, has_embedded_lyrics, has_lrc, lrc_path,
                 created_at, updated_at
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?, ?,
@@ -47,7 +47,7 @@ class LibraryScanner:
                 ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?,
-                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?,
                 ?, ?
             )
             ON CONFLICT(file_path) DO UPDATE SET
@@ -78,6 +78,7 @@ class LibraryScanner:
                 has_cover = excluded.has_cover,
                 cover_hash = excluded.cover_hash,
                 has_lyrics = excluded.has_lyrics,
+                has_embedded_lyrics = excluded.has_embedded_lyrics,
                 has_lrc = excluded.has_lrc,
                 lrc_path = excluded.lrc_path,
                 updated_at = excluded.updated_at
@@ -112,6 +113,7 @@ class LibraryScanner:
                 1 if info["has_cover"] else 0,
                 info["cover_hash"],
                 1 if info["has_lyrics"] else 0,
+                1 if info["has_embedded_lyrics"] else 0,
                 1 if info["has_lrc"] else 0,
                 info["lrc_path"],
                 now,
@@ -139,7 +141,9 @@ class LibraryScanner:
         with self.db.read() as conn:
             existing = {
                 row["file_path"]: (int(row["mtime_ns"]), int(row["file_size"]), int(row["has_lrc"]))
-                for row in conn.execute("SELECT file_path, mtime_ns, file_size, has_lrc FROM tracks").fetchall()
+                if row["has_embedded_lyrics"] != EMBEDDED_LYRICS_UNKNOWN
+                else None  # migrated row: probe once more
+                for row in conn.execute("SELECT file_path, mtime_ns, file_size, has_lrc, has_embedded_lyrics FROM tracks").fetchall()
             }
 
         seen_paths: set[str] = set()

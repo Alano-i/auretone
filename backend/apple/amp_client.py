@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import html
+import http.client
 import json
 import logging
 import re
@@ -27,6 +28,8 @@ MAX_AMP_BYTES = 8 * 1024 * 1024
 MAX_COVER_BYTES = 12 * 1024 * 1024
 ALLOWED_APPLE_HOSTS = ("music.apple.com", "itunes.apple.com")
 APPLE_ARTWORK_DOMAINS = ("mzstatic.com", "music.apple.com")
+ARTWORK_SIZE_RE = re.compile(r"/\d+x\d+(?=[A-Za-z.\d-]*\.(?:jpe?g|png|webp)(?:\?|$))", re.IGNORECASE)
+COVER_FALLBACK_PX = 600
 DISCOVER_TTL_SECS = 900.0
 DISCOVER_DEADLINE_SECS = 25.0
 DISCOVER_MAX_PLAYLISTS = 20
@@ -126,6 +129,11 @@ def _strip_lang_query(url: object) -> str:
     parsed = urllib.parse.urlsplit(text)
     query = [(k, v) for k, v in urllib.parse.parse_qsl(parsed.query) if k != "l"]
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(query), ""))
+
+
+def resize_artwork(url: str, px: int) -> str:
+    """The same Apple CDN image in another size."""
+    return ARTWORK_SIZE_RE.sub(f"/{px}x{px}", url)
 
 
 def _artwork_url(attrs: dict[str, Any], size: int) -> str:
@@ -691,19 +699,40 @@ class AmpCatalogClient:
             own_origins = [urllib.parse.urlsplit(base) for base in (self.cfg.amp_api_base, self.cfg.amp_web_base)]
         except ValueError:
             return False
+        if parsed.username or parsed.password:
+            return False
         if any((parsed.scheme, parsed.netloc) == (own.scheme, own.netloc) for own in own_origins):
             return True
         host = (parsed.hostname or "").lower()
         return parsed.scheme == "https" and any(host == d or host.endswith("." + d) for d in APPLE_ARTWORK_DOMAINS)
 
+    _is_allowed_cover_url = is_artwork_url
+
     def fetch_cover(self, url: str) -> bytes:
+        """Download artwork, retrying transient errors and then falling back to 600x600. Empty if unavailable."""
         clean = (url or "").strip()
         if not self.is_artwork_url(clean):
             return b""
-        req = urllib.request.Request(clean, headers={"User-Agent": USER_AGENT, "Accept": "image/*"})
         opener = urllib.request.build_opener(_CheckedRedirects(self.is_artwork_url))
-        with opener.open(req, timeout=self.timeout) as resp:
-            raw = resp.read(MAX_COVER_BYTES + 1)
-        if len(raw) > MAX_COVER_BYTES:
-            return b""
-        return raw
+        started = time.monotonic()
+        given_up: set[str] = set()
+        for target, delay in ((clean, 0.0), (clean, 0.35), (resize_artwork(clean, COVER_FALLBACK_PX), 0.5)):
+            if target in given_up:
+                continue
+            if delay:
+                if time.monotonic() - started > self.timeout:  # retry quick failures, not a CDN that hangs
+                    break
+                time.sleep(delay)
+            req = urllib.request.Request(target, headers={"User-Agent": USER_AGENT, "Accept": "image/*"})
+            try:
+                with opener.open(req, timeout=self.timeout) as resp:
+                    raw = resp.read(MAX_COVER_BYTES + 1)
+                if 0 < len(raw) <= MAX_COVER_BYTES:
+                    return raw
+                given_up.add(target)
+            except urllib.error.HTTPError as exc:
+                if exc.code < 500 and exc.code not in (408, 429):
+                    given_up.add(target)  # e.g. 404: this size does not exist, so go straight to the next one
+            except (OSError, http.client.HTTPException) as exc:
+                logger.warning("Fetching Apple artwork failed: %s", exc)
+        return b""

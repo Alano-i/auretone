@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from backend.apple.account_pool import AccountPool
-from backend.apple.amp_client import AmpCatalogClient
+from backend.apple.amp_client import AmpCatalogClient, parse_apple_music_url
 from backend.apple.hiro_runner import HiroError, HiroRunner
 from backend.config import AuretoneConfig
 from backend.db import Database
@@ -100,25 +100,84 @@ class JobQueueWorker:
                 hit = self._cover_cache.get(url)
             if hit:
                 return hit
-        raw = hiro_cover_bytes
-        if not raw and url:
+
+        for load in (lambda: hiro_cover_bytes, lambda: self.amp.fetch_cover(url) if url else b""):
             try:
-                raw = self.amp.fetch_cover(url)
+                prepared = prepare_cover_bytes(load())
+            except Exception:  # unreadable image or unreachable CDN: try the next source
+                continue
+            if prepared[0]:
+                if url:
+                    with self._cover_cache_lock:
+                        self._cover_cache[url] = prepared
+                        if len(self._cover_cache) > 128:
+                            first_key = next(iter(self._cover_cache))
+                            self._cover_cache.pop(first_key, None)
+                return prepared
+        return b"", "image/jpeg"
+
+    def _enrich_canonical_meta(
+        self,
+        payload: dict[str, Any],
+        default_sf: str,
+        metadata_lang: str,
+    ) -> dict[str, Any]:
+        """Fill any missing core metadata fields (album, cover_url, genre, track_no, isrc, etc.) via Apple Catalog."""
+        meta = dict(payload)
+        view_url = str(meta.get("view_url") or "").strip()
+        if view_url and (not meta.get("apple_song_id") or not meta.get("storefront")):
+            try:
+                parsed = parse_apple_music_url(view_url)
+                if parsed.get("kind") == "song" and parsed.get("id") and not meta.get("apple_song_id"):
+                    meta["apple_song_id"] = parsed["id"]
+                if parsed.get("storefront") and not meta.get("storefront"):
+                    meta["storefront"] = parsed["storefront"]
             except Exception:
-                raw = b""
-        if not raw:
-            return b"", "image/jpeg"
+                pass
+
+        core_keys = ("title", "artist", "album", "cover_url", "genre", "release_date", "isrc")
+        needs_lookup = any(not clean_one_line(meta.get(k), 300) for k in core_keys) or int(meta.get("track_no") or 0) <= 0
+        if not needs_lookup:
+            return meta
+
+        sf = (str(meta.get("storefront") or "").strip() or default_sf or "US").upper()
+        song_id = clean_one_line(meta.get("apple_song_id") or meta.get("track_id"), 32)
+        isrc = clean_one_line(meta.get("isrc"), 32).upper()
+        looked: dict[str, Any] | None = None
         try:
-            prepared = prepare_cover_bytes(raw)
+            if song_id:
+                looked = self.amp.lookup_song(song_id, sf, metadata_lang)
+            if looked is None and isrc:
+                cands = self.amp.lookup_songs_by_isrc(isrc, sf, metadata_lang)
+                if cands:
+                    looked = cands[0]
         except Exception:
-            return b"", "image/jpeg"
-        if url and prepared[0]:
-            with self._cover_cache_lock:
-                self._cover_cache[url] = prepared
-                if len(self._cover_cache) > 128:
-                    first_key = next(iter(self._cover_cache))
-                    self._cover_cache.pop(first_key, None)
-        return prepared
+            looked = None
+
+        if looked:
+            for k in (
+                "apple_song_id",
+                "title",
+                "artist",
+                "album",
+                "album_artist",
+                "isrc",
+                "genre",
+                "release_date",
+                "cover_url",
+                "view_url",
+                "storefront",
+            ):
+                if not clean_one_line(meta.get(k), 300) and looked.get(k):
+                    meta[k] = looked[k]
+            for num_k in ("track_no", "disc_no", "duration_ms"):
+                if int(meta.get(num_k) or 0) <= 0 and int(looked.get(num_k) or 0) > 0:
+                    meta[num_k] = int(looked[num_k])
+            if not meta.get("artists") and looked.get("artists"):
+                meta["artists"] = looked["artists"]
+            if not meta.get("audio_traits") and looked.get("audio_traits"):
+                meta["audio_traits"] = looked["audio_traits"]
+        return meta
 
     @staticmethod
     def _choose_quality_chain(meta: dict[str, Any]) -> tuple[str, ...]:
@@ -376,7 +435,7 @@ class JobQueueWorker:
         if output_format not in ("flac", "alac"):
             output_format = "flac"
         metadata_lang = str(settings.get("metadata_lang") or self.cfg.default_metadata_lang)
-        write_lrc = bool(settings.get("write_lrc", True))
+        write_lrc = bool(settings.get("write_lrc"))
 
         job_started = time.monotonic()
         work_dir = self.cfg.staging_dir / job_id
@@ -397,15 +456,11 @@ class JobQueueWorker:
                 raise RuntimeError("没有可用的已登录 Apple Music 账号（请检查账号登录状态、日配额或冷却状态）")
 
             # Build localized canonical metadata (decoupled from download account storefront!)
-            canonical_meta = dict(payload)
-            if not canonical_meta.get("title") and canonical_meta.get("apple_song_id"):
-                looked = self.amp.lookup_song(
-                    str(canonical_meta["apple_song_id"]),
-                    preferred_sf or candidates[0]["storefront"],
-                    metadata_lang,
-                )
-                if looked:
-                    canonical_meta.update(looked)
+            canonical_meta = self._enrich_canonical_meta(
+                payload,
+                preferred_sf or candidates[0]["storefront"],
+                metadata_lang,
+            )
 
             dl_result = None
             winning_acc: dict[str, Any] | None = None
@@ -438,11 +493,15 @@ class JobQueueWorker:
                     )
                     winning_acc = acc
                     self.pool.record_success(acc["id"])
-                    # Fill missing fields from alt_song without overriding canonical localized title/artist/album
+                    # Fill missing fields from alt_song or Hiro embedded source_tags without overriding localized canonical tags
                     if alt_song:
                         for k in ("isrc", "cover_url", "genre", "release_date", "track_no", "disc_no", "apple_song_id"):
                             if not canonical_meta.get(k) and alt_song.get(k):
                                 canonical_meta[k] = alt_song[k]
+                    if dl_result.source_tags:
+                        for k in ("isrc", "genre", "release_date", "track_no", "disc_no"):
+                            if not canonical_meta.get(k) and dl_result.source_tags.get(k):
+                                canonical_meta[k] = dl_result.source_tags[k]
                     break
                 except HiroError as exc:
                     last_error = f"[{sf}] {exc.message}"
@@ -518,6 +577,12 @@ class JobQueueWorker:
                         shutil.copy2(str(old_file), str(self.cfg.trash_dir / f"upg-{replace_track_id[-6:]}-{old_file.name}"))
                         replaced_old_path = str(old_row["file_path"])
 
+            stale_lrc = dest_audio.with_suffix(".lrc")
+            if stale_lrc.is_file() and dl_result.lyrics_lrc.strip() and not write_lrc:
+                # A leftover sidecar takes precedence over the new embedded lyrics when lyrics are read
+                self.cfg.trash_dir.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(stale_lrc), str(self.cfg.trash_dir / f"upg-{(replace_track_id or job_id)[-6:]}-{stale_lrc.name}"))
+
             lrc_written = atomic_install_track(
                 processed,
                 dest_audio,
@@ -526,8 +591,7 @@ class JobQueueWorker:
             )
             indexed = self.scanner.index_single_file(dest_audio)
             if replace_track_id:
-                with self.db.write() as conn:
-                    self.db.replace_track(conn, replace_track_id, indexed["id"])
+                self.db.replace_track_preserve_userdata(replace_track_id, indexed["id"])
             res = {
                 "action": "upgraded" if replace_track_id else "imported",
                 "replaced_track_id": replace_track_id,
@@ -543,7 +607,9 @@ class JobQueueWorker:
                 "account_id": winning_acc["id"],
                 "cross_region_fallback": bool(preferred_sf and winning_acc["storefront"] != preferred_sf),
                 "tried_storefronts": tried_storefronts,
-                "has_cover": indexed["has_cover"],
+                "has_cover": bool(indexed["has_cover"]),
+                "has_lyrics": bool(indexed["has_lyrics"]),
+                "has_embedded_lyrics": indexed["has_embedded_lyrics"],
                 "has_lrc": bool(lrc_written is not None),
                 "elapsed_secs": round(max(0.1, time.monotonic() - job_started), 1),
             }

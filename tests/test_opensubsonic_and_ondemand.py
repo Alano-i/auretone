@@ -665,7 +665,15 @@ def test_webui_ondemand_endpoints(env: Env) -> None:
     admin = env.web(ADMIN)
     first = admin.post("/api/apple/ondemand/9004?storefront=US").json()
     assert first["fetched"] is True and first["track"]["title"] == "青花瓷" and first["track"]["quality_tier"] == "LOSSLESS"
-    assert first["track"]["cover_url"] and first["track"]["has_lrc"]
+    # Lyrics are embedded by default, without a sidecar .lrc, and every reader finds them there.
+    assert first["track"]["cover_url"] and first["track"]["has_embedded_lyrics"] and not first["track"]["has_lrc"]
+    tid = first["track"]["id"]
+    assert not (env.rt.cfg.music_dir / first["track"]["file_path"]).with_suffix(".lrc").exists()
+    lyrics = admin.get(f"/api/library/tracks/{tid}/lyrics").json()
+    assert lyrics["source"] == "embedded" and "[00:01.50]对这个世界" in lyrics["lyrics"]
+    synced = env.call("getLyricsBySongId", id=tid)["lyricsList"]["structuredLyrics"][0]
+    assert synced["synced"] is True and synced["line"][0] == {"start": 1500, "value": "对这个世界"}
+    assert env.call("getLyrics", artist="周杰伦", title="青花瓷")["lyrics"]["value"].startswith("对这个世界\n")
     again = admin.post("/api/apple/ondemand/9004").json()
     assert again["fetched"] is False and again["track"] == first["track"]
 

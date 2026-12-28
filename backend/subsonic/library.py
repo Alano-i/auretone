@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, TypeVar
 
 from PIL import Image
 
-from backend.apple.amp_client import DISCOVER_TTL_SECS
+from backend.apple.amp_client import DISCOVER_TTL_SECS, resize_artwork
 from backend.pipeline.filters import normalize_artist_token, normalize_title
 from backend.pipeline.matcher import match_library_tracks, song_keys
 from backend.pipeline.ondemand import OnDemandError, SingleFlight
@@ -45,7 +45,6 @@ ALBUM_LIMIT = 500
 SONG_ID_RE = re.compile(r"^am-song-([0-9]{1,20})$")
 CHART_ID_RE = re.compile(r"^am-chart-top-([a-z]{2})$")
 CURATED_ID_RE = re.compile(r"^am-pl-([a-z]{2})-(pl\.[A-Za-z0-9._-]+)$")
-ARTWORK_SIZE_RE = re.compile(r"/\d+x\d+(?=[A-Za-z.\d-]*\.(?:jpe?g|png|webp)(?:\?|$))", re.IGNORECASE)
 
 
 def _digest(*parts: str) -> str:
@@ -563,7 +562,7 @@ class SubsonicLibrary:
     def _load_cover(self, source: str, px: int) -> bytes:
         if source.startswith("http"):
             try:
-                return self.rt.amp.fetch_cover(ARTWORK_SIZE_RE.sub(f"/{px}x{px}", source))
+                return self.rt.amp.fetch_cover(resize_artwork(source, px))
             except Exception as exc:
                 logger.warning("Fetching Apple artwork failed: %s", exc)
                 return b""

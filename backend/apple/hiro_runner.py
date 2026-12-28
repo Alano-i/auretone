@@ -5,11 +5,16 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+
+from mutagen import File as MutagenFile
+from mutagen.flac import FLAC
+from mutagen.mp4 import MP4
 
 from backend.config import AuretoneConfig
-from backend.pipeline.audio import AUDIO_EXTENSIONS, ttml_to_lrc
+from backend.pipeline.audio import AUDIO_EXTENSIONS, normalize_lyrics_text, ttml_to_lrc
 from backend.pipeline.filters import clean_one_line
 
 
@@ -19,6 +24,7 @@ class HiroDownloadResult:
     effective_quality: str
     lyrics_lrc: str = ""
     cover_bytes: bytes = b""
+    source_tags: dict[str, Any] = field(default_factory=dict)
 
 
 class HiroError(Exception):
@@ -52,21 +58,73 @@ class HiroRunner:
             return "unavailable"
 
     @staticmethod
-    def _extract_sidecar_lyrics(work_dir: Path) -> str:
+    def _inspect_embedded_media(audio_path: Path) -> tuple[str, bytes, dict[str, Any]]:
+        """Extract embedded lyrics, cover art, and objective fallback tags from Hiro's downloaded audio container."""
+        lyrics = ""
+        cover = b""
+        tags_out: dict[str, Any] = {}
+        try:
+            mf = MutagenFile(str(audio_path), easy=False)
+        except Exception:
+            return "", b"", {}
+
+        def _s(val: Any) -> str:
+            if val is None:
+                return ""
+            if isinstance(val, bytes):
+                return val.decode("utf-8", "replace").strip()
+            if isinstance(val, (list, tuple)):
+                return _s(val[0]) if val else ""
+            return str(val).strip()
+
+        if isinstance(mf, MP4):
+            tags = mf.tags or {}
+            lyrics = normalize_lyrics_text(_s(tags.get("\xa9lyr")))
+            covr = tags.get("covr")
+            if isinstance(covr, list) and covr:
+                cover = bytes(covr[0])
+            tags_out["isrc"] = _s(tags.get("----:com.apple.iTunes:ISRC"))
+            tags_out["genre"] = _s(tags.get("\xa9gen"))
+            tags_out["release_date"] = _s(tags.get("\xa9day"))[:10]
+            trkn = tags.get("trkn")
+            if isinstance(trkn, list) and trkn and isinstance(trkn[0], tuple) and int(trkn[0][0] or 0) > 0:
+                tags_out["track_no"] = int(trkn[0][0])
+            disk = tags.get("disk")
+            if isinstance(disk, list) and disk and isinstance(disk[0], tuple) and int(disk[0][0] or 0) > 0:
+                tags_out["disc_no"] = int(disk[0][0])
+        elif isinstance(mf, FLAC):
+            lyrics = normalize_lyrics_text(_s(mf.get("lyrics") or mf.get("unsyncedlyrics")))
+            if mf.pictures:
+                cover = bytes(mf.pictures[0].data)
+            tags_out["isrc"] = _s(mf.get("isrc"))
+            tags_out["genre"] = _s(mf.get("genre"))
+            tags_out["release_date"] = _s(mf.get("date") or mf.get("year"))[:10]
+        return lyrics, cover, {k: v for k, v in tags_out.items() if v}
+
+    @staticmethod
+    def _extract_sidecar_lyrics(work_dir: Path, embedded_lyrics: str = "") -> str:
         for lrc_path in sorted(work_dir.rglob("*.lrc")):
             if lrc_path.is_file() and lrc_path.stat().st_size > 0:
-                text = lrc_path.read_text(encoding="utf-8", errors="replace").strip()
+                text = normalize_lyrics_text(lrc_path.read_text(encoding="utf-8", errors="replace"))
                 if text:
-                    return text + "\n"
+                    return text
         for ttml_path in sorted(work_dir.rglob("*.ttml")):
             if ttml_path.is_file() and ttml_path.stat().st_size > 0:
                 converted = ttml_to_lrc(ttml_path.read_text(encoding="utf-8", errors="replace"))
                 if converted:
                     return converted
+        if embedded_lyrics:
+            return embedded_lyrics
+        for txt_path in sorted(work_dir.rglob("*.txt")):
+            stem_low = txt_path.stem.lower()
+            if (stem_low == "output" or "lyric" in stem_low) and txt_path.is_file() and 0 < txt_path.stat().st_size <= 256 * 1024:
+                text = normalize_lyrics_text(txt_path.read_text(encoding="utf-8", errors="replace"))
+                if text:
+                    return text
         return ""
 
     @staticmethod
-    def _extract_sidecar_cover(work_dir: Path) -> bytes:
+    def _extract_sidecar_cover(work_dir: Path, embedded_cover: bytes = b"") -> bytes:
         for ext in ("*.jpg", "*.jpeg", "*.png"):
             for img_path in sorted(work_dir.rglob(ext)):
                 if img_path.is_file() and 1024 <= img_path.stat().st_size <= 12 * 1024 * 1024:
@@ -74,7 +132,7 @@ class HiroRunner:
                         return img_path.read_bytes()
                     except OSError:
                         continue
-        return b""
+        return embedded_cover
 
     def download_track(
         self,
@@ -129,9 +187,16 @@ class HiroRunner:
                     chosen = max(cands, key=lambda p: p.stat().st_size)
 
             if chosen is not None:
-                lrc = self._extract_sidecar_lyrics(work_dir)
-                cov = self._extract_sidecar_cover(work_dir)
-                return HiroDownloadResult(audio_path=chosen, effective_quality=q, lyrics_lrc=lrc, cover_bytes=cov)
+                emb_lyr, emb_cov, src_tags = self._inspect_embedded_media(chosen)
+                lrc = self._extract_sidecar_lyrics(work_dir, embedded_lyrics=emb_lyr)
+                cov = self._extract_sidecar_cover(work_dir, embedded_cover=emb_cov)
+                return HiroDownloadResult(
+                    audio_path=chosen,
+                    effective_quality=q,
+                    lyrics_lrc=lrc,
+                    cover_bytes=cov,
+                    source_tags=src_tags,
+                )
 
             combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
             low = combined.lower()

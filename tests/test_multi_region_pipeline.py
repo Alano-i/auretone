@@ -239,14 +239,13 @@ def test_multi_region_isrc_fallback_flac_and_alac_pipeline(tmp_path: Path, monke
             assert res1["source_storefront"] == "US"
             assert res1["cross_region_fallback"] is False
             assert res1["has_cover"] is True
-            assert res1["has_lrc"] is True
+            assert res1["has_embedded_lyrics"] is True
+            assert res1["has_lrc"] is False
 
             flac_dest = cfg.music_dir / res1["file_path"]
             assert flac_dest.suffix == ".flac"
             assert flac_dest.is_file()
-            assert flac_dest.with_suffix(".lrc").is_file()
-            lrc_text = flac_dest.with_suffix(".lrc").read_text(encoding="utf-8")
-            assert "[00:12.50]窗外的麻雀 在电线杆上多嘴" in lrc_text
+            assert not flac_dest.with_suffix(".lrc").exists()
 
             fl = FLAC(str(flac_dest))
             assert fl["title"] == ["七里香"]
@@ -254,6 +253,7 @@ def test_multi_region_isrc_fallback_flac_and_alac_pipeline(tmp_path: Path, monke
             assert fl["album"] == ["七里香"]
             assert fl["albumartist"] == ["周杰伦"]
             assert fl["source_storefront"] == ["US"]
+            assert "[00:12.50]窗外的麻雀 在电线杆上多嘴" in fl["lyrics"][0]
             assert len(fl.pictures) == 1
 
             # 2) Cross-region ISRC fallback: US returns unavailable -> automatically routes to TW via ISRC!
@@ -292,8 +292,8 @@ def test_multi_region_isrc_fallback_flac_and_alac_pipeline(tmp_path: Path, monke
             tw_after = rt.pool.get_account(tw_acc["id"])
             assert tw_after["daily_used"] == 1
 
-            # 3) Switch output_format to native ALAC M4A + test 429 rate-limit failover (US 429 -> TW)
-            assert client.patch("/api/settings", json={"output_format": "alac"}).status_code == 200
+            # 3) Switch output_format to native ALAC M4A + opt-in write_lrc=True + test 429 rate-limit failover (US 429 -> TW)
+            assert client.patch("/api/settings", json={"output_format": "alac", "write_lrc": True}).status_code == 200
             rules_file.write_text(
                 json.dumps([{"storefront": "143441", "action": "rate_limit"}]),
                 encoding="utf-8",
@@ -343,8 +343,11 @@ def test_multi_region_isrc_fallback_flac_and_alac_pipeline(tmp_path: Path, monke
             assert res3["ok"] is True, res3
             assert res3["source_storefront"] == "TW"
             assert res3["codec"] == "alac"
+            assert res3["has_embedded_lyrics"] is True
+            assert res3["has_lrc"] is True
             m4a_dest = cfg.music_dir / res3["file_path"]
             assert m4a_dest.suffix == ".m4a"
+            assert m4a_dest.with_suffix(".lrc").is_file()
             mp4 = MP4(str(m4a_dest))
             assert mp4["\xa9nam"] == ["七里香"]
             assert mp4["\xa9ART"] == ["周杰伦"]

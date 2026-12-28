@@ -253,6 +253,7 @@ def _format_track_row(row: Any) -> dict[str, Any]:
         "cover_hash": row["cover_hash"],
         "cover_url": f"/api/covers/{row['cover_hash']}" if row["cover_hash"] else "",
         "has_lyrics": bool(row["has_lyrics"]),
+        "has_embedded_lyrics": int(row["has_embedded_lyrics"]) == 1,
         "has_lrc": bool(row["has_lrc"]),
     }
 
@@ -691,9 +692,15 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     @app.get("/api/audit/report")
     def audit_report(
         limit: int = Query(default=200, ge=1, le=500),
+        meta_filter: str = Query(default="", pattern="^(cover|lyrics|tags)?$"),
+        meta_offset: int = Query(default=0, ge=0),
+        meta_limit: int | None = Query(default=None, ge=1, le=500),
         _obs: dict[str, Any] = Depends(require_observer),
     ) -> dict[str, Any]:
-        return {"ok": True, **rt.audit.health_report(limit=limit)}
+        return {
+            "ok": True,
+            **rt.audit.health_report(limit=limit, meta_filter=meta_filter, meta_offset=meta_offset, meta_limit=meta_limit),
+        }
 
     @app.post("/api/audit/upgrade-match")
     def audit_upgrade_match(
@@ -725,6 +732,14 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         _admin: dict[str, Any] = Depends(require_admin),
     ) -> dict[str, Any]:
         res = rt.audit.batch_normalize_paths(req.track_ids)
+        return {"ok": True, **res}
+
+    @app.post("/api/audit/enrich-metadata")
+    def audit_enrich_metadata(
+        req: AuditMatchRequest,
+        _admin: dict[str, Any] = Depends(require_admin),
+    ) -> dict[str, Any]:
+        res = rt.audit.enrich_tracks_metadata(req.track_ids, storefront=req.storefront)
         return {"ok": True, **res}
 
     @app.get("/api/library/tracks/{track_id}/lyrics")
@@ -894,6 +909,9 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             rt.db.set_setting("auto_sync_interval_hours", max(6, min(168, req.auto_sync_interval_hours)))
         if req.auto_enqueue_synced is not None:
             rt.db.set_setting("auto_enqueue_synced", req.auto_enqueue_synced)
+        cur = rt.queue.current_settings()
+        if float(cur.get("throttle_max_secs") or 0.0) < float(cur.get("throttle_min_secs") or 0.0):
+            rt.db.set_setting("throttle_max_secs", float(cur["throttle_min_secs"]))
         if req.theme is not None and req.theme in ("auto", "light", "dark"):
             rt.db.set_setting("theme", req.theme)
         if req.subsonic_storefront is not None:

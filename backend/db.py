@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+EMBEDDED_LYRICS_UNKNOWN = -1  # tracks.has_embedded_lyrics of a migrated row until its file is probed again
+
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
 
@@ -103,6 +105,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     has_cover INTEGER NOT NULL DEFAULT 0,
     cover_hash TEXT NOT NULL DEFAULT '',
     has_lyrics INTEGER NOT NULL DEFAULT 0,
+    has_embedded_lyrics INTEGER NOT NULL DEFAULT 0,
     has_lrc INTEGER NOT NULL DEFAULT 0,
     lrc_path TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
@@ -180,6 +183,7 @@ CREATE TABLE IF NOT EXISTS subscription_items (
     artist TEXT NOT NULL,
     album TEXT NOT NULL DEFAULT '',
     album_id TEXT NOT NULL DEFAULT '',
+    genre TEXT NOT NULL DEFAULT '',
     release_date TEXT NOT NULL DEFAULT '',
     is_single INTEGER NOT NULL DEFAULT 0,
     duration_ms INTEGER NOT NULL DEFAULT 0,
@@ -274,6 +278,17 @@ class Database:
                     CREATE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens(token_hash);
                     """
                 )
+            track_columns = {r["name"] for r in conn.execute("PRAGMA table_info(tracks)").fetchall()}
+            if "has_embedded_lyrics" not in track_columns:
+                conn.execute("ALTER TABLE tracks ADD COLUMN has_embedded_lyrics INTEGER NOT NULL DEFAULT 0")
+                # With a sidecar .lrc the old has_lyrics flag does not tell whether the file has lyrics too.
+                conn.execute(
+                    "UPDATE tracks SET has_embedded_lyrics = CASE WHEN has_lrc = 1 THEN ? ELSE 1 END WHERE has_lyrics = 1",
+                    (EMBEDDED_LYRICS_UNKNOWN,),
+                )
+            item_columns = {r["name"] for r in conn.execute("PRAGMA table_info(subscription_items)").fetchall()}
+            if "genre" not in item_columns:
+                conn.execute("ALTER TABLE subscription_items ADD COLUMN genre TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:
@@ -294,14 +309,16 @@ class Database:
             finally:
                 conn.close()
 
-    @staticmethod
-    def replace_track(conn: sqlite3.Connection, old_id: str, new_id: str) -> None:
+    def replace_track_preserve_userdata(self, old_track_id: str, new_track_id: str) -> None:
         """Drop a track whose file moved to a new path (and so a new ID), keeping what users attached to it."""
-        if old_id == new_id:
+        if not old_track_id or old_track_id == new_track_id:
             return
-        for table in ("user_favorites", "user_play_history", "user_playlist_items"):
-            conn.execute(f"UPDATE OR IGNORE {table} SET track_id = ? WHERE track_id = ?", (new_id, old_id))
-        conn.execute("DELETE FROM tracks WHERE id = ?", (old_id,))
+        with self.write() as conn:
+            if not conn.execute("SELECT 1 FROM tracks WHERE id = ?", (new_track_id,)).fetchone():
+                return  # nothing to take over the user data; a scan prunes the old row if its file is gone
+            for table in ("user_favorites", "user_play_history", "user_playlist_items"):
+                conn.execute(f"UPDATE OR IGNORE {table} SET track_id = ? WHERE track_id = ?", (new_track_id, old_track_id))
+            conn.execute("DELETE FROM tracks WHERE id = ?", (old_track_id,))
 
     # ---- settings helpers -------------------------------------------------
 
