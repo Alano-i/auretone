@@ -262,7 +262,7 @@ def test_subsonic_authentication(env: Env) -> None:
     assert ping(u="admin", p="wrong") == ping(u="nobody", p=password) == ping(u="admin", p="enc:zz") == 40
     assert ping(u="admin", p="错误口令") == 40
     assert ping(**token("wrong")) == 40
-    # The web password is never accepted, in any form.
+    # When sync_web_password is off (default), the web password is not accepted in any form.
     assert ping(u="admin", p=ADMIN[1]) == ping(**token(ADMIN[1])) == 40
     assert ping(u="admin") == ping(p=password) == ping(u="admin", t="x") == 10
     assert ping(u="admin", apiKey="x") == 42

@@ -26,6 +26,7 @@ from backend.apple.subscriptions import SubscriptionError, SubscriptionService
 from backend.auth import SESSION_COOKIE_NAME, AuthError, AuthService
 from backend.config import AuretoneConfig
 from backend.db import Database
+from backend.ratelimit import AuthRateLimiter, client_ip, format_wait_zh
 from backend.pipeline.audit import AuditError, LibraryAuditService
 from backend.pipeline.faststream import FastStream
 from backend.pipeline.lyrics import read_track_lyrics, resolve_music_file
@@ -40,6 +41,12 @@ from backend.workers.queue import ALBUM_AUTOCOMPLETE_MODES, JobQueueWorker
 
 PLAY_CONTEXT_PATTERN = "^(album|playlist|search)?$"
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+REDACTED_VALIDATION_PREFIXES = (
+    "/api/accounts/login-sessions",
+    "/api/auth/",
+    "/api/me/subsonic",
+    "/api/users",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -49,25 +56,30 @@ FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
 class SetupRequest(BaseModel):
     username: str
-    password: str
+    password: str = Field(repr=False)
     display_name: str = ""
 
 
 class LoginRequest(BaseModel):
     username: str
-    password: str
+    password: str = Field(repr=False)
 
 
 class UpdateSelfRequest(BaseModel):
-    current_password: str | None = None
+    current_password: str | None = Field(default=None, repr=False)
     username: str | None = None
     display_name: str | None = None
-    new_password: str | None = None
+    new_password: str | None = Field(default=None, repr=False)
+
+
+class SubsonicSyncRequest(BaseModel):
+    sync_web_password: bool
+    current_password: str | None = Field(default=None, repr=False)
 
 
 class CreateUserRequest(BaseModel):
     username: str
-    password: str
+    password: str = Field(repr=False)
     display_name: str = ""
     role: str = "member"
     can_ondemand_download: bool = False
@@ -77,7 +89,7 @@ class UpdateUserRequest(BaseModel):
     display_name: str | None = None
     role: str | None = None
     is_active: bool | None = None
-    reset_password: str | None = None
+    reset_password: str | None = Field(default=None, repr=False)
     can_ondemand_download: bool | None = None
 
 
@@ -218,6 +230,7 @@ class AuretoneRuntime:
         self.db = Database(cfg.db_path)
         self.auth = AuthService(self.db, cfg)
         self.auth.seed_from_env()
+        self.rate_limiter = AuthRateLimiter()
         self.pool = AccountPool(self.db, cfg)
         self.pool.discover_existing_state_dirs()
         self.amp = AmpCatalogClient(cfg)
@@ -343,17 +356,22 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def _validation_exc(req: Request, exc: RequestValidationError):
-        # FastAPI's default 422 echoes the submitted body, which here would contain the Apple ID password.
-        if req.url.path.startswith("/api/accounts/login-sessions"):
+        # FastAPI's default 422 echoes the submitted body, which here could contain passwords.
+        if any(req.url.path.startswith(prefix) for prefix in REDACTED_VALIDATION_PREFIXES):
             return JSONResponse(
                 status_code=422,
-                content={"ok": False, "error": {"code": "invalid_request", "message": "登录请求格式不正确"}},
+                content={"ok": False, "error": {"code": "invalid_request", "message": "请求参数格式不正确"}},
             )
         return await request_validation_exception_handler(req, exc)
 
     @app.exception_handler(AuthError)
     async def _auth_exc(_req: Request, exc: AuthError):
-        return JSONResponse(status_code=exc.status, content={"ok": False, "error": {"code": exc.code, "message": exc.message}})
+        error: dict[str, Any] = {"code": exc.code, "message": exc.message}
+        headers: dict[str, str] = {}
+        if exc.retry_after is not None:
+            error["retry_after"] = exc.retry_after
+            headers["Retry-After"] = str(exc.retry_after)
+        return JSONResponse(status_code=exc.status, content={"ok": False, "error": error}, headers=headers)
 
     @app.exception_handler(AccountPoolError)
     async def _acc_exc(_req: Request, exc: AccountPoolError):
@@ -469,7 +487,18 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
 
     @app.post("/api/auth/login")
     def auth_login(req: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
-        user, token = rt.auth.login(req.username, req.password, request.headers.get("user-agent", ""))
+        ip = client_ip(request)
+        uname = (req.username or "").strip()
+        wait = rt.rate_limiter.check("web", ip, uname)
+        if wait:
+            raise AuthError("rate_limited", f"密码尝试次数过多，请 {format_wait_zh(wait)}后再试", 429, retry_after=wait)
+        try:
+            user, token = rt.auth.login(req.username, req.password, request.headers.get("user-agent", ""))
+        except AuthError as exc:
+            if exc.code == "invalid_credentials":
+                rt.rate_limiter.record_failure("web", ip, uname)
+            raise
+        rt.rate_limiter.record_success("web", ip, uname)
         _set_session_cookie(response, token, rt.cfg)
         return {"ok": True, "user": user}
 
@@ -491,14 +520,30 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         if user.get("is_api_token"):
             raise AuthError("forbidden", "API 令牌不能修改用户凭据", 403)
-        updated = rt.auth.update_self(
-            user["id"],
-            current_password=req.current_password,
-            new_username=req.username,
-            new_display_name=req.display_name,
-            new_password=req.new_password,
-            current_token=request.cookies.get(SESSION_COOKIE_NAME),
+        needs_password_check = bool(
+            (req.username is not None and req.username.strip().lower() != user["username"].lower())
+            or (req.new_password is not None and req.new_password != "")
         )
+        ip = client_ip(request)
+        if needs_password_check:
+            wait = rt.rate_limiter.check("web", ip, user["username"])
+            if wait:
+                raise AuthError("rate_limited", f"密码尝试次数过多，请 {format_wait_zh(wait)}后再试", 429, retry_after=wait)
+        try:
+            updated = rt.auth.update_self(
+                user["id"],
+                current_password=req.current_password,
+                new_username=req.username,
+                new_display_name=req.display_name,
+                new_password=req.new_password,
+                current_token=request.cookies.get(SESSION_COOKIE_NAME),
+            )
+        except AuthError as exc:
+            if needs_password_check and exc.code == "invalid_credentials":
+                rt.rate_limiter.record_failure("web", ip, user["username"])
+            raise
+        if needs_password_check:
+            rt.rate_limiter.record_success("web", ip, user["username"])
         return {"ok": True, "user": updated}
 
     # ---- OpenSubsonic client credential (each user's own) ----------------
@@ -513,6 +558,32 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     def get_my_subsonic(user: dict[str, Any] = Depends(require_human)) -> dict[str, Any]:
         credential = rt.auth.get_or_create_subsonic_credential(user["id"])
         rt.warm_subsonic_playlists()  # a client is about to be connected
+        return {"ok": True, "credential": credential}
+
+    @app.patch("/api/me/subsonic")
+    def update_my_subsonic(
+        req: SubsonicSyncRequest,
+        request: Request,
+        user: dict[str, Any] = Depends(require_human),
+    ) -> dict[str, Any]:
+        if not req.sync_web_password:
+            return {"ok": True, "credential": rt.auth.set_subsonic_sync(user["id"], sync_web_password=False)}
+        ip = client_ip(request)
+        wait = rt.rate_limiter.check("web", ip, user["username"])
+        if wait:
+            raise AuthError("rate_limited", f"密码尝试次数过多，请 {format_wait_zh(wait)}后再试", 429, retry_after=wait)
+        try:
+            credential = rt.auth.set_subsonic_sync(
+                user["id"],
+                sync_web_password=True,
+                current_password=req.current_password,
+            )
+        except AuthError as exc:
+            if exc.code == "invalid_credentials":
+                rt.rate_limiter.record_failure("web", ip, user["username"])
+            raise
+        rt.rate_limiter.record_success("web", ip, user["username"])
+        rt.warm_subsonic_playlists()
         return {"ok": True, "credential": credential}
 
     @app.post("/api/me/subsonic/reset")

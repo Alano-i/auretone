@@ -7,9 +7,10 @@ import hashlib
 import hmac
 import re
 import secrets
+import threading
 import time
 import uuid
-from typing import Any
+from typing import Any, Callable
 
 from backend.config import AuretoneConfig
 from backend.db import Database
@@ -24,14 +25,20 @@ VALID_TOKEN_SCOPES = {"read_only", "library_write"}
 SUBSONIC_PASSWORD_LEN = 22
 # No look-alikes (0/O, 1/l/I): the password may have to be typed on a phone.
 SUBSONIC_PASSWORD_ALPHABET = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+# Keep recently replaced Subsonic passwords in memory only so a stale player retrying an old password
+# does not lock out other devices under Docker bridge / reverse proxy. On process restart this in-memory
+# cache is cleared and stale players fall back to normal Subsonic rate limiting, which is acceptable.
+RETIRED_SUBSONIC_MAX_PER_USER = 3
+RETIRED_SUBSONIC_TTL_SECS = 7 * 86400
 
 
 class AuthError(Exception):
-    def __init__(self, code: str, message: str, status: int = 400) -> None:
+    def __init__(self, code: str, message: str, status: int = 400, *, retry_after: int | None = None) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.status = status
+        self.retry_after = retry_after
 
 
 def hash_password(password: str) -> str:
@@ -39,6 +46,14 @@ def hash_password(password: str) -> str:
     n, r, p = 2**14, 8, 1
     derived = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32)
     return f"scrypt${n}${r}${p}${base64.b64encode(salt).decode('ascii')}${base64.b64encode(derived).decode('ascii')}"
+
+
+# Precomputed valid scrypt hash used when a username does not exist so login timing matches an existing account.
+_DUMMY_PASSWORD_HASH = (
+    "scrypt$16384$8$1$"
+    "AAAAAAAAAAAAAAAAAAAAAA==$"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+)
 
 
 def verify_password(password: str, stored: str) -> bool:
@@ -97,10 +112,102 @@ def _new_subsonic_password() -> str:
     return "".join(secrets.choice(SUBSONIC_PASSWORD_ALPHABET) for _ in range(SUBSONIC_PASSWORD_LEN))
 
 
+def _matches_subsonic_secret(
+    secret: str,
+    *,
+    password: str | None = None,
+    token: str | None = None,
+    salt: str | None = None,
+) -> bool:
+    """Constant-time check of Subsonic `t`+`s`, plain `p`, or `enc:<hex>` against a candidate secret."""
+    if token and salt:
+        expected = hashlib.md5((secret + salt).encode("utf-8"), usedforsecurity=False).hexdigest()
+        supplied = token.strip().lower()
+    elif password:
+        expected, supplied = secret, password
+        if password.startswith("enc:"):
+            try:
+                supplied = bytes.fromhex(password[4:]).decode("utf-8")
+            except ValueError:
+                return False
+    else:
+        return False
+    return hmac.compare_digest(expected.encode("utf-8"), supplied.encode("utf-8", "replace"))
+
+
+class RetiredSubsonicPasswords:
+    """Thread-safe, in-memory-only store of recently replaced Subsonic passwords per user.
+
+    Never written to disk or logs, and never accepted for authentication. Cleared on process
+    restart (falling back to standard Subsonic rate limiting) and on user disable/delete.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_per_user: int = RETIRED_SUBSONIC_MAX_PER_USER,
+        ttl_secs: int = RETIRED_SUBSONIC_TTL_SECS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._max_per_user = max(1, int(max_per_user))
+        self._ttl_secs = max(1, int(ttl_secs))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: dict[str, list[tuple[str, float]]] = {}
+
+    def __repr__(self) -> str:
+        with self._lock:
+            return f"<RetiredSubsonicPasswords users={len(self._entries)}>"
+
+    def _prune_locked(self, user_id: str, now: float) -> list[tuple[str, float]]:
+        items = self._entries.get(user_id)
+        if not items:
+            return []
+        kept = [(secret, exp) for secret, exp in items if exp > now]
+        if kept:
+            self._entries[user_id] = kept
+        else:
+            self._entries.pop(user_id, None)
+        return kept
+
+    def add(self, user_id: str, secret: str) -> None:
+        if not user_id or not secret:
+            return
+        now = self._clock()
+        exp = now + self._ttl_secs
+        with self._lock:
+            kept = [(s, e) for s, e in self._prune_locked(user_id, now) if s != secret]
+            kept.append((secret, exp))
+            if len(kept) > self._max_per_user:
+                kept = kept[-self._max_per_user :]
+            self._entries[user_id] = kept
+
+    def remove(self, user_id: str, secret: str) -> None:
+        if not user_id or not secret:
+            return
+        now = self._clock()
+        with self._lock:
+            kept = [(s, e) for s, e in self._prune_locked(user_id, now) if s != secret]
+            if kept:
+                self._entries[user_id] = kept
+            else:
+                self._entries.pop(user_id, None)
+
+    def clear(self, user_id: str) -> None:
+        with self._lock:
+            self._entries.pop(user_id, None)
+
+    def get(self, user_id: str) -> list[str]:
+        now = self._clock()
+        with self._lock:
+            return [s for s, _ in self._prune_locked(user_id, now)]
+
+
 class AuthService:
     def __init__(self, db: Database, cfg: AuretoneConfig) -> None:
         self.db = db
         self.cfg = cfg
+        self.retired_subsonic = RetiredSubsonicPasswords()
 
     def needs_setup(self) -> bool:
         with self.db.read() as conn:
@@ -154,7 +261,8 @@ class AuthService:
             raise AuthError("invalid_credentials", "请输入用户名和密码", 401)
         with self.db.read() as conn:
             row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
-        if not row or not verify_password(pw, row["password_hash"]):
+        verified = verify_password(pw, row["password_hash"] if row else _DUMMY_PASSWORD_HASH)
+        if not row or not verified:
             raise AuthError("invalid_credentials", "用户名或密码错误", 401)
         if not row["is_active"]:
             raise AuthError("account_disabled", "该账号已被停用，请联系管理员", 403)
@@ -194,6 +302,8 @@ class AuthService:
         current_token: str | None = None,
     ) -> dict[str, Any]:
         now = int(time.time())
+        retired_secret: str | None = None
+        active_secret: str | None = None
         with self.db.write() as conn:
             row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
             if not row:
@@ -222,16 +332,16 @@ class AuthService:
                 final_display = new_display_name.strip()[:64] or final_username
 
             final_hash = row["password_hash"]
-            pw_changed = False
+            validated_new_pw: str | None = None
             if new_password is not None and new_password != "":
-                final_hash = hash_password(validate_password(new_password))
-                pw_changed = True
+                validated_new_pw = validate_password(new_password)
+                final_hash = hash_password(validated_new_pw)
 
             conn.execute(
                 "UPDATE users SET username = ?, display_name = ?, password_hash = ?, updated_at = ? WHERE id = ?",
                 (final_username, final_display, final_hash, now, user_id),
             )
-            if pw_changed:
+            if validated_new_pw is not None:
                 keep_hash = hash_session_token(current_token) if current_token else ""
                 if keep_hash:
                     conn.execute(
@@ -239,8 +349,26 @@ class AuthService:
                     )
                 else:
                     conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
-                conn.execute("DELETE FROM subsonic_credentials WHERE user_id = ?", (user_id,))
+                sub_row = conn.execute(
+                    "SELECT subsonic_password, sync_web_password FROM subsonic_credentials WHERE user_id = ?", (user_id,)
+                ).fetchone()
+                if sub_row and sub_row["sync_web_password"]:
+                    if sub_row["subsonic_password"] != validated_new_pw:
+                        retired_secret = sub_row["subsonic_password"]
+                    active_secret = validated_new_pw
+                    conn.execute(
+                        "UPDATE subsonic_credentials SET subsonic_password = ?, updated_at = ? WHERE user_id = ?",
+                        (validated_new_pw, now, user_id),
+                    )
+                else:
+                    if sub_row:
+                        retired_secret = sub_row["subsonic_password"]
+                    conn.execute("DELETE FROM subsonic_credentials WHERE user_id = ?", (user_id,))
             updated = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if retired_secret:
+            self.retired_subsonic.add(user_id, retired_secret)
+        if active_secret:
+            self.retired_subsonic.remove(user_id, active_secret)
         return _public_user(updated)
 
     # ---- Admin multi-user management -------------------------------------
@@ -289,6 +417,9 @@ class AuthService:
         can_ondemand_download: bool | None = None,
     ) -> dict[str, Any]:
         now = int(time.time())
+        retired_secret: str | None = None
+        active_secret: str | None = None
+        clear_retired = False
         with self.db.write() as conn:
             row = conn.execute("SELECT * FROM users WHERE id = ?", (target_user_id,)).fetchone()
             if not row:
@@ -311,20 +442,46 @@ class AuthService:
             new_display = row["display_name"] if display_name is None else (display_name.strip()[:64] or row["username"])
             new_ondemand = bool(row["can_ondemand_download"]) if can_ondemand_download is None else can_ondemand_download
             new_hash = row["password_hash"]
-            revoke_sessions = not new_active
+            validated_reset_pw: str | None = None
             if reset_password is not None and reset_password != "":
-                new_hash = hash_password(validate_password(reset_password))
-                revoke_sessions = True
+                validated_reset_pw = validate_password(reset_password)
+                new_hash = hash_password(validated_reset_pw)
 
             conn.execute(
                 "UPDATE users SET display_name = ?, role = ?, is_active = ?, can_ondemand_download = ?, password_hash = ?, "
                 "updated_at = ? WHERE id = ?",
                 (new_display, new_role, 1 if new_active else 0, 1 if new_ondemand else 0, new_hash, now, target_user_id),
             )
-            if revoke_sessions:
+            if not new_active:
+                clear_retired = True
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
                 conn.execute("DELETE FROM subsonic_credentials WHERE user_id = ?", (target_user_id,))
+            elif validated_reset_pw is not None:
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
+                sub_row = conn.execute(
+                    "SELECT subsonic_password, sync_web_password FROM subsonic_credentials WHERE user_id = ?",
+                    (target_user_id,),
+                ).fetchone()
+                if sub_row and sub_row["sync_web_password"]:
+                    if sub_row["subsonic_password"] != validated_reset_pw:
+                        retired_secret = sub_row["subsonic_password"]
+                    active_secret = validated_reset_pw
+                    conn.execute(
+                        "UPDATE subsonic_credentials SET subsonic_password = ?, updated_at = ? WHERE user_id = ?",
+                        (validated_reset_pw, now, target_user_id),
+                    )
+                else:
+                    if sub_row:
+                        retired_secret = sub_row["subsonic_password"]
+                    conn.execute("DELETE FROM subsonic_credentials WHERE user_id = ?", (target_user_id,))
             updated = conn.execute("SELECT * FROM users WHERE id = ?", (target_user_id,)).fetchone()
+        if clear_retired:
+            self.retired_subsonic.clear(target_user_id)
+        else:
+            if retired_secret:
+                self.retired_subsonic.add(target_user_id, retired_secret)
+            if active_secret:
+                self.retired_subsonic.remove(target_user_id, active_secret)
         return _public_user(updated)
 
     def delete_user(self, target_user_id: str, *, actor_user_id: str) -> None:
@@ -342,37 +499,50 @@ class AuthService:
                 if int(other_admins) == 0:
                     raise AuthError("last_admin", "不能删除最后一位管理员", 400)
             conn.execute("DELETE FROM users WHERE id = ?", (target_user_id,))
+        self.retired_subsonic.clear(target_user_id)
 
     # ---- OpenSubsonic client credentials ----------------------------------
 
     @staticmethod
     def _public_subsonic_credential(row: Any) -> dict[str, Any]:
+        synced = bool(row["sync_web_password"])
         return {
             "username": row["username"],
-            "password": row["subsonic_password"],
+            "password": None if synced else row["subsonic_password"],
+            "sync_web_password": synced,
             "created_at": int(row["created_at"]),
             "updated_at": int(row["updated_at"]),
         }
 
     def _write_subsonic_credential(self, user_id: str, *, replace: bool) -> dict[str, Any]:
         now = int(time.time())
+        new_secret = _new_subsonic_password()
+        retired_secret: str | None = None
         on_conflict = (
-            "DO UPDATE SET subsonic_password = excluded.subsonic_password, updated_at = excluded.updated_at"
+            "DO UPDATE SET subsonic_password = excluded.subsonic_password, sync_web_password = 0, updated_at = excluded.updated_at"
             if replace
             else "DO NOTHING"
         )
         with self.db.write() as conn:
             if not conn.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone():
                 raise AuthError("not_found", "用户不存在", 404)
+            if replace:
+                old_row = conn.execute(
+                    "SELECT subsonic_password FROM subsonic_credentials WHERE user_id = ?", (user_id,)
+                ).fetchone()
+                if old_row and old_row["subsonic_password"] != new_secret:
+                    retired_secret = old_row["subsonic_password"]
             conn.execute(
-                "INSERT INTO subsonic_credentials (user_id, subsonic_password, created_at, updated_at) "
-                f"VALUES (?, ?, ?, ?) ON CONFLICT(user_id) {on_conflict}",
-                (user_id, _new_subsonic_password(), now, now),
+                "INSERT INTO subsonic_credentials (user_id, subsonic_password, sync_web_password, created_at, updated_at) "
+                f"VALUES (?, ?, 0, ?, ?) ON CONFLICT(user_id) {on_conflict}",
+                (user_id, new_secret, now, now),
             )
             row = conn.execute(
                 "SELECT c.*, u.username FROM subsonic_credentials c JOIN users u ON u.id = c.user_id WHERE c.user_id = ?",
                 (user_id,),
             ).fetchone()
+        if retired_secret:
+            self.retired_subsonic.add(user_id, retired_secret)
         return self._public_subsonic_credential(row)
 
     def get_or_create_subsonic_credential(self, user_id: str) -> dict[str, Any]:
@@ -390,6 +560,43 @@ class AuthService:
     def reset_subsonic_credential(self, user_id: str) -> dict[str, Any]:
         return self._write_subsonic_credential(user_id, replace=True)
 
+    def set_subsonic_sync(
+        self,
+        user_id: str,
+        *,
+        sync_web_password: bool,
+        current_password: str | None = None,
+    ) -> dict[str, Any]:
+        if not sync_web_password:
+            return self.reset_subsonic_credential(user_id)
+        now = int(time.time())
+        retired_secret: str | None = None
+        with self.db.write() as conn:
+            user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not user_row:
+                raise AuthError("not_found", "用户不存在", 404)
+            if not current_password or not verify_password(current_password, user_row["password_hash"]):
+                raise AuthError("invalid_credentials", "当前密码错误，未开启同步", 401)
+            old_row = conn.execute(
+                "SELECT subsonic_password FROM subsonic_credentials WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if old_row and old_row["subsonic_password"] != current_password:
+                retired_secret = old_row["subsonic_password"]
+            conn.execute(
+                "INSERT INTO subsonic_credentials (user_id, subsonic_password, sync_web_password, created_at, updated_at) "
+                "VALUES (?, ?, 1, ?, ?) ON CONFLICT(user_id) DO UPDATE SET "
+                "subsonic_password = excluded.subsonic_password, sync_web_password = 1, updated_at = excluded.updated_at",
+                (user_id, current_password, now, now),
+            )
+            row = conn.execute(
+                "SELECT c.*, u.username FROM subsonic_credentials c JOIN users u ON u.id = c.user_id WHERE c.user_id = ?",
+                (user_id,),
+            ).fetchone()
+        if retired_secret:
+            self.retired_subsonic.add(user_id, retired_secret)
+        self.retired_subsonic.remove(user_id, current_password)
+        return self._public_subsonic_credential(row)
+
     def authenticate_subsonic(
         self,
         username: str,
@@ -398,7 +605,7 @@ class AuthService:
         token: str | None = None,
         salt: str | None = None,
     ) -> dict[str, Any] | None:
-        """Check Subsonic `t`+`s` or `p` (plain or `enc:<hex>`) against the dedicated client password only."""
+        """Check Subsonic `t`+`s` or `p` (plain or `enc:<hex>`) against the stored client password."""
         with self.db.read() as conn:
             row = conn.execute(
                 "SELECT u.*, c.subsonic_password FROM users u JOIN subsonic_credentials c ON c.user_id = u.id "
@@ -407,20 +614,30 @@ class AuthService:
             ).fetchone()
         # Unknown users go through the same comparison with a throwaway secret.
         secret = row["subsonic_password"] if row else _new_subsonic_password()
-        if token and salt:
-            expected = hashlib.md5((secret + salt).encode("utf-8"), usedforsecurity=False).hexdigest()
-            supplied = token.strip().lower()
-        elif password:
-            expected, supplied = secret, password
-            if password.startswith("enc:"):
-                try:
-                    supplied = bytes.fromhex(password[4:]).decode("utf-8")
-                except ValueError:
-                    return None
-        else:
-            return None
-        matches = hmac.compare_digest(expected.encode("utf-8"), supplied.encode("utf-8", "replace"))
+        matches = _matches_subsonic_secret(secret, password=password, token=token, salt=salt)
         return _public_user(row) if (matches and row and row["is_active"]) else None
+
+    def matches_retired_subsonic_password(
+        self,
+        username: str,
+        *,
+        password: str | None = None,
+        token: str | None = None,
+        salt: str | None = None,
+    ) -> bool:
+        """Return True iff the supplied credential matches one of the active user's recently retired secrets."""
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT id, is_active FROM users WHERE username = ?",
+                ((username or "").strip(),),
+            ).fetchone()
+        if not row or not row["is_active"]:
+            return False
+        matched = False
+        for retired in self.retired_subsonic.get(row["id"]):
+            if _matches_subsonic_secret(retired, password=password, token=token, salt=salt):
+                matched = True
+        return matched
 
     # ---- Read-only API tokens (at_ro_) -----------------------------------
 

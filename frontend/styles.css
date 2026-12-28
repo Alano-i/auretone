@@ -900,7 +900,22 @@ input[type="range"] { accent-color: var(--accent); cursor: pointer; }
 .client-access .info-row dt { width: 76px; }
 .client-access .info-row dd { flex: 1; min-width: 0; margin: 0; text-align: left; overflow-wrap: anywhere; user-select: all; -webkit-user-select: all; }
 .client-access .secret { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+.client-access .sync-badge { font-family: inherit; font-weight: 560; color: var(--text); user-select: text; -webkit-user-select: text; }
+.client-sync-box { display: flex; flex-direction: column; gap: 8px; padding-top: 4px; }
+.client-sync-switch { color: var(--text); font-weight: 560; font-size: 13.5px; }
+.client-sync-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+.client-sync-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.client-sync-box > .btn { align-self: flex-start; }
 .client-access .form-msg:empty { display: none; }
+.client-sync-panel .form-msg { min-height: 0; }
 .client-access > .btn { align-self: flex-start; }
 .switch { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-muted); cursor: pointer; }
 .switch input {
@@ -986,4 +1001,8 @@ input[type="range"] { accent-color: var(--accent); cursor: pointer; }
   .catalog-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .acc-card { grid-template-columns: 40px minmax(0, 1fr); }
   .acc-moves, .acc-actions { grid-column: 1 / -1; }
+  .modal-backdrop { padding: 12px; }
+  .modal-card { padding: 18px; }
+  .client-access .info-row { flex-wrap: wrap; row-gap: 6px; }
+  .client-access .info-row dt { width: 76px; white-space: nowrap; }
 }

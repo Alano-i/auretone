@@ -231,7 +231,26 @@
             <button class="btn btn-sm" id="subPassCopy" type="button" aria-label="复制专用口令">复制</button>
           </div>
         </dl>
-        <p class="field-hint">在 Arpeggi 中添加 Subsonic / OpenSubsonic 服务器，依次填入以上三项即可。专用口令只用于客户端，与网页登录密码相互独立。</p>
+        <div class="client-sync-box">
+          <label class="switch client-sync-switch" for="subSyncToggle">
+            <input type="checkbox" id="subSyncToggle" role="switch" aria-describedby="subSyncCost" />
+            <span>与网页登录密码保持一致</span>
+          </label>
+          <p class="field-hint" id="subSyncCost">开启后网页密码会以可还原的形式保存在服务器上，请不要与其他网站共用密码。</p>
+          <form id="subSyncForm" class="client-sync-panel hidden" autocomplete="off">
+            <label class="field">
+              <span>请输入当前网页登录密码以开启同步</span>
+              <input type="password" id="subSyncPass" autocomplete="current-password" placeholder="输入当前网页密码" aria-describedby="subSyncMsg" required />
+            </label>
+            <div class="form-msg" id="subSyncMsg" role="alert"></div>
+            <div class="client-sync-actions">
+              <button class="btn btn-sm" id="subSyncCancel" type="button">取消</button>
+              <button class="btn btn-sm btn-primary" id="subSyncConfirm" type="submit">确认开启</button>
+            </div>
+          </form>
+          <button class="btn btn-sm btn-danger-ghost hidden" id="subDisableConfirm" type="button">确认关闭同步？旧口令将立即失效</button>
+        </div>
+        <p class="field-hint" id="subHint">在 Arpeggi 等 Subsonic / OpenSubsonic 客户端中依次填入以上三项即可接入。默认使用独立专用口令，与网页登录密码互不相通。</p>
         <div class="form-msg" id="subMsg" role="alert"></div>
         <button class="btn btn-sm btn-danger-ghost" id="subReset" type="button">重新生成口令</button>
       </section>

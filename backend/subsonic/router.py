@@ -17,6 +17,7 @@ from backend.apple.amp_client import AmpHttpError
 from backend.pipeline.filters import clean_one_line, normalize_artist_token, normalize_title
 from backend.pipeline.lyrics import parse_lrc, read_track_lyrics, resolve_music_file
 from backend.pipeline.ondemand import OnDemandError
+from backend.ratelimit import client_ip, format_wait_zh
 from backend.streaming import file_response, is_continuation, transcode_response
 from backend.subsonic.library import ALBUM_LIMIT, CATALOG_SEARCH_LIMIT, SONG_ID_RE, Album
 from backend.subsonic.protocol import (
@@ -99,7 +100,7 @@ class SubsonicApi:
             if name == "getOpenSubsonicExtensions":  # public by specification
                 extensions = [{"name": n, "versions": v} for n, v in EXTENSIONS.items()]
                 return render(params, {"openSubsonicExtensions": extensions})
-            user = await run_in_threadpool(self.authenticate, params)
+            user = await run_in_threadpool(self.authenticate, params, client_ip(request))
             if name in ("stream", "download"):
                 return await self.stream(name, params, user, request)
             handler = self.handlers.get(name)
@@ -121,18 +122,29 @@ class SubsonicApi:
             error = SubsonicError(ERR_GENERIC, "服务器内部错误")
         return render(params, error=error)
 
-    def authenticate(self, params: Params) -> User:
+    def authenticate(self, params: Params, ip: str = "unknown") -> User:
         if params.has("apiKey"):
-            raise SubsonicError(ERR_AUTH_UNSUPPORTED, "不支持 API Key 认证，请使用客户端专用口令")
+            raise SubsonicError(ERR_AUTH_UNSUPPORTED, "不支持 API Key 认证，请使用客户端口令")
         username = params.require("u")
         password, token, salt = params.get("p"), params.get("t"), params.get("s")
         if not password and not (token and salt):
             raise SubsonicError(ERR_MISSING_PARAM, "缺少认证参数：t 与 s，或 p")
+        wait = self.rt.rate_limiter.check("subsonic", ip, username)
+        if wait:
+            raise SubsonicError(ERR_GENERIC, f"认证失败次数过多，请 {format_wait_zh(wait)}后再试")
         user = self.rt.auth.authenticate_subsonic(username, password=password, token=token, salt=salt)
         if not user:
+            # Stale players retrying a recently replaced password still get error 40, but do not trip the
+            # rate limiter so updated devices sharing the same Docker bridge / proxy IP keep working.
+            if not self.rt.auth.matches_retired_subsonic_password(
+                username, password=password, token=token, salt=salt
+            ):
+                self.rt.rate_limiter.record_failure("subsonic", ip, username)
             raise SubsonicError(
-                ERR_BAD_CREDENTIALS, "Wrong username or password：请使用 Auretone 账号弹窗中的客户端专用口令，而非网页登录密码"
+                ERR_BAD_CREDENTIALS,
+                "Wrong username or password：请检查 Auretone 账号弹窗中的客户端口令（默认使用专用口令；开启同步后与网页登录密码相同）",
             )
+        # Do not clear the Subsonic failure window on success (sliding window expiry only).
         return user
 
     # ---- system -----------------------------------------------------------

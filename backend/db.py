@@ -131,11 +131,13 @@ CREATE TABLE IF NOT EXISTS user_play_history (
 );
 CREATE INDEX IF NOT EXISTS idx_history_user_time ON user_play_history(user_id, played_at DESC);
 
--- Dedicated client password: Subsonic token auth needs the server to know the plaintext, so the web password
--- (scrypt only) is never accepted there and never stored here.
+-- Client password: Subsonic token auth needs the server to know the plaintext.
+-- By default a dedicated random password is used (sync_web_password = 0); a user may opt in to
+-- sync_web_password = 1 so their web password is stored here and kept in sync on password changes.
 CREATE TABLE IF NOT EXISTS subsonic_credentials (
     user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     subsonic_password TEXT NOT NULL,
+    sync_web_password INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -289,6 +291,9 @@ class Database:
             item_columns = {r["name"] for r in conn.execute("PRAGMA table_info(subscription_items)").fetchall()}
             if "genre" not in item_columns:
                 conn.execute("ALTER TABLE subscription_items ADD COLUMN genre TEXT NOT NULL DEFAULT ''")
+            subsonic_columns = {r["name"] for r in conn.execute("PRAGMA table_info(subsonic_credentials)").fetchall()}
+            if "sync_web_password" not in subsonic_columns:
+                conn.execute("ALTER TABLE subsonic_credentials ADD COLUMN sync_web_password INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:

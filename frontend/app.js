@@ -51,7 +51,8 @@ async function apiFetch(url, opts = {}) {
   let data = {};
   try { data = await resp.json(); } catch (_) { data = {}; }
   if (!resp.ok || data.ok === false) {
-    if (resp.status === 401 && !url.startsWith("/api/auth/")) {
+    const errCode = data.error && data.error.code;
+    if (resp.status === 401 && !url.startsWith("/api/auth/") && errCode !== "invalid_credentials") {
       showAuthGate(false);
     }
     const msg = (data.error && data.error.message) || data.detail || data.message || `HTTP ${resp.status}`;
@@ -2627,7 +2628,14 @@ async function renderSettings(root) {
 // ---------------------------------------------------------------------------
 
 let subsonicPassword = "";
+let subsonicSynced = false;
 let subsonicResetTimer = null;
+let subsonicDisableTimer = null;
+
+const SUBSONIC_HINT_DEDICATED =
+  "在 Arpeggi 等 Subsonic / OpenSubsonic 客户端中依次填入以上三项即可接入。默认使用独立专用口令，与网页登录密码互不相通。";
+const SUBSONIC_HINT_SYNCED =
+  "在 Arpeggi 等 Subsonic / OpenSubsonic 客户端中填入服务器地址、用户名与网页登录密码即可接入。修改网页密码时，客户端口令会自动同步更新。";
 
 function renderSubsonicPassword(visible) {
   $("subPass").textContent = visible ? subsonicPassword : "•".repeat(subsonicPassword.length);
@@ -2641,25 +2649,89 @@ function disarmSubsonicReset() {
   $("subReset").textContent = "重新生成口令";
 }
 
+function disarmSubsonicDisable() {
+  clearTimeout(subsonicDisableTimer);
+  subsonicDisableTimer = null;
+  $("subDisableConfirm").classList.add("hidden");
+}
+
+function hideSubsonicSyncForm() {
+  $("subSyncForm").classList.add("hidden");
+  $("subSyncPass").value = "";
+  $("subSyncMsg").textContent = "";
+  $("subSyncConfirm").disabled = false;
+}
+
+function renderSubsonicState({ revealPassword = false } = {}) {
+  $("subSyncToggle").checked = subsonicSynced;
+  if (subsonicSynced) {
+    $("subPass").textContent = "与网页登录密码相同";
+    $("subPass").classList.remove("secret");
+    $("subPass").classList.add("sync-badge");
+    $("subPassToggle").classList.add("hidden");
+    $("subPassCopy").classList.add("hidden");
+    $("subReset").classList.add("hidden");
+    $("subHint").textContent = SUBSONIC_HINT_SYNCED;
+    disarmSubsonicReset();
+    hideSubsonicSyncForm();
+  } else {
+    $("subPass").classList.add("secret");
+    $("subPass").classList.remove("sync-badge");
+    $("subPassToggle").classList.remove("hidden");
+    $("subPassCopy").classList.remove("hidden");
+    $("subReset").classList.remove("hidden");
+    $("subHint").textContent = SUBSONIC_HINT_DEDICATED;
+    disarmSubsonicDisable();
+    renderSubsonicPassword(revealPassword);
+  }
+}
+
+function applySubsonicCredential(credential, { revealPassword = false } = {}) {
+  $("subUser").textContent = credential.username;
+  subsonicSynced = Boolean(credential.sync_web_password);
+  subsonicPassword = subsonicSynced ? "" : (credential.password || "");
+  renderSubsonicState({ revealPassword });
+}
+
 async function loadSubsonicCredential({ reset = false } = {}) {
   $("subServer").textContent = window.location.origin;
   $("subMsg").textContent = "";
   try {
     const { credential } = await apiFetch(`/api/me/subsonic${reset ? "/reset" : ""}`, { method: reset ? "POST" : "GET" });
-    $("subUser").textContent = credential.username;
-    subsonicPassword = credential.password;
-    renderSubsonicPassword(reset);
+    applySubsonicCredential(credential, { revealPassword: reset });
     if (reset) toast("已生成新口令，请在客户端里更新", "ok");
   } catch (err) {
     $("subMsg").textContent = err.message;
   }
 }
 
+async function disableSubsonicSync() {
+  $("subMsg").textContent = "";
+  $("subSyncToggle").disabled = true;
+  try {
+    const { credential } = await apiFetch("/api/me/subsonic", {
+      method: "PATCH",
+      body: { sync_web_password: false },
+    });
+    applySubsonicCredential(credential, { revealPassword: true });
+    toast("已关闭同步并生成新的独立口令，请在客户端里更新", "ok");
+  } catch (err) {
+    $("subMsg").textContent = err.message;
+    renderSubsonicState();
+  } finally {
+    $("subSyncToggle").disabled = false;
+  }
+}
+
 function closeAccountModal() {
   $("accountModal").classList.add("hidden");
   subsonicPassword = "";
-  renderSubsonicPassword(false);
+  subsonicSynced = false;
+  hideSubsonicSyncForm();
   disarmSubsonicReset();
+  disarmSubsonicDisable();
+  renderSubsonicPassword(false);
+  $("subMsg").textContent = "";
 }
 
 function bindSubsonicPanel() {
@@ -2680,6 +2752,68 @@ function bindSubsonicPanel() {
     }
     $("subReset").textContent = "确认重新生成？旧口令将立即失效";
     subsonicResetTimer = setTimeout(disarmSubsonicReset, 5000);
+  });
+  $("subSyncToggle").addEventListener("change", () => {
+    $("subMsg").textContent = "";
+    $("subSyncMsg").textContent = "";
+    if (!subsonicSynced) {
+      if ($("subSyncToggle").checked) {
+        $("subSyncForm").classList.remove("hidden");
+        $("subSyncPass").value = "";
+        $("subSyncPass").focus();
+      } else {
+        hideSubsonicSyncForm();
+      }
+      return;
+    }
+    // Turning off sync requires a second click (either on the confirm button or the switch again).
+    if (subsonicDisableTimer) {
+      disarmSubsonicDisable();
+      disableSubsonicSync();
+      return;
+    }
+    $("subSyncToggle").checked = true;
+    $("subDisableConfirm").classList.remove("hidden");
+    subsonicDisableTimer = setTimeout(disarmSubsonicDisable, 8000);
+  });
+  $("subDisableConfirm").addEventListener("click", () => {
+    disarmSubsonicDisable();
+    disableSubsonicSync();
+  });
+  $("subSyncCancel").addEventListener("click", () => {
+    hideSubsonicSyncForm();
+    $("subSyncToggle").checked = false;
+    $("subMsg").textContent = "";
+    $("subSyncToggle").focus();
+  });
+  $("subSyncForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("subMsg").textContent = "";
+    $("subSyncMsg").textContent = "";
+    const pass = $("subSyncPass").value;
+    if (!pass) {
+      $("subSyncMsg").textContent = "请输入当前网页登录密码";
+      $("subSyncPass").focus();
+      return;
+    }
+    $("subSyncConfirm").disabled = true;
+    $("subSyncToggle").disabled = true;
+    try {
+      const { credential } = await apiFetch("/api/me/subsonic", {
+        method: "PATCH",
+        body: { sync_web_password: true, current_password: pass },
+      });
+      hideSubsonicSyncForm();
+      applySubsonicCredential(credential);
+      toast("已开启同步：客户端现在可使用网页登录密码", "ok");
+    } catch (err) {
+      $("subSyncMsg").textContent = err.message;
+      $("subSyncPass").focus();
+      $("subSyncPass").select();
+    } finally {
+      $("subSyncConfirm").disabled = false;
+      $("subSyncToggle").disabled = false;
+    }
   });
 }
 
@@ -2756,6 +2890,7 @@ function bindGlobalEvents() {
     const msg = $("meMsg");
     msg.textContent = "";
     msg.className = "form-msg";
+    const passwordChanged = Boolean($("meNewPass").value);
     try {
       const res = await apiFetch("/api/auth/me", {
         method: "PATCH",
@@ -2770,10 +2905,18 @@ function bindGlobalEvents() {
       $("subUser").textContent = res.user.username;
       $("userDisplayName").textContent = res.user.display_name || res.user.username;
       $("userAvatar").textContent = (res.user.display_name || res.user.username).slice(0, 1).toUpperCase();
-      msg.textContent = "账号信息已更新";
-      msg.className = "form-msg ok";
-      toast("用户名/密码更新成功", "ok");
-      setTimeout(closeAccountModal, 600);
+      if (passwordChanged && subsonicSynced) {
+        $("meCurrentPass").value = "";
+        $("meNewPass").value = "";
+        msg.textContent = "密码已更新，客户端口令已同步变更，请到播放器里也换成新密码";
+        msg.className = "form-msg ok";
+        toast("密码已更新，请到播放器里也换成新密码", "warn");
+      } else {
+        msg.textContent = "账号信息已更新";
+        msg.className = "form-msg ok";
+        toast("用户名/密码更新成功", "ok");
+        setTimeout(closeAccountModal, 600);
+      }
     } catch (err) {
       msg.textContent = err.message;
     }
