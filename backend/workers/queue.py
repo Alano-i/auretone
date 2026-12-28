@@ -20,7 +20,13 @@ from backend.apple.hiro_runner import HiroDownloadResult, HiroError, HiroRunner
 from backend.config import AuretoneConfig
 from backend.db import Database
 from backend.pipeline.audio import atomic_install_track, prepare_cover_bytes, transcode_or_remux, write_tags_and_cover
-from backend.pipeline.filters import build_target_relpath, clean_one_line, normalize_artist_token, normalize_title
+from backend.pipeline.filters import (
+    build_target_relpath,
+    clean_one_line,
+    normalize_artist_token,
+    normalize_title,
+    track_version_flags,
+)
 from backend.pipeline.matcher import match_library_tracks
 from backend.pipeline.scanner import LibraryScanner
 
@@ -286,9 +292,10 @@ class JobQueueWorker:
     def find_existing_track(self, item: dict[str, Any]) -> dict[str, Any] | None:
         isrc = clean_one_line(item.get("isrc"), 32).upper()
         apple_id = clean_one_line(item.get("apple_song_id") or item.get("track_id"), 32)
-        title_norm = normalize_title(item.get("title"))
+        title_raw = str(item.get("title") or "")
+        album_raw = clean_one_line(item.get("album"), 300)
+        title_norm = normalize_title(title_raw)
         aa_norm = normalize_artist_token(item.get("album_artist") or item.get("artist"))
-        album = clean_one_line(item.get("album"), 300)
         with self.db.read() as conn:
             if isrc:
                 row = conn.execute("SELECT id, title, file_path, quality_tier FROM tracks WHERE UPPER(isrc) = ? LIMIT 1", (isrc,)).fetchone()
@@ -299,44 +306,56 @@ class JobQueueWorker:
                 if row:
                     return dict(row)
             if title_norm and aa_norm:
-                if album:
-                    row = conn.execute(
-                        "SELECT id, title, file_path, quality_tier FROM tracks "
-                        "WHERE title_norm = ? AND album_artist_norm = ? AND album = ? LIMIT 1",
-                        (title_norm, aa_norm, album),
-                    ).fetchone()
-                    if row:
-                        return dict(row)
-                row = conn.execute(
-                    "SELECT id, title, file_path, quality_tier FROM tracks "
-                    "WHERE title_norm = ? AND album_artist_norm = ? LIMIT 1",
+                want_flags = track_version_flags(title_raw, album_raw)
+                if album_raw:
+                    rows = conn.execute(
+                        "SELECT id, title, album, file_path, quality_tier FROM tracks "
+                        "WHERE title_norm = ? AND album_artist_norm = ? AND album = ?",
+                        (title_norm, aa_norm, album_raw),
+                    ).fetchall()
+                    for row in rows:
+                        if track_version_flags(row["title"], row["album"]) == want_flags:
+                            return {k: row[k] for k in ("id", "title", "file_path", "quality_tier")}
+                rows = conn.execute(
+                    "SELECT id, title, album, file_path, quality_tier FROM tracks "
+                    "WHERE title_norm = ? AND album_artist_norm = ?",
                     (title_norm, aa_norm),
-                ).fetchone()
-                if row:
-                    return dict(row)
+                ).fetchall()
+                for row in rows:
+                    if track_version_flags(row["title"], row["album"]) == want_flags:
+                        return {k: row[k] for k in ("id", "title", "file_path", "quality_tier")}
         return None
 
     def library_matcher(self) -> Callable[[dict[str, Any]], bool]:
         """Bulk equivalent of ``find_existing_track(item) is not None`` over one snapshot of the tracks table."""
         isrcs: set[str] = set()
         apple_ids: set[str] = set()
-        songs: set[tuple[str, str]] = set()
+        songs: set[tuple[str, str, tuple[bool, bool, bool, bool]]] = set()
         with self.db.read() as conn:
-            for r in conn.execute("SELECT UPPER(isrc) AS isrc, apple_song_id, title_norm, album_artist_norm FROM tracks"):
-                isrcs.add(r["isrc"])
-                apple_ids.add(r["apple_song_id"])
-                songs.add((r["title_norm"], r["album_artist_norm"]))
+            for r in conn.execute(
+                "SELECT UPPER(isrc) AS isrc, apple_song_id, title, album, title_norm, album_artist_norm FROM tracks"
+            ):
+                if r["isrc"]:
+                    isrcs.add(r["isrc"])
+                if r["apple_song_id"]:
+                    apple_ids.add(r["apple_song_id"])
+                if r["title_norm"] and r["album_artist_norm"]:
+                    songs.add((r["title_norm"], r["album_artist_norm"], track_version_flags(r["title"], r["album"])))
 
         def matches(item: dict[str, Any]) -> bool:
             isrc = clean_one_line(item.get("isrc"), 32).upper()
             apple_id = clean_one_line(item.get("apple_song_id") or item.get("track_id"), 32)
-            title = normalize_title(item.get("title"))
+            if isrc and isrc in isrcs:
+                return True
+            if apple_id and apple_id in apple_ids:
+                return True
+            title_raw = str(item.get("title") or "")
+            album_raw = clean_one_line(item.get("album"), 300)
+            title = normalize_title(title_raw)
             artist = normalize_artist_token(item.get("album_artist") or item.get("artist"))
-            return bool(
-                (isrc and isrc in isrcs)
-                or (apple_id and apple_id in apple_ids)
-                or (title and artist and (title, artist) in songs)
-            )
+            if not (title and artist):
+                return False
+            return (title, artist, track_version_flags(title_raw, album_raw)) in songs
 
         return matches
 
@@ -439,18 +458,10 @@ class JobQueueWorker:
             conn.execute("UPDATE jobs SET status = 'running', started_at = ?, updated_at = ? WHERE id = ?", (now, now, job_id))
         return True
 
-    def enqueue_batch(
-        self,
-        items: list[dict[str, Any]],
-        *,
-        user_id: str = "",
-        priority: int = 100,
-        exists_fn: Callable[[dict[str, Any]], bool] | None = None,
-    ) -> dict[str, Any]:
+    def enqueue_batch(self, items: list[dict[str, Any]], *, user_id: str = "", priority: int = 100) -> dict[str, Any]:
         now = int(time.time())
         queued_ids: list[str] = []
         skipped = 0
-        has_existing = exists_fn if exists_fn is not None else (lambda item: self.find_existing_track(item) is not None)
         with self.db.write() as conn:
             active: set[tuple[str, str]] = set()
             automatic: dict[tuple[str, str], str] = {}  # songs waiting in jobs nobody asked for explicitly
@@ -469,7 +480,7 @@ class JobQueueWorker:
                 # An upgrade is only a repeat of the same upgrade: the song it replaces is in the library anyway.
                 upgrade = bool(raw.get("replace_track_id"))
                 repeated = active.intersection(k for k in keys if k[0] == "replace" or not upgrade)
-                if repeated or (not upgrade and has_existing(raw)):
+                if repeated or (not upgrade and self.find_existing_track(raw)):
                     waiting = next((automatic[k] for k in keys if k in automatic), None)
                     if waiting and not upgrade and raw.get("source") not in AUTOMATIC_SOURCES:  # now it is asked for
                         conn.execute(

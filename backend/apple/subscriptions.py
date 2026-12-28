@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable
+from typing import Any
 
 from backend.apple.account_pool import AccountPool
 from backend.apple.amp_client import AmpCatalogClient, parse_apple_music_url
@@ -19,9 +19,6 @@ from backend.pipeline.filters import (
     FILTER_CATEGORIES,
     classify_filter_categories,
     clean_one_line,
-    is_live,
-    is_remix,
-    normalize_artist_token,
     normalize_title,
     ordered_filter_categories,
 )
@@ -181,61 +178,6 @@ class SubscriptionService:
         sf = normalize_storefront(preferred)
         return sf or self.pool.default_storefront()
 
-    def _build_library_matcher(self) -> Callable[[dict[str, Any]], bool]:
-        """Match subscription items against local /music without collapsing distinct ISRCs or live vs studio."""
-        by_isrc: set[str] = set()
-        by_apple_id: set[str] = set()
-        by_title_artist: dict[tuple[str, str], list[dict[str, str]]] = {}
-        with self.db.read() as conn:
-            for r in conn.execute(
-                "SELECT UPPER(isrc) AS isrc, apple_song_id, title, title_norm, album, album_artist_norm FROM tracks"
-            ):
-                isrc = str(r["isrc"] or "").strip().upper()
-                aid = str(r["apple_song_id"] or "").strip()
-                if isrc:
-                    by_isrc.add(isrc)
-                if aid:
-                    by_apple_id.add(aid)
-                tn = str(r["title_norm"] or "")
-                aan = str(r["album_artist_norm"] or "")
-                if tn and aan:
-                    by_title_artist.setdefault((tn, aan), []).append(
-                        {
-                            "isrc": isrc,
-                            "title": str(r["title"] or ""),
-                            "album": str(r["album"] or ""),
-                        }
-                    )
-
-        def matches(item: dict[str, Any]) -> bool:
-            isrc = clean_one_line(item.get("isrc"), 32).upper()
-            apple_id = clean_one_line(item.get("apple_song_id"), 32)
-            if isrc and isrc in by_isrc:
-                return True
-            if apple_id and apple_id in by_apple_id:
-                return True
-            tn = normalize_title(item.get("title"))
-            aan = normalize_artist_token(item.get("album_artist") or item.get("artist"))
-            if not (tn and aan):
-                return False
-            cands = by_title_artist.get((tn, aan))
-            if not cands:
-                return False
-            item_title = str(item.get("title") or "")
-            item_album = str(item.get("album") or "")
-            item_live = is_live(item_title) or is_live(item_album)
-            item_remix = is_remix(item_title) or is_remix(item_album)
-            for c in cands:
-                if isrc and c["isrc"] and isrc != c["isrc"]:
-                    continue
-                c_live = is_live(c["title"]) or is_live(c["album"])
-                c_remix = is_remix(c["title"]) or is_remix(c["album"])
-                if item_live == c_live and item_remix == c_remix:
-                    return True
-            return False
-
-        return matches
-
     def _prune_and_reconcile(self, artist_id: str | None = None) -> int:
         """Bidirectionally re-evaluate all subscription item states, filter categories, and recording dedup.
 
@@ -263,8 +205,8 @@ class SubscriptionService:
         for r in item_rows:
             items_by_artist.setdefault(str(r["artist_id"]), []).append(r)
 
-        in_library = self._build_library_matcher()
-        updates: list[tuple[str, str, int, str, str]] = []
+        in_library = self.queue.library_matcher()
+        updates: list[tuple[str, str, int, str, str, str]] = []
 
         for aid, rows in items_by_artist.items():
             sub_name, rules = sub_map.get(aid, ("", dict(DEFAULT_FILTER_RULES)))
@@ -366,20 +308,20 @@ class SubscriptionService:
                         or new_dup != int(r["is_duplicate"] or 0)
                         or new_dup_of != str(r["duplicate_of"] or "")
                     ):
-                        updates.append((new_state, e["cats_json"], new_dup, new_dup_of, e["ref_id"]))
+                        updates.append((new_state, e["cats_json"], new_dup, new_dup_of, aid, e["ref_id"]))
 
         if not updates:
             return 0
         now = int(time.time())
         with self.db.write() as conn:
-            for new_state, cats_json, new_dup, new_dup_of, ref_id in updates:
+            for new_state, cats_json, new_dup, new_dup_of, upd_aid, ref_id in updates:
                 conn.execute(
                     """
                     UPDATE subscription_items
                     SET state = ?, filter_categories_json = ?, is_duplicate = ?, duplicate_of = ?, updated_at = ?
-                    WHERE ref_id = ?
+                    WHERE artist_id = ? AND ref_id = ?
                     """,
-                    (new_state, cats_json, new_dup, new_dup_of, now, ref_id),
+                    (new_state, cats_json, new_dup, new_dup_of, now, upd_aid, ref_id),
                 )
         return len(updates)
 
@@ -608,7 +550,13 @@ class SubscriptionService:
                     502,
                 ) from exc
 
-            if all_albums and not fetched:
+            if not all_albums:
+                raise SubscriptionError(
+                    "storefront_sync_failed",
+                    f"区服 {new_eff_sf} 没有这位歌手的专辑，已保留原有列表",
+                    400,
+                )
+            if not fetched:
                 raise SubscriptionError(
                     "storefront_sync_failed",
                     f"区服 {new_eff_sf} 专辑曲目全部读取失败，已保留原有列表",
@@ -617,10 +565,15 @@ class SubscriptionService:
 
             sub_name = str(row["name"] or "")
             with self.db.write() as conn:
-                # Re-check existence inside write lock
-                cur = conn.execute("SELECT artist_id FROM subscriptions WHERE artist_id = ?", (aid,)).fetchone()
+                # Re-check existence and storefront inside write lock
+                cur = conn.execute(
+                    "SELECT artist_id, preferred_storefront FROM subscriptions WHERE artist_id = ?",
+                    (aid,),
+                ).fetchone()
                 if not cur:
                     raise SubscriptionError("not_found", "未找到该歌手订阅", 404)
+                if str(cur["preferred_storefront"] or "") != old_sf_pref:
+                    raise SubscriptionError("storefront_conflict", "订阅区服已被其他操作修改，请刷新后重试", 409)
 
                 # Snapshot manual overrides before clearing old pending/skipped rows
                 old_items = conn.execute(
@@ -829,7 +782,8 @@ class SubscriptionService:
             raise SubscriptionError("not_found", "未找到该歌手订阅", 404)
 
         name = str(sub["name"] or "")
-        sf = self._effective_storefront(str(sub["preferred_storefront"] or ""))
+        old_sf_pref = str(sub["preferred_storefront"] or "")
+        sf = self._effective_storefront(old_sf_pref)
         lang = self._effective_lang()
         cat_ver = int(sub["catalog_version"] or 0) if "catalog_version" in sub.keys() else 0
 
@@ -852,6 +806,16 @@ class SubscriptionService:
         now = int(time.time())
         added = 0
         with self.db.write() as conn:
+            fresh_sub = conn.execute("SELECT * FROM subscriptions WHERE artist_id = ?", (aid,)).fetchone()
+            if not fresh_sub:
+                return {"artist_id": aid, "aborted": True, "reason": "unsubscribed", "new_tracks": 0}
+            if str(fresh_sub["preferred_storefront"] or "") != old_sf_pref:
+                summary = self._format_subscription(conn, fresh_sub)
+                summary["aborted"] = True
+                summary["reason"] = "storefront_changed"
+                summary["new_tracks"] = 0
+                return summary
+
             existing_rows = conn.execute(
                 "SELECT ref_id, album_id, manual_override FROM subscription_items WHERE artist_id = ?",
                 (aid,),
@@ -910,7 +874,7 @@ class SubscriptionService:
                                 view_url = COALESCE(NULLIF(view_url, ''), ?),
                                 filter_categories_json = ?,
                                 updated_at = ?
-                            WHERE ref_id = ?
+                            WHERE artist_id = ? AND ref_id = ?
                             """,
                             (
                                 is_single,
@@ -924,6 +888,7 @@ class SubscriptionService:
                                 view_url,
                                 json.dumps(cats, ensure_ascii=False),
                                 now,
+                                aid,
                                 ref_id,
                             ),
                         )
@@ -1045,8 +1010,8 @@ class SubscriptionService:
             if dup_refs:
                 placeholders = ",".join("?" for _ in dup_refs)
                 for dr in conn.execute(
-                    f"SELECT ref_id, album FROM subscription_items WHERE ref_id IN ({placeholders})",
-                    list(dup_refs),
+                    f"SELECT ref_id, album FROM subscription_items WHERE artist_id = ? AND ref_id IN ({placeholders})",
+                    [aid, *dup_refs],
                 ).fetchall():
                     dup_album_map[str(dr["ref_id"])] = str(dr["album"] or "")
 
@@ -1115,9 +1080,10 @@ class SubscriptionService:
             return {"queued": 0, "skipped": 0, "job_ids": []}
 
         payloads: list[dict[str, Any]] = []
-        refs: list[str] = []
+        refs: list[tuple[str, str]] = []
         for r in rows:
             ref = str(r["ref_id"])
+            row_aid = str(r["artist_id"])
             sf = ""
             parts = ref.split(":")
             if len(parts) == 3 and parts[0] == "am":
@@ -1150,15 +1116,15 @@ class SubscriptionService:
                     "storefront": sf,
                 }
             )
-            refs.append(ref)
+            refs.append((row_aid, ref))
 
-        res = self.queue.enqueue_batch(payloads, user_id=user_id, exists_fn=self._build_library_matcher())
+        res = self.queue.enqueue_batch(payloads, user_id=user_id)
         now = int(time.time())
         with self.db.write() as conn:
-            for ref in refs:
+            for row_aid, ref in refs:
                 conn.execute(
-                    "UPDATE subscription_items SET state = 'queued', updated_at = ? WHERE ref_id = ?",
-                    (now, ref),
+                    "UPDATE subscription_items SET state = 'queued', updated_at = ? WHERE artist_id = ? AND ref_id = ?",
+                    (now, row_aid, ref),
                 )
         self._prune_and_reconcile(aid)
         return res

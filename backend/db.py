@@ -180,7 +180,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
 );
 
 CREATE TABLE IF NOT EXISTS subscription_items (
-    ref_id TEXT PRIMARY KEY,
+    ref_id TEXT NOT NULL,
     artist_id TEXT NOT NULL REFERENCES subscriptions(artist_id) ON DELETE CASCADE,
     apple_song_id TEXT NOT NULL DEFAULT '',
     isrc TEXT NOT NULL DEFAULT '',
@@ -204,7 +204,8 @@ CREATE TABLE IF NOT EXISTS subscription_items (
     view_url TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL DEFAULT 'pending',
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (artist_id, ref_id)
 );
 CREATE INDEX IF NOT EXISTS idx_sub_items_artist_state ON subscription_items(artist_id, state);
 
@@ -323,6 +324,91 @@ class Database:
             subsonic_columns = {r["name"] for r in conn.execute("PRAGMA table_info(subsonic_credentials)").fetchall()}
             if "sync_web_password" not in subsonic_columns:
                 conn.execute("ALTER TABLE subsonic_credentials ADD COLUMN sync_web_password INTEGER NOT NULL DEFAULT 0")
+        self._migrate_subscription_items_pk()
+
+    def _after_sub_items_copy_hook(self, _conn: sqlite3.Connection) -> None:
+        """Extension point for tests to verify transactional rollback during table rebuild."""
+        return None
+
+    def _migrate_subscription_items_pk(self) -> None:
+        """Atomically rebuild subscription_items to use PRIMARY KEY (artist_id, ref_id) if still on ref_id PK."""
+        with self._write_lock:
+            check = self.connect()
+            try:
+                pk_cols = [
+                    r["name"]
+                    for r in sorted(
+                        (r for r in check.execute("PRAGMA table_info(subscription_items)").fetchall() if r["pk"] > 0),
+                        key=lambda r: r["pk"],
+                    )
+                ]
+            finally:
+                check.close()
+            if pk_cols == ["artist_id", "ref_id"]:
+                return
+
+            tx = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
+            tx.row_factory = sqlite3.Row
+            try:
+                tx.execute("PRAGMA journal_mode = WAL")
+                tx.execute("PRAGMA busy_timeout = 10000")
+                tx.execute("PRAGMA foreign_keys = ON")
+                tx.execute("BEGIN IMMEDIATE")
+                old_count = int(tx.execute("SELECT COUNT(*) FROM subscription_items").fetchone()[0])
+                tx.execute("DROP TABLE IF EXISTS subscription_items_v2")
+                tx.execute(
+                    """
+                    CREATE TABLE subscription_items_v2 (
+                        ref_id TEXT NOT NULL,
+                        artist_id TEXT NOT NULL REFERENCES subscriptions(artist_id) ON DELETE CASCADE,
+                        apple_song_id TEXT NOT NULL DEFAULT '',
+                        isrc TEXT NOT NULL DEFAULT '',
+                        title TEXT NOT NULL,
+                        artist TEXT NOT NULL,
+                        album TEXT NOT NULL DEFAULT '',
+                        album_id TEXT NOT NULL DEFAULT '',
+                        genre TEXT NOT NULL DEFAULT '',
+                        release_date TEXT NOT NULL DEFAULT '',
+                        is_single INTEGER NOT NULL DEFAULT 0,
+                        is_compilation INTEGER NOT NULL DEFAULT 0,
+                        filter_categories_json TEXT NOT NULL DEFAULT '[]',
+                        manual_override TEXT NOT NULL DEFAULT '',
+                        is_duplicate INTEGER NOT NULL DEFAULT 0,
+                        duplicate_of TEXT NOT NULL DEFAULT '',
+                        duration_ms INTEGER NOT NULL DEFAULT 0,
+                        track_no INTEGER NOT NULL DEFAULT 0,
+                        disc_no INTEGER NOT NULL DEFAULT 1,
+                        audio_traits_json TEXT NOT NULL DEFAULT '[]',
+                        cover_url TEXT NOT NULL DEFAULT '',
+                        view_url TEXT NOT NULL DEFAULT '',
+                        state TEXT NOT NULL DEFAULT 'pending',
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (artist_id, ref_id)
+                    )
+                    """
+                )
+                cols = (
+                    "ref_id, artist_id, apple_song_id, isrc, title, artist, album, album_id, genre, release_date, "
+                    "is_single, is_compilation, filter_categories_json, manual_override, is_duplicate, duplicate_of, "
+                    "duration_ms, track_no, disc_no, audio_traits_json, cover_url, view_url, state, created_at, updated_at"
+                )
+                tx.execute(f"INSERT INTO subscription_items_v2 ({cols}) SELECT {cols} FROM subscription_items")
+                new_count = int(tx.execute("SELECT COUNT(*) FROM subscription_items_v2").fetchone()[0])
+                if new_count != old_count:
+                    raise RuntimeError(f"subscription_items migration count mismatch: {old_count} != {new_count}")
+                self._after_sub_items_copy_hook(tx)
+                tx.execute("DROP TABLE subscription_items")
+                tx.execute("ALTER TABLE subscription_items_v2 RENAME TO subscription_items")
+                tx.execute("CREATE INDEX IF NOT EXISTS idx_sub_items_artist_state ON subscription_items(artist_id, state)")
+                tx.execute("COMMIT")
+                self.generation += 1
+            except Exception:
+                if tx.in_transaction:
+                    tx.execute("ROLLBACK")
+                raise
+            finally:
+                tx.close()
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:

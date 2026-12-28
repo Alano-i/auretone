@@ -1444,6 +1444,11 @@ async function renderSubscriptions(root) {
           ? [{ album_id: alb.album_id, override: overrideVal }]
           : alb.tracks.map((t) => ({ ref_id: t.ref_id, override: overrideVal }));
 
+      const allowLabel = useWholeAlbumId ? "收录整张" : `收录这 ${alb.tracks.length} 首`;
+      const skipLabel = useWholeAlbumId ? "跳过整张" : `跳过这 ${alb.tracks.length} 首`;
+      const allowMsg = useWholeAlbumId ? `已收录整张《${alb.album}》` : `已收录《${alb.album}》的这 ${alb.tracks.length} 首`;
+      const skipMsg = useWholeAlbumId ? `已跳过整张《${alb.album}》` : `已跳过《${alb.album}》的这 ${alb.tracks.length} 首`;
+
       const head = document.createElement("div");
       head.className = "sub-album-head";
       head.innerHTML = `
@@ -1463,9 +1468,9 @@ async function renderSubscriptions(root) {
           </span>
         </button>
         <div class="sub-album-actions">
-          ${tab === "skipped" && !isDupGroup ? `<button class="btn btn-sm btn-primary" data-alb-allow type="button">收录整张</button>` : ""}
+          ${tab === "skipped" && !isDupGroup ? `<button class="btn btn-sm btn-primary" data-alb-allow type="button">${esc(allowLabel)}</button>` : ""}
           ${tab === "skipped" && !isDupGroup && hasManualSkip ? `<button class="btn btn-sm" data-alb-reset type="button">恢复默认</button>` : ""}
-          ${tab === "pending" ? `<button class="btn btn-sm" data-alb-skip type="button">跳过整张</button>` : ""}
+          ${tab === "pending" ? `<button class="btn btn-sm" data-alb-skip type="button">${esc(skipLabel)}</button>` : ""}
           ${tab === "pending" && hasManualAllow ? `<button class="btn btn-sm" data-alb-reset type="button">恢复默认</button>` : ""}
         </div>
       `;
@@ -1481,7 +1486,7 @@ async function renderSubscriptions(root) {
         allowBtn.addEventListener("click", (e) => {
           e.stopPropagation();
           allowBtn.disabled = true;
-          applyOverrides(sub.artist_id, albumTargetPayload("allow"), `已收录整张《${alb.album}》`);
+          applyOverrides(sub.artist_id, albumTargetPayload("allow"), allowMsg);
         });
       }
       const skipBtn = head.querySelector("[data-alb-skip]");
@@ -1489,7 +1494,7 @@ async function renderSubscriptions(root) {
         skipBtn.addEventListener("click", (e) => {
           e.stopPropagation();
           skipBtn.disabled = true;
-          applyOverrides(sub.artist_id, albumTargetPayload("skip"), `已跳过整张《${alb.album}》`);
+          applyOverrides(sub.artist_id, albumTargetPayload("skip"), skipMsg);
         });
       }
       const resetBtn = head.querySelector("[data-alb-reset]");

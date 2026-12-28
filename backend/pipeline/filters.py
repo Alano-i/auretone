@@ -215,6 +215,18 @@ def is_soundtrack(text: str) -> bool:
     return any(w in low for w in SOUNDTRACK_WORDS) or bool(OST_RE.search(low))
 
 
+def track_version_flags(title: str, album: str = "") -> tuple[bool, bool, bool, bool]:
+    """Version-type signature (live, instrumental, demo, remix) evaluated across title and album."""
+    t = str(title or "")
+    a = str(album or "")
+    return (
+        is_live(t) or is_live(a),
+        is_instrumental(t) or is_instrumental(a),
+        is_demo(t) or is_demo(a),
+        is_remix(t) or is_remix(a),
+    )
+
+
 def artist_matches(sub_name: str, track_artist: str) -> bool:
     target = normalize_artist_token(sub_name)
     if not target or target.isdigit():

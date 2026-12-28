@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import subprocess
+import sys
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1164,5 +1165,524 @@ def test_bigbang_e2e_catalog_filters_dedup_and_overrides(tmp_path: Path) -> None
             jobs = cli.get("/api/jobs").json()["items"]
             isrcs = [j["payload"]["isrc"] for j in jobs]
             assert len(isrcs) == len(set(isrcs)) == 14
+    finally:
+        amp.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Rework 1: Shared tracks across artists (composite PK), atomic migration & real v0.7.2 compatibility
+# ---------------------------------------------------------------------------
+
+
+def test_shared_album_across_two_artists_isolated_state_dedup_enqueue_and_cascade_delete(tmp_path: Path) -> None:
+    amp = MockCatalogServer()
+    try:
+        shared_ost = _mk_album("900", "Shared Movie OST", artist="ArtistAlpha & ArtistBeta")
+        for aid, name in (("1", "ArtistAlpha"), ("2", "ArtistBeta")):
+            own = _mk_album(f"9{aid}", f"Own {name}", artist=name)
+            amp.register_artist("us", aid, name, [own, shared_ost])
+            amp.register_tracks("us", f"9{aid}", [_mk_track(f"70{aid}", f"Own {name}", f"Own {name}", f"9{aid}", artist=name, isrc=f"OWN{aid}")])
+        amp.register_tracks(
+            "us",
+            "900",
+            [
+                _mk_track("801", "Song A", "Shared Movie OST", "900", artist="ArtistAlpha", isrc="SA", track_no=1),
+                _mk_track("802", "Song B", "Shared Movie OST", "900", artist="ArtistBeta", isrc="SB", track_no=2),
+                _mk_track("803", "Duet Theme", "Shared Movie OST", "900", artist="ArtistAlpha & ArtistBeta", isrc="SDUET", track_no=3),
+            ],
+        )
+
+        # Also register TW catalog for ArtistAlpha to verify storefront switch works with shared ref_id still in ArtistBeta
+        amp.register_artist("tw", "1", "ArtistAlpha", [_mk_album("91", "Own ArtistAlpha TW", artist="ArtistAlpha")])
+        amp.register_tracks("tw", "91", [_mk_track("711", "Own ArtistAlpha TW", "Own ArtistAlpha TW", "91", artist="ArtistAlpha", isrc="OWN1TW", storefront="tw")])
+
+        cli, _ = _make_client(tmp_path, amp.base)
+        with cli:
+            cli.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+
+            # Both artists subscribe cleanly without UNIQUE constraint failure
+            r1 = cli.post("/api/subscriptions", json={"artist_id": "1", "name": "ArtistAlpha", "preferred_storefront": "US", "filter_rules": {"ost": True}})
+            r2 = cli.post("/api/subscriptions", json={"artist_id": "2", "name": "ArtistBeta", "preferred_storefront": "US", "filter_rules": {"ost": True}})
+            assert r1.status_code == 200, r1.text
+            assert r2.status_code == 200, r2.text
+
+            # Each artist has its own row for shared ref_id am:US:803; manual override on artist 1 does NOT leak to artist 2
+            cli.post("/api/subscriptions/1/overrides", json={"items": [{"ref_id": "am:US:803", "override": "skip"}]})
+            it1 = {i["ref_id"]: i for i in cli.get("/api/subscriptions/1/items").json()["items"]}
+            it2 = {i["ref_id"]: i for i in cli.get("/api/subscriptions/2/items").json()["items"]}
+            assert it1["am:US:803"]["manual_override"] == "skip" and it1["am:US:803"]["state"] == "skipped"
+            assert it2["am:US:803"]["manual_override"] == "" and it2["am:US:803"]["state"] == "pending"
+
+            # Re-allow on artist 1, then enqueue-all -> shared song am:US:803 produces ONLY ONE download job!
+            cli.post("/api/subscriptions/1/overrides", json={"items": [{"ref_id": "am:US:803", "override": "default"}]})
+            enq = cli.post("/api/subscriptions/enqueue-all").json()
+            jobs = cli.get("/api/jobs").json()["items"]
+            duet_jobs = [j for j in jobs if j["payload"]["isrc"] == "SDUET"]
+            assert len(duet_jobs) == 1
+            assert enq["queued"] == 5  # Own1, Own2, SongA, SongB, Duet(x1)
+
+            # Both artists show am:US:803 as queued
+            it1 = {i["ref_id"]: i for i in cli.get("/api/subscriptions/1/items").json()["items"]}
+            it2 = {i["ref_id"]: i for i in cli.get("/api/subscriptions/2/items").json()["items"]}
+            assert it1["am:US:803"]["state"] == "queued"
+            assert it2["am:US:803"]["state"] == "queued"
+
+            # Once Duet Theme is imported into /music, BOTH artists show it as imported!
+            _make_flac(
+                tmp_path / "music" / "A" / "ArtistAlpha" / "Shared Movie OST" / "ArtistAlpha - Duet Theme.flac",
+                title="Duet Theme",
+                artist="ArtistAlpha & ArtistBeta",
+                album="Shared Movie OST",
+                isrc="SDUET",
+            )
+            cli.post("/api/library/scan")
+            it1 = {i["ref_id"]: i for i in cli.get("/api/subscriptions/1/items").json()["items"]}
+            it2 = {i["ref_id"]: i for i in cli.get("/api/subscriptions/2/items").json()["items"]}
+            assert it1["am:US:803"]["state"] == "imported"
+            assert it2["am:US:803"]["state"] == "imported"
+
+            # Storefront switch on ArtistAlpha works without disturbing ArtistBeta
+            sw = cli.patch("/api/subscriptions/1", json={"preferred_storefront": "TW"})
+            assert sw.status_code == 200, sw.text
+
+            # Deleting ArtistAlpha cascades ONLY ArtistAlpha's rows; ArtistBeta keeps all its shared rows!
+            assert cli.delete("/api/subscriptions/1").status_code == 200
+            it2_after = {i["ref_id"]: i for i in cli.get("/api/subscriptions/2/items").json()["items"]}
+            assert "am:US:803" in it2_after and it2_after["am:US:803"]["state"] == "imported"
+            assert "am:US:802" in it2_after
+    finally:
+        amp.close()
+
+
+def test_subscription_items_pk_migration_atomic_rollback_and_real_v072_compatibility(tmp_path: Path) -> None:
+    db_path = tmp_path / "data" / "auretone.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1) Seed an authentic v0.7.2 database with single-column ref_id PRIMARY KEY
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE subscriptions (
+            artist_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            preferred_storefront TEXT NOT NULL DEFAULT '',
+            include_singles INTEGER NOT NULL DEFAULT 1,
+            skip_soundtracks INTEGER NOT NULL DEFAULT 1,
+            artist_match_only INTEGER NOT NULL DEFAULT 1,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            last_sync_at INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE subscription_items (
+            ref_id TEXT PRIMARY KEY,
+            artist_id TEXT NOT NULL REFERENCES subscriptions(artist_id) ON DELETE CASCADE,
+            apple_song_id TEXT NOT NULL DEFAULT '',
+            isrc TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            artist TEXT NOT NULL,
+            album TEXT NOT NULL DEFAULT '',
+            album_id TEXT NOT NULL DEFAULT '',
+            genre TEXT NOT NULL DEFAULT '',
+            release_date TEXT NOT NULL DEFAULT '',
+            is_single INTEGER NOT NULL DEFAULT 0,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            track_no INTEGER NOT NULL DEFAULT 0,
+            disc_no INTEGER NOT NULL DEFAULT 1,
+            audio_traits_json TEXT NOT NULL DEFAULT '[]',
+            cover_url TEXT NOT NULL DEFAULT '',
+            view_url TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'pending',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE synced_albums (
+            artist_id TEXT NOT NULL REFERENCES subscriptions(artist_id) ON DELETE CASCADE,
+            album_id TEXT NOT NULL,
+            synced_at INTEGER NOT NULL,
+            PRIMARY KEY (artist_id, album_id)
+        );
+        INSERT INTO subscriptions VALUES ('10', 'OldSingerA', 'US', 1, 1, 1, 1, 100, '', 100, 100);
+        INSERT INTO subscriptions VALUES ('20', 'OldSingerB', 'US', 1, 1, 1, 1, 100, '', 100, 100);
+        INSERT INTO subscription_items (ref_id, artist_id, apple_song_id, isrc, title, artist, album, album_id, state, created_at, updated_at)
+        VALUES
+            ('am:US:1001', '10', '1001', 'ISRC1001', 'Legacy Song 1', 'OldSingerA', 'Album A', '501', 'pending', 100, 100),
+            ('am:US:1002', '20', '1002', 'ISRC1002', 'Legacy Song 2', 'OldSingerB', 'Album B', '502', 'imported', 100, 100);
+        """
+    )
+    conn.close()
+
+    # 2) Simulate mid-migration failure: transaction MUST roll back with zero data loss and no leftover v2 table
+    class FailingDatabase(Database):
+        def _after_sub_items_copy_hook(self, _conn: sqlite3.Connection) -> None:
+            raise RuntimeError("simulated mid-migration crash")
+
+    with pytest.raises(RuntimeError, match="simulated mid-migration crash"):
+        FailingDatabase(db_path)
+
+    chk = sqlite3.connect(str(db_path))
+    tables = {r[0] for r in chk.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    assert "subscription_items" in tables
+    assert "subscription_items_v2" not in tables
+    rows_after_fail = chk.execute("SELECT artist_id, ref_id FROM subscription_items ORDER BY artist_id").fetchall()
+    assert rows_after_fail == [("10", "am:US:1001"), ("20", "am:US:1002")]
+    pk_after_fail = [r[1] for r in chk.execute("PRAGMA table_info(subscription_items)").fetchall() if r[5] > 0]
+    assert pk_after_fail == ["ref_id"]  # rolled back cleanly!
+    chk.close()
+
+    # 3) Run real migration twice (idempotent), verify composite PK & FK cascade
+    db = Database(db_path)
+    db.init_schema()
+    with db.read() as c:
+        pk_cols = [
+            r["name"]
+            for r in sorted(
+                (r for r in c.execute("PRAGMA table_info(subscription_items)").fetchall() if r["pk"] > 0),
+                key=lambda r: r["pk"],
+            )
+        ]
+        assert pk_cols == ["artist_id", "ref_id"]
+        assert c.execute("SELECT COUNT(*) FROM subscription_items").fetchone()[0] == 2
+        fks = c.execute("PRAGMA foreign_key_list(subscription_items)").fetchall()
+        assert any(fk["table"] == "subscriptions" and fk["on_delete"].upper() == "CASCADE" for fk in fks)
+
+    # 4) Real v0.7.2 rollback compatibility: load actual git show v0.7.2:backend/{db,apple/subscriptions}.py and run list/sync/enqueue!
+    v072_dir = tmp_path / "v072_pkg"
+    for rel in ("backend/db.py", "backend/apple/subscriptions.py"):
+        src = subprocess.check_output(["git", "show", f"v0.7.2:{rel}"], text=True)
+        out = v072_dir / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(src, encoding="utf-8")
+
+    amp = MockCatalogServer()
+    try:
+        amp.register_artist("us", "10", "OldSingerA", [_mk_album("503", "New Album A", artist="OldSingerA")])
+        amp.register_tracks("us", "503", [_mk_track("1003", "New Track A", "New Album A", "503", artist="OldSingerA", isrc="ISRC1003")])
+        # Execute real v0.7.2 Database & SubscriptionService in an isolated subprocess with v0.7.2 modules loaded first
+        code = f"""
+import importlib.util, sys
+from pathlib import Path
+
+def load_mod(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+v_db = load_mod("v072_db", {str(v072_dir / "backend/db.py")!r})
+sys.modules["backend.db"] = v_db
+v_sub = load_mod("v072_subs", {str(v072_dir / "backend/apple/subscriptions.py")!r})
+
+from backend.config import AuretoneConfig
+from backend.apple.account_pool import AccountPool
+from backend.apple.amp_client import AmpCatalogClient
+from backend.apple.hiro_runner import HiroRunner
+from backend.pipeline.scanner import LibraryScanner
+from backend.workers.queue import JobQueueWorker
+
+cfg = AuretoneConfig(
+    data_dir=Path({str(tmp_path / "data")!r}),
+    music_dir=Path({str(tmp_path / "music")!r}),
+    amp_api_base={amp.base!r},
+    amp_token_override="fake-jwt",
+    start_worker=False,
+)
+cfg.ensure_dirs()
+db = v_db.Database(cfg.db_path)
+pool = AccountPool(db, cfg)
+amp_cli = AmpCatalogClient(cfg)
+hiro = HiroRunner(cfg)
+scanner = LibraryScanner(db, cfg)
+queue = JobQueueWorker(db, cfg, pool, amp_cli, hiro, scanner)
+subs = v_sub.SubscriptionService(db, pool, amp_cli, queue)
+
+listed = subs.list_subscriptions()
+assert len(listed) == 2, listed
+synced = subs.sync_subscription("10")
+assert synced["pending"] == 2, synced
+enq = subs.enqueue_pending(artist_id="10")
+assert enq["queued"] == 2, enq
+print("V072_COMPAT_OK")
+"""
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"v0.7.2 compat failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+        assert "V072_COMPAT_OK" in proc.stdout
+    finally:
+        amp.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. Rework 1: Unified library matcher (live reaches download; studio vs single ISRC stays imported)
+# ---------------------------------------------------------------------------
+
+
+def test_live_song_reaches_download_and_becomes_imported_and_reverse_studio_pending(tmp_path: Path) -> None:
+    from backend.apple.hiro_runner import HiroDownloadResult
+
+    amp = MockCatalogServer()
+    try:
+        amp.register_artist(
+            "us",
+            "810",
+            "StageArtist",
+            [
+                _mk_album("811", "Studio LP", artist="StageArtist"),
+                _mk_album("812", "World Tour 2024 Live", artist="StageArtist"),
+            ],
+        )
+        amp.register_tracks("us", "811", [_mk_track("8101", "Hit", "Studio LP", "811", artist="StageArtist", isrc="ISRC_STUDIO")])
+        amp.register_tracks("us", "812", [_mk_track("8102", "Hit", "World Tour 2024 Live", "812", artist="StageArtist", isrc="ISRC_LIVE")])
+
+        # Put studio "Hit" in /music before subscribing
+        _make_flac(
+            tmp_path / "music" / "S" / "StageArtist" / "Studio LP" / "StageArtist - Hit.flac",
+            title="Hit",
+            artist="StageArtist",
+            album="Studio LP",
+            isrc="ISRC_STUDIO",
+        )
+
+        cli, app = _make_client(tmp_path, amp.base)
+        with cli:
+            rt = app.state.rt
+            cli.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+            cli.post("/api/library/scan")
+
+            # Add a fake ready account & fake hiro downloader that writes a real FLAC file
+            state_dir = tmp_path / "data" / "accounts" / "us_acc"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "session.json").write_text('{"storefront": "US"}', encoding="utf-8")
+            rt.pool.add_account(label="US Test", storefront="US", state_dir=str(state_dir))
+
+            downloaded_urls: list[str] = []
+
+            def fake_download(url: str, _sdir: Path, out_dir: Path, quality_chain=None) -> HiroDownloadResult:
+                downloaded_urls.append(url)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                raw = out_dir / "downloaded.flac"
+                _make_flac(raw, title="Hit", artist="StageArtist", album="World Tour 2024 Live", isrc="ISRC_LIVE")
+                return HiroDownloadResult(audio_path=raw, effective_quality="alac")
+
+            rt.hiro.download_track = fake_download
+
+            # Subscribe with live=True -> studio Hit is imported, live Hit is pending
+            r = cli.post(
+                "/api/subscriptions",
+                json={"artist_id": "810", "name": "StageArtist", "preferred_storefront": "US", "filter_rules": {"live": True}},
+            )
+            assert r.status_code == 200
+            sub = r.json()["subscription"]
+            assert (sub["imported"], sub["pending"]) == (1, 1)
+
+            # Enqueue & actually process the job -> MUST reach download (NOT skipped_duplicate!) and become imported!
+            enq = cli.post("/api/subscriptions/810/enqueue").json()
+            assert enq["queued"] == 1
+            job_res = rt.queue.process_job(enq["job_ids"][0])
+            assert job_res.get("ok") is True
+            assert job_res.get("action") != "skipped_duplicate"
+            assert len(downloaded_urls) == 1
+
+            [sub_after] = cli.get("/api/subscriptions").json()["items"]
+            assert (sub_after["imported"], sub_after["queued"], sub_after["pending"]) == (2, 0, 0)
+
+            # Verify find_existing_track doesn't stop at LIMIT 1 when both live and studio exist in tracks
+            assert rt.queue.find_existing_track({"title": "Hit", "artist": "StageArtist", "album": "Studio LP"}) is not None
+            assert rt.queue.find_existing_track({"title": "Hit", "artist": "StageArtist", "album": "World Tour 2024 Live"}) is not None
+            assert rt.queue.find_existing_track({"title": "Hit (Instrumental)", "artist": "StageArtist", "album": "Studio LP"}) is None
+            assert rt.queue.find_existing_track({"title": "Hit (Demo)", "artist": "StageArtist", "album": "Studio LP"}) is None
+            assert rt.queue.find_existing_track({"title": "Hit (Remix)", "artist": "StageArtist", "album": "Studio LP"}) is None
+
+            # Reverse case: ONLY live version in /music -> studio version MUST remain pending!
+            studio_file = tmp_path / "music" / "S" / "StageArtist" / "Studio LP" / "StageArtist - Hit.flac"
+            studio_file.unlink()
+            cli.post("/api/library/scan")
+            [sub_rev] = cli.get("/api/subscriptions").json()["items"]
+            assert (sub_rev["imported"], sub_rev["pending"]) == (1, 1)
+            by_id = {it["apple_song_id"]: it for it in cli.get("/api/subscriptions/810/items").json()["items"]}
+            assert by_id["8102"]["state"] == "imported"
+            assert by_id["8101"]["state"] == "pending"
+    finally:
+        amp.close()
+
+
+def test_single_vs_album_distinct_isrc_stays_imported_across_upgrade(tmp_path: Path) -> None:
+    amp = MockCatalogServer()
+    try:
+        amp.register_artist(
+            "us",
+            "820",
+            "ReissueArtist",
+            [
+                _mk_album("821", "Starlight - Single", artist="ReissueArtist", is_single=True),
+                _mk_album("822", "Starlight Album", artist="ReissueArtist"),
+            ],
+        )
+        # Single and Album editions have DIFFERENT ISRCs (common in Apple Music catalog)
+        amp.register_tracks("us", "821", [_mk_track("8201", "Starlight", "Starlight - Single", "821", artist="ReissueArtist", isrc="ISRC_SINGLE")])
+        amp.register_tracks("us", "822", [_mk_track("8202", "Starlight", "Starlight Album", "822", artist="ReissueArtist", isrc="ISRC_ALBUM")])
+
+        # Local library holds the Album edition (ISRC_ALBUM)
+        _make_flac(
+            tmp_path / "music" / "R" / "ReissueArtist" / "Starlight Album" / "ReissueArtist - Starlight.flac",
+            title="Starlight",
+            artist="ReissueArtist",
+            album="Starlight Album",
+            isrc="ISRC_ALBUM",
+        )
+
+        # Pre-seed an old DB where the Single (ISRC_SINGLE) was recorded as imported
+        data_dir = tmp_path / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(data_dir / "auretone.db"))
+        conn.executescript(
+            """
+            CREATE TABLE subscriptions (
+                artist_id TEXT PRIMARY KEY, name TEXT NOT NULL, preferred_storefront TEXT NOT NULL DEFAULT '',
+                include_singles INTEGER NOT NULL DEFAULT 1, skip_soundtracks INTEGER NOT NULL DEFAULT 1,
+                artist_match_only INTEGER NOT NULL DEFAULT 1, enabled INTEGER NOT NULL DEFAULT 1,
+                last_sync_at INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE subscription_items (
+                ref_id TEXT PRIMARY KEY, artist_id TEXT NOT NULL REFERENCES subscriptions(artist_id) ON DELETE CASCADE,
+                apple_song_id TEXT NOT NULL DEFAULT '', isrc TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL, artist TEXT NOT NULL, album TEXT NOT NULL DEFAULT '',
+                album_id TEXT NOT NULL DEFAULT '', genre TEXT NOT NULL DEFAULT '',
+                release_date TEXT NOT NULL DEFAULT '', is_single INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0, track_no INTEGER NOT NULL DEFAULT 0,
+                disc_no INTEGER NOT NULL DEFAULT 1, audio_traits_json TEXT NOT NULL DEFAULT '[]',
+                cover_url TEXT NOT NULL DEFAULT '', view_url TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE synced_albums (
+                artist_id TEXT NOT NULL REFERENCES subscriptions(artist_id) ON DELETE CASCADE,
+                album_id TEXT NOT NULL, synced_at INTEGER NOT NULL, PRIMARY KEY (artist_id, album_id)
+            );
+            INSERT INTO subscriptions VALUES ('820', 'ReissueArtist', 'US', 1, 1, 1, 1, 100, '', 100, 100);
+            INSERT INTO synced_albums VALUES ('820', '821', 100);
+            INSERT INTO subscription_items
+                (ref_id, artist_id, apple_song_id, isrc, title, artist, album, album_id, is_single, state, created_at, updated_at)
+            VALUES
+                ('am:US:8201', '820', '8201', 'ISRC_SINGLE', 'Starlight', 'ReissueArtist', 'Starlight - Single', '821', 1, 'imported', 100, 100);
+            """
+        )
+        conn.close()
+
+        cli, app = _make_client(tmp_path, amp.base)
+        with cli:
+            cli.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+            cli.post("/api/library/scan")
+
+            # Immediately after upgrade, imported single MUST stay imported (NOT flip to pending!)
+            [sub_before] = cli.get("/api/subscriptions").json()["items"]
+            assert sub_before["imported"] == 1
+            assert sub_before["pending"] == 0
+
+            # Verify library_matcher and find_existing_track agree across studio/single/live/instrumental/demo/remix
+            q = app.state.rt.queue
+            matcher = q.library_matcher()
+            probes = [
+                {"title": "Starlight", "artist": "ReissueArtist", "album": "Starlight - Single", "isrc": "ISRC_SINGLE"},
+                {"title": "Starlight", "artist": "ReissueArtist", "album": "Starlight Album", "isrc": "ISRC_ALBUM"},
+                {"title": "Starlight", "artist": "ReissueArtist", "album": "World Tour 2024 Live", "isrc": "ISRC_LIVE"},
+                {"title": "Starlight (Instrumental)", "artist": "ReissueArtist", "album": "Starlight Album", "isrc": "ISRC_INST"},
+                {"title": "Starlight (Demo)", "artist": "ReissueArtist", "album": "Starlight Album", "isrc": "ISRC_DEMO"},
+                {"title": "Starlight (Remix)", "artist": "ReissueArtist", "album": "Starlight Album", "isrc": "ISRC_RMX"},
+            ]
+            assert [matcher(p) for p in probes] == [q.find_existing_track(p) is not None for p in probes]
+            assert [matcher(p) for p in probes] == [True, True, False, False, False, False]
+
+            # Sync after upgrade: still 0 pending (no imported reverted!)
+            sync_res = cli.post("/api/subscriptions/820/sync").json()["subscription"]
+            assert sync_res["pending"] == 0
+            assert sync_res["imported"] >= 1
+    finally:
+        amp.close()
+
+
+# ---------------------------------------------------------------------------
+# 11. Rework 1: Storefront switch empty catalog & sync mid-flight race guards
+# ---------------------------------------------------------------------------
+
+
+def test_storefront_switch_empty_catalog_preserves_existing_list(tmp_path: Path) -> None:
+    amp = MockCatalogServer()
+    try:
+        amp.register_artist("us", "830", "GeoArtist", [_mk_album("831", "US Album", artist="GeoArtist")])
+        amp.register_tracks("us", "831", [_mk_track("8301", "US Track", "US Album", "831", artist="GeoArtist", isrc="GEO01")])
+        # KR storefront has empty album list for this artist
+        amp.register_artist("kr", "830", "GeoArtist", [])
+
+        cli, _ = _make_client(tmp_path, amp.base)
+        with cli:
+            cli.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+            cli.post("/api/subscriptions", json={"artist_id": "830", "name": "GeoArtist", "preferred_storefront": "US"})
+
+            res = cli.patch("/api/subscriptions/830", json={"preferred_storefront": "KR"})
+            assert res.status_code == 400
+            assert "区服 KR 没有这位歌手的专辑，已保留原有列表" in res.text
+
+            [sub] = cli.get("/api/subscriptions").json()["items"]
+            assert sub["preferred_storefront"] == "US"
+            assert sub["pending"] == 1
+            items = cli.get("/api/subscriptions/830/items").json()["items"]
+            assert [it["ref_id"] for it in items] == ["am:US:8301"]
+    finally:
+        amp.close()
+
+
+def test_sync_aborts_cleanly_if_unsubscribed_or_storefront_changed_mid_fetch(tmp_path: Path) -> None:
+    amp = MockCatalogServer()
+    try:
+        amp.register_artist("us", "840", "RaceArtist", [_mk_album("841", "US Album", artist="RaceArtist")])
+        amp.register_tracks("us", "841", [_mk_track("8401", "US Song", "US Album", "841", artist="RaceArtist", isrc="RC01")])
+        amp.register_artist("tw", "840", "RaceArtist", [_mk_album("842", "TW Album", artist="RaceArtist")])
+        amp.register_tracks("tw", "842", [_mk_track("8402", "TW Song", "TW Album", "842", artist="RaceArtist", isrc="RC02", storefront="tw")])
+
+        cli, app = _make_client(tmp_path, amp.base)
+        with cli:
+            rt = app.state.rt
+            cli.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+
+            # Case A: subscription deleted while sync is fetching album tracks -> aborts cleanly, no 500 / FK error!
+            cli.post("/api/subscriptions", json={"artist_id": "840", "name": "RaceArtist", "preferred_storefront": "US", "sync_now": False})
+            orig_album_tracks = rt.amp.album_tracks
+
+            def delete_mid_fetch(album_id: str, sf: str, lang: str):
+                trs = orig_album_tracks(album_id, sf, lang)
+                rt.subs.remove_subscription("840")
+                return trs
+
+            rt.amp.album_tracks = delete_mid_fetch
+            res_a = cli.post("/api/subscriptions/840/sync")
+            assert res_a.status_code == 200, res_a.text
+            assert res_a.json()["subscription"].get("aborted") is True
+            assert cli.get("/api/subscriptions").json()["items"] == []
+            with rt.db.read() as c:
+                assert c.execute("SELECT COUNT(*) FROM subscription_items WHERE artist_id = '840'").fetchone()[0] == 0
+
+            # Case B: storefront switched to TW while US sync is fetching -> US tracks are NOT written into TW list!
+            rt.amp.album_tracks = orig_album_tracks
+            cli.post("/api/subscriptions", json={"artist_id": "840", "name": "RaceArtist", "preferred_storefront": "US", "sync_now": False})
+            switched = False
+
+            def switch_sf_mid_fetch(album_id: str, sf: str, lang: str):
+                nonlocal switched
+                trs = orig_album_tracks(album_id, sf, lang)
+                if not switched and sf == "US":
+                    switched = True
+                    rt.subs.update_subscription("840", preferred_storefront="TW")
+                return trs
+
+            rt.amp.album_tracks = switch_sf_mid_fetch
+            res_b = cli.post("/api/subscriptions/840/sync")
+            assert res_b.status_code == 200, res_b.text
+            assert res_b.json()["subscription"].get("aborted") is True
+            assert res_b.json()["subscription"].get("reason") == "storefront_changed"
+            items_b = cli.get("/api/subscriptions/840/items").json()["items"]
+            assert [it["ref_id"] for it in items_b] == ["am:TW:8402"]
     finally:
         amp.close()
