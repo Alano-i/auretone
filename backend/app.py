@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import mimetypes
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,7 +11,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -26,12 +25,15 @@ from backend.apple.subscriptions import SubscriptionError, SubscriptionService
 from backend.auth import SESSION_COOKIE_NAME, AuthError, AuthService
 from backend.config import AuretoneConfig
 from backend.db import Database
-from backend.pipeline.audio import probe_audio_file
 from backend.pipeline.audit import AuditError, LibraryAuditService
+from backend.pipeline.lyrics import read_track_lyrics, resolve_music_file
+from backend.pipeline.ondemand import FORBIDDEN_MESSAGE, OnDemandError, OnDemandStreamService
 from backend.pipeline.scanner import LibraryScanner
+from backend.streaming import file_response
+from backend.subsonic.library import SUBSONIC_STOREFRONTS
+from backend.subsonic.router import create_subsonic_router
 from backend.workers.queue import JobQueueWorker
 
-RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
 
@@ -63,6 +65,7 @@ class CreateUserRequest(BaseModel):
     password: str
     display_name: str = ""
     role: str = "member"
+    can_ondemand_download: bool = False
 
 
 class UpdateUserRequest(BaseModel):
@@ -70,6 +73,7 @@ class UpdateUserRequest(BaseModel):
     role: str | None = None
     is_active: bool | None = None
     reset_password: str | None = None
+    can_ondemand_download: bool | None = None
 
 
 class AddAccountRequest(BaseModel):
@@ -119,6 +123,7 @@ class UpdateSettingsRequest(BaseModel):
     auto_sync_interval_hours: int | None = None
     auto_enqueue_synced: bool | None = None
     theme: str | None = None
+    subsonic_storefront: str | None = None
 
 
 class EnqueueDownloadRequest(BaseModel):
@@ -199,6 +204,7 @@ class AuretoneRuntime:
         self.queue = JobQueueWorker(self.db, cfg, self.pool, self.amp, self.hiro, self.scanner)
         self.subs = SubscriptionService(self.db, self.pool, self.amp, self.queue)
         self.queue.auto_sync = self.subs.run_auto_sync
+        self.ondemand = OnDemandStreamService(self.db, cfg, self.pool, self.amp, self.queue)
         self.audit = LibraryAuditService(self.db, cfg, self.pool, self.amp, self.scanner, self.queue)
 
 
@@ -290,6 +296,10 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     async def _sub_exc(_req: Request, exc: SubscriptionError):
         return JSONResponse(status_code=exc.status, content={"ok": False, "error": {"code": exc.code, "message": exc.message}})
 
+    @app.exception_handler(OnDemandError)
+    async def _ondemand_exc(_req: Request, exc: OnDemandError):
+        return JSONResponse(status_code=exc.status, content={"ok": False, "error": {"code": exc.code, "message": exc.message}})
+
     @app.exception_handler(AuditError)
     async def _audit_exc(_req: Request, exc: AuditError):
         return JSONResponse(status_code=exc.status, content={"ok": False, "error": {"code": exc.code, "message": exc.message}})
@@ -345,6 +355,21 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         if user.get("role") not in ("admin", "library_write"):
             raise AuthError("forbidden", "需要管理员会话或受控建库读写令牌（at_rw_）", 403)
         return user
+
+    def _can_ondemand(user: dict[str, Any]) -> bool:
+        return rt.ondemand.is_allowed(user)
+
+    def require_ondemand(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+        """Admins and members allowed to play songs from outside the library (never API tokens)."""
+        if not _can_ondemand(user):
+            raise AuthError("ondemand_forbidden", FORBIDDEN_MESSAGE, 403)
+        return user
+
+    def require_catalog_search(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+        return user if _can_ondemand(user) else require_observer(user)
+
+    def require_catalog_import(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+        return user if _can_ondemand(user) else require_library_writer(user)
 
     # ---- Health & Auth ---------------------------------------------------
 
@@ -409,6 +434,22 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         )
         return {"ok": True, "user": updated}
 
+    # ---- OpenSubsonic client credential (each user's own) ----------------
+
+    def require_human(response: Response, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+        if user.get("is_api_token"):
+            raise AuthError("forbidden", "API 令牌不能读取或重置客户端口令", 403)
+        response.headers["Cache-Control"] = "no-store"
+        return user
+
+    @app.get("/api/me/subsonic")
+    def get_my_subsonic(user: dict[str, Any] = Depends(require_human)) -> dict[str, Any]:
+        return {"ok": True, "credential": rt.auth.get_or_create_subsonic_credential(user["id"])}
+
+    @app.post("/api/me/subsonic/reset")
+    def reset_my_subsonic(user: dict[str, Any] = Depends(require_human)) -> dict[str, Any]:
+        return {"ok": True, "credential": rt.auth.reset_subsonic_credential(user["id"])}
+
     # ---- Multi-user Admin Management -------------------------------------
 
     @app.get("/api/users")
@@ -417,7 +458,13 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
 
     @app.post("/api/users")
     def create_user(req: CreateUserRequest, _admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
-        created = rt.auth.create_user(req.username, req.password, display_name=req.display_name, role=req.role)
+        created = rt.auth.create_user(
+            req.username,
+            req.password,
+            display_name=req.display_name,
+            role=req.role,
+            can_ondemand_download=req.can_ondemand_download,
+        )
         return {"ok": True, "user": created}
 
     @app.patch("/api/users/{user_id}")
@@ -432,6 +479,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             role=req.role,
             is_active=req.is_active,
             reset_password=req.reset_password,
+            can_ondemand_download=req.can_ondemand_download,
         )
         return {"ok": True, "user": updated}
 
@@ -685,16 +733,8 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             row = conn.execute("SELECT file_path, lrc_path FROM tracks WHERE id = ?", (track_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="曲目不存在")
-        if row["lrc_path"]:
-            lrc_file = (rt.cfg.music_dir / row["lrc_path"]).resolve()
-            if lrc_file.is_file() and str(lrc_file).startswith(str(rt.cfg.music_dir.resolve())):
-                return {"ok": True, "source": "sidecar_lrc", "lyrics": lrc_file.read_text(encoding="utf-8", errors="replace")}
-        audio_file = (rt.cfg.music_dir / row["file_path"]).resolve()
-        if audio_file.is_file():
-            probed = probe_audio_file(audio_file, rt.cfg.music_dir)
-            if probed.get("embedded_lyrics"):
-                return {"ok": True, "source": "embedded", "lyrics": probed["embedded_lyrics"]}
-        return {"ok": True, "source": "none", "lyrics": ""}
+        source, text = read_track_lyrics(rt.cfg.music_dir, row)
+        return {"ok": True, "source": source, "lyrics": text}
 
     @app.get("/api/covers/{cover_hash}")
     def get_cover(cover_hash: str, _user: dict[str, Any] = Depends(require_user)):
@@ -705,63 +745,41 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="封面不存在")
         return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
 
+    def _serve_track(row: Any, request: Request) -> Response:
+        audio_path = resolve_music_file(rt.cfg.music_dir, row["file_path"])
+        if not audio_path:
+            raise HTTPException(status_code=404, detail="音频文件不存在")
+        return file_response(audio_path, request)
+
     @app.get("/api/stream/{track_id}")
+    @app.get("/api/tracks/{track_id}/stream", include_in_schema=False)
     def stream_track(track_id: str, request: Request, _user: dict[str, Any] = Depends(require_user)):
         with rt.db.read() as conn:
-            row = conn.execute("SELECT file_path, codec FROM tracks WHERE id = ?", (track_id,)).fetchone()
+            row = conn.execute("SELECT file_path FROM tracks WHERE id = ?", (track_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="曲目不存在")
-        music_root = rt.cfg.music_dir.resolve()
-        audio_path = (music_root / row["file_path"]).resolve()
-        if not str(audio_path).startswith(str(music_root)) or not audio_path.is_file():
-            raise HTTPException(status_code=404, detail="音频文件不存在")
+        return _serve_track(row, request)
 
-        size = audio_path.stat().st_size
-        mime = mimetypes.guess_type(audio_path.name)[0] or ("audio/flac" if audio_path.suffix.lower() == ".flac" else "audio/mp4")
-        range_header = (request.headers.get("range") or "").strip()
+    # ---- On-Demand Lossless Playback (fetches missing songs into the library) ----
 
-        start, end = 0, size - 1
-        status_code = 200
-        if range_header:
-            m = RANGE_RE.match(range_header)
-            if not m or (not m.group(1) and not m.group(2)):
-                return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
-            a, b = m.group(1), m.group(2)
-            if a == "":
-                suffix = int(b)
-                if suffix <= 0:
-                    return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
-                start = max(0, size - suffix)
-                end = size - 1
-            else:
-                start = int(a)
-                end = int(b) if b else size - 1
-                if start >= size or end < start:
-                    return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
-                end = min(end, size - 1)
-            status_code = 206
+    @app.get("/api/apple/stream/{adam_id}")
+    async def apple_ondemand_stream(
+        adam_id: str,
+        request: Request,
+        storefront: str = Query(default="", max_length=16),
+        user: dict[str, Any] = Depends(require_user),
+    ):
+        track, _fetched = await rt.ondemand.fetch_async(adam_id, storefront=storefront, user=user)
+        return _serve_track(track, request)
 
-        length = end - start + 1
-
-        def _iter_range():
-            with audio_path.open("rb") as fh:
-                fh.seek(start)
-                rem = length
-                while rem > 0:
-                    chunk = fh.read(min(64 * 1024, rem))
-                    if not chunk:
-                        break
-                    yield chunk
-                    rem -= len(chunk)
-
-        headers = {
-            "Accept-Ranges": "bytes",
-            "Content-Length": str(length),
-            "Cache-Control": "private, max-age=3600",
-        }
-        if status_code == 206:
-            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-        return StreamingResponse(_iter_range(), status_code=status_code, media_type=mime, headers=headers)
+    @app.post("/api/apple/ondemand/{adam_id}")
+    async def apple_ondemand_fetch(
+        adam_id: str,
+        storefront: str = Query(default="", max_length=16),
+        user: dict[str, Any] = Depends(require_user),
+    ) -> dict[str, Any]:
+        track, fetched = await rt.ondemand.fetch_async(adam_id, storefront=storefront, user=user)
+        return {"ok": True, "track": _format_track_row(track), "fetched": fetched}
 
     # ---- Multi-Region Apple Accounts & Settings (Admin) ------------------
 
@@ -878,6 +896,11 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             rt.db.set_setting("auto_enqueue_synced", req.auto_enqueue_synced)
         if req.theme is not None and req.theme in ("auto", "light", "dark"):
             rt.db.set_setting("theme", req.theme)
+        if req.subsonic_storefront is not None:
+            sf = req.subsonic_storefront.strip().upper()
+            if sf and sf not in SUBSONIC_STOREFRONTS:
+                raise HTTPException(status_code=400, detail=f"客户端榜单区服仅支持 {' / '.join(SUBSONIC_STOREFRONTS)} 或留空")
+            rt.db.set_setting("subsonic_storefront", sf)
         return {"ok": True, "settings": rt.queue.current_settings()}
 
     # ---- Apple Catalog Search & Persistent Download Jobs -----------------
@@ -889,7 +912,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         kind: str = Query(default="", description="songs | artists | playlists; takes precedence over `type`"),
         storefront: str = Query(default=""),
         limit: int = Query(default=15, ge=1, le=25),
-        _obs: dict[str, Any] = Depends(require_observer),
+        _user: dict[str, Any] = Depends(require_catalog_search),
     ) -> dict[str, Any]:
         sf = (storefront or rt.pool.default_storefront()).upper()
         lang = str(rt.queue.current_settings().get("metadata_lang") or rt.cfg.default_metadata_lang)
@@ -907,7 +930,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         category: str = Query(default="featured"),
         storefront: str = Query(default=""),
         lang: str = Query(default="", max_length=16),
-        _admin: dict[str, Any] = Depends(require_admin),
+        _user: dict[str, Any] = Depends(require_ondemand),
     ) -> dict[str, Any]:
         """Browse official charts and curated playlists. Upstream failures degrade to a `warning`."""
         if category not in DISCOVER_CATEGORIES:
@@ -978,7 +1001,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     # ---- Apple Music URL Parser & Artist Subscriptions -------------------
 
     @app.post("/api/apple/parse-url")
-    def parse_apple_url(req: ParseUrlRequest, _writer: dict[str, Any] = Depends(require_library_writer)) -> dict[str, Any]:
+    def parse_apple_url(req: ParseUrlRequest, _user: dict[str, Any] = Depends(require_catalog_import)) -> dict[str, Any]:
         return {"ok": True, **rt.subs.parse_url(req.url)}
 
     @app.get("/api/subscriptions")
@@ -1120,6 +1143,10 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             item["last_played_at"] = int(r["last_played_at"])
             items.append(item)
         return {"ok": True, "items": items}
+
+    # ---- OpenSubsonic API (third-party clients) --------------------------
+
+    app.include_router(create_subsonic_router(rt))
 
     # ---- Frontend Static Assets & SPA Entry ------------------------------
 

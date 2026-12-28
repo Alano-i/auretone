@@ -48,11 +48,12 @@ export function parseLrc(text) {
 }
 
 export class AuretonePlayer {
-  constructor({ apiFetch, onStateChange, isFavorite, onToggleFavorite }) {
+  constructor({ apiFetch, onStateChange, isFavorite, onToggleFavorite, onAutoplayBlocked }) {
     this.apiFetch = apiFetch;
     this.onStateChange = onStateChange || (() => {});
     this.isFavorite = isFavorite || (() => false);
     this.onToggleFavorite = onToggleFavorite || (() => {});
+    this.onAutoplayBlocked = onAutoplayBlocked || (() => {});
 
     this.audio = document.getElementById("audioEl");
     this.queue = [];
@@ -60,7 +61,7 @@ export class AuretonePlayer {
     this.shuffle = false;
     this.repeat = "all"; // all | one | off
     this.currentTrack = null;
-    this.isPreview = false;
+    this.listRequests = 0; // how often the user chose something to play
     this.lyricsData = { timed: false, lines: [] };
     this.activeLyricIdx = -1;
     this.seeking = false;
@@ -106,7 +107,7 @@ export class AuretonePlayer {
     vol.addEventListener("input", () => { this.audio.volume = Number(vol.value) / 100; });
 
     this._el("playerFavBtn").addEventListener("click", () => {
-      if (this.currentTrack && !this.isPreview) {
+      if (this.currentTrack) {
         this.onToggleFavorite(this.currentTrack.id);
       }
     });
@@ -134,7 +135,6 @@ export class AuretonePlayer {
       this.onStateChange();
     });
     this.audio.addEventListener("ended", () => {
-      if (this.isPreview) return;
       if (this.repeat === "one") {
         this.audio.currentTime = 0;
         this.audio.play().catch(() => {});
@@ -158,26 +158,22 @@ export class AuretonePlayer {
     if (!tracks || !tracks.length) return;
     this.queue = tracks.slice();
     this.index = Math.max(0, Math.min(startIndex, tracks.length - 1));
-    this.isPreview = false;
+    this.listRequests += 1;
     this._loadCurrent();
   }
 
-  playPreview(previewUrl, meta) {
-    if (!previewUrl) return;
-    this.isPreview = true;
-    this.currentTrack = {
-      id: "preview",
-      title: meta.title || "试听片段",
-      artist: meta.artist || "Apple Music",
-      album: meta.album || "",
-      cover_url: meta.cover_url || "",
-      quality_tier: "PREVIEW",
-    };
-    this.audio.src = previewUrl;
-    this.audio.play().catch(() => {});
-    this._renderNowPlaying();
-    this.lyricsData = { timed: false, lines: [] };
-    this._renderLyrics();
+  /** Play one track right away and keep the rest of the queue after it. */
+  playNow(track) {
+    const known = this.queue.findIndex((t) => t.id === track.id);
+    if (known >= 0) {
+      this.queue[known] = track;
+      this.index = known;
+    } else {
+      this.index += 1;
+      this.queue.splice(this.index, 0, track);
+    }
+    this.listRequests += 1;
+    this._loadCurrent();
   }
 
   async _loadCurrent() {
@@ -185,7 +181,7 @@ export class AuretonePlayer {
     if (!track) return;
     this.currentTrack = track;
     this.audio.src = `/api/stream/${encodeURIComponent(track.id)}`;
-    this.audio.play().catch(() => {});
+    this.audio.play().catch((err) => { if (err.name === "NotAllowedError") this.onAutoplayBlocked(); });
     this._renderNowPlaying();
     this._renderQueueDrawer();
     this._updateMediaSession(track);
@@ -216,7 +212,7 @@ export class AuretonePlayer {
   }
 
   prev() {
-    if (!this.queue.length || this.isPreview) return;
+    if (!this.queue.length) return;
     if (this.audio.currentTime > 4) {
       this.audio.currentTime = 0;
       return;
@@ -226,7 +222,7 @@ export class AuretonePlayer {
   }
 
   next(auto = false) {
-    if (!this.queue.length || this.isPreview) return;
+    if (!this.queue.length) return;
     if (this.shuffle && this.queue.length > 1) {
       let nextIdx = this.index;
       while (nextIdx === this.index) nextIdx = Math.floor(Math.random() * this.queue.length);
@@ -245,7 +241,7 @@ export class AuretonePlayer {
 
   refreshFavoriteUI() {
     const btn = this._el("playerFavBtn");
-    if (!this.currentTrack || this.isPreview) {
+    if (!this.currentTrack) {
       btn.disabled = true;
       btn.textContent = "♡";
       btn.classList.remove("loved");
@@ -259,13 +255,12 @@ export class AuretonePlayer {
 
   _qualityLabel(track) {
     if (!track) return { text: "", cls: "" };
-    if (track.quality_tier === "PREVIEW") return { text: "30s 试听", cls: "lossless" };
     if (track.quality_tier === "HIRES") {
       const sr = track.sample_rate ? `${(track.sample_rate / 1000).toFixed(track.sample_rate % 1000 ? 1 : 0)}kHz` : "";
       const bd = track.bit_depth ? `${track.bit_depth}bit` : "";
       return { text: `Hi-Res ${[bd, sr].filter(Boolean).join("/")}`.trim(), cls: "hires" };
     }
-    if (track.quality_tier === "LOSSLESS") return { text: "无损 FLAC", cls: "lossless" };
+    if (track.quality_tier === "LOSSLESS") return { text: `无损 ${(track.codec || "FLAC").toUpperCase()}`, cls: "lossless" };
     return { text: (track.codec || "").toUpperCase(), cls: "lossless" };
   }
 
@@ -393,7 +388,7 @@ export class AuretonePlayer {
       `;
       row.addEventListener("click", () => {
         this.index = i;
-        this.isPreview = false;
+        this.listRequests += 1;
         this._loadCurrent();
       });
       box.appendChild(row);

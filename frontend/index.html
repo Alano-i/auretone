@@ -90,8 +90,8 @@
         <button class="nav-item" data-view="tracks" type="button"><span class="nav-ico">≡</span>全部歌曲</button>
         <button class="nav-item" data-view="favorites" type="button"><span class="nav-ico">♥</span>我的收藏</button>
 
-        <div class="nav-group-label admin-only">Apple Music 建库</div>
-        <button class="nav-item admin-only" data-view="discover" type="button"><span class="nav-ico">✦</span>发现与链接导入</button>
+        <div class="nav-group-label ondemand-only">Apple Music 建库</div>
+        <button class="nav-item ondemand-only" data-view="discover" type="button"><span class="nav-ico">✦</span>发现与链接导入</button>
         <button class="nav-item admin-only" data-view="subscriptions" type="button"><span class="nav-ico">↻</span>歌手订阅</button>
         <button class="nav-item admin-only" data-view="audit" type="button"><span class="nav-ico">✚</span>曲库体检</button>
         <button class="nav-item admin-only" data-view="jobs" type="button">
@@ -210,6 +210,31 @@
           <button class="btn btn-primary" type="submit">保存修改</button>
         </div>
       </form>
+
+      <section class="client-access" aria-labelledby="clientAccessTitle">
+        <h4 id="clientAccessTitle">OpenSubsonic / Arpeggi 客户端接入</h4>
+        <dl class="info-list">
+          <div class="info-row">
+            <dt>服务器地址</dt>
+            <dd id="subServer"></dd>
+            <button class="btn btn-sm" id="subServerCopy" type="button" aria-label="复制服务器地址">复制</button>
+          </div>
+          <div class="info-row">
+            <dt>用户名</dt>
+            <dd id="subUser"></dd>
+            <button class="btn btn-sm" id="subUserCopy" type="button" aria-label="复制用户名">复制</button>
+          </div>
+          <div class="info-row">
+            <dt>专用口令</dt>
+            <dd id="subPass" class="secret"></dd>
+            <button class="btn btn-sm" id="subPassToggle" type="button" aria-pressed="false">显示</button>
+            <button class="btn btn-sm" id="subPassCopy" type="button" aria-label="复制专用口令">复制</button>
+          </div>
+        </dl>
+        <p class="field-hint">在 Arpeggi 中添加 Subsonic / OpenSubsonic 服务器，依次填入以上三项即可。专用口令只用于客户端，与网页登录密码相互独立。</p>
+        <div class="form-msg" id="subMsg" role="alert"></div>
+        <button class="btn btn-sm btn-danger-ghost" id="subReset" type="button">重新生成口令</button>
+      </section>
     </div>
   </div>
 

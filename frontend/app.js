@@ -67,7 +67,37 @@ const player = new AuretonePlayer({
   isFavorite: (id) => state.favorites.has(id),
   onToggleFavorite: (id) => toggleFavorite(id),
   onStateChange: () => highlightPlayingRow(),
+  onAutoplayBlocked: () => toast("浏览器阻止了自动播放，请点击底部播放键开始", "warn"),
 });
+
+const ONDEMAND_DENIED = "仅管理员或已授权成员可点播库外歌曲";
+
+function isAdminUser() {
+  return Boolean(state.user && state.user.role === "admin");
+}
+
+/** May this user play songs from outside the library (which downloads them into it)? */
+function canOndemand() {
+  return Boolean(state.user && state.user.effective_can_ondemand_download);
+}
+
+/** Copy text; navigator.clipboard only exists on HTTPS or localhost, and a NAS is usually opened over plain HTTP. */
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (_) {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.cssText = "position:fixed;top:0;left:0;opacity:0;";
+    document.body.appendChild(area);
+    area.select();
+    const copied = document.execCommand("copy");
+    area.remove();
+    return copied;
+  }
+}
 
 function highlightPlayingRow() {
   const curId = player.currentTrack ? player.currentTrack.id : "";
@@ -249,6 +279,7 @@ function enterApp(user) {
 
   const isAdmin = user.role === "admin";
   document.querySelectorAll(".admin-only").forEach((el) => el.classList.toggle("hidden", !isAdmin));
+  document.querySelectorAll(".ondemand-only").forEach((el) => el.classList.toggle("hidden", !canOndemand()));
 
   loadFavorites();
   if (isAdmin) pollJobBadge();
@@ -538,7 +569,7 @@ async function renderFavorites(root) {
 }
 
 // ---------------------------------------------------------------------------
-// Views: Discover & URL Import (Admin)
+// Views: Discover & URL Import (Admin, or members allowed to play on demand)
 // ---------------------------------------------------------------------------
 
 const DISCOVER_CATEGORIES = [
@@ -550,6 +581,7 @@ const DISCOVER_CATEGORIES = [
   ["mood", "场景与原声"],
 ];
 const DISCOVER_STOREFRONTS = [["US", "美区 US"], ["TW", "台区 TW"], ["HK", "港区 HK"], ["CN", "国区 CN"], ["JP", "日区 JP"]];
+const SF_LABELS = new Map(DISCOVER_STOREFRONTS);
 const DISCOVER_SF_KEY = "auretone_discover_storefront";
 const DISCOVER_CACHE_MS = 10 * 60 * 1000;
 const DISCOVER_FEATURED_PLAYLISTS = 12; // fills whole rows of the 6/4/3/2-column .catalog-grid
@@ -595,6 +627,29 @@ async function enqueueCatalogSongs(items) {
   }
 }
 
+/** Play a catalog song in full, fetching it into the library first if needed. Returns true once it is in there. */
+async function playCatalogSong(it) {
+  if (!it.in_library && !canOndemand()) {
+    toast(ONDEMAND_DENIED, "warn");
+    return false;
+  }
+  if (!it.in_library) toast("正在获取无损音频并入库…", "ok");
+  player.listRequests += 1;
+  const request = player.listRequests;
+  try {
+    const url = `/api/apple/ondemand/${encodeURIComponent(it.apple_song_id)}?storefront=${encodeURIComponent(it.storefront || "")}`;
+    const res = await apiFetch(url, { method: "POST" });
+    if (res.fetched) pollJobBadge();
+    // Fetching takes a while: do not interrupt what the user picked in the meantime.
+    if (player.listRequests === request) player.playNow(res.track);
+    else toast(`「${res.track.title}」已入库`, "ok");
+    return true;
+  } catch (err) {
+    toast(err.message, "err");
+    return false;
+  }
+}
+
 /**
  * Render catalog songs as rows. `selectable` adds a checkbox per song, otherwise the chart rank is shown.
  * Returns { selected(), select(predicate), refresh() }.
@@ -616,18 +671,28 @@ function renderCatalogSongs(container, songs, { selectable = false, onChange = (
         </div>
       </div>
       <div class="tr-album">${esc(it.album)}</div>
-      <div class="catalog-badges">${traitPillHtml(it.audio_traits)}${it.in_library ? `<span class="pill ok">已在库</span>` : ""}</div>
+      <div class="catalog-badges">${traitPillHtml(it.audio_traits)}<span class="pill ok" data-owned>已在库</span></div>
       <div class="tr-dur">${fmtDurationMs(it.duration_ms)}</div>
       <div class="catalog-actions">
-        ${it.preview_url ? `<button class="icon-btn" data-prev type="button" title="试听 30 秒" aria-label="试听 ${esc(it.title)}">▶</button>` : ""}
-        <button class="btn btn-sm" data-dl type="button"></button>
+        <button class="icon-btn catalog-play" data-play type="button"></button>
+        ${isAdminUser() ? `<button class="btn btn-sm" data-dl type="button"></button>` : ""}
       </div>
     `;
     const box = row.querySelector("input");
     const dl = row.querySelector("[data-dl]");
+    const play = row.querySelector("[data-play]");
+    let fetching = false;
     const refresh = () => {
-      dl.disabled = !isNewSong(it);
-      dl.textContent = it.in_library ? "已在库" : (discoverQueued.has(it.ref_id) ? "已入队" : "入库");
+      row.querySelector("[data-owned]").classList.toggle("hidden", !it.in_library);
+      play.disabled = fetching;
+      play.innerHTML = fetching ? `<span class="spinner sm" aria-hidden="true"></span>` : "▶";
+      play.title = fetching ? "正在获取无损音频并入库…" : (it.in_library ? "播放" : "完整无损播放（自动入库）");
+      play.setAttribute("aria-label", `${play.title}：${it.title}`);
+      play.setAttribute("aria-busy", String(fetching));
+      if (dl) {
+        dl.disabled = fetching || !isNewSong(it);
+        dl.textContent = it.in_library ? "已在库" : (discoverQueued.has(it.ref_id) ? "已入队" : "入库");
+      }
       if (box && discoverQueued.has(it.ref_id)) box.checked = false;
       if (box) box.disabled = discoverQueued.has(it.ref_id);
     };
@@ -635,8 +700,20 @@ function renderCatalogSongs(container, songs, { selectable = false, onChange = (
       box.checked = isNewSong(it);
       box.addEventListener("change", onChange);
     }
-    if (it.preview_url) row.querySelector("[data-prev]").addEventListener("click", () => player.playPreview(it.preview_url, it));
-    dl.addEventListener("click", async () => {
+    play.addEventListener("click", async () => {
+      fetching = true;
+      refresh();
+      const wasNew = !it.in_library;
+      const owned = await playCatalogSong(it);
+      fetching = false;
+      if (owned && wasNew) {
+        it.in_library = true;
+        if (box) box.checked = false;
+      }
+      refresh();
+      onChange();
+    });
+    if (dl) dl.addEventListener("click", async () => {
       dl.disabled = true;
       await enqueueCatalogSongs([it]);
       refresh();
@@ -695,7 +772,7 @@ async function renderDiscover(root) {
     <div class="page-head">
       <div>
         <h1 class="page-title">发现与链接导入</h1>
-        <p class="page-sub">逛官方榜单与精选歌单，搜索目录，或粘贴单曲 / 专辑 / 歌单 / 歌手链接一键入队（支持跨区 ISRC 自动补缺）</p>
+        <p class="page-sub">逛官方榜单与精选歌单，搜索目录，或粘贴单曲 / 专辑 / 歌单 / 歌手链接；点 ▶ 即完整无损播放并自动入库（支持跨区 ISRC 自动补缺）</p>
       </div>
     </div>
 
@@ -767,10 +844,10 @@ async function renderDiscover(root) {
           <div class="row-item-title">${esc(res.title)} <span class="pill neutral">${esc(res.storefront)}</span></div>
           <div class="row-item-sub">${esc(res.subtitle)} · 艺人 ID: ${esc(res.artist_id)}</div>
         </div>
-        <button class="btn btn-primary btn-sm" id="subFromUrlBtn" type="button">直接订阅该歌手</button>
+        ${isAdminUser() ? `<button class="btn btn-primary btn-sm" id="subFromUrlBtn" type="button">直接订阅该歌手</button>` : ""}
       </div>
     `;
-    $("subFromUrlBtn").addEventListener("click", async (e) => {
+    if (isAdminUser()) $("subFromUrlBtn").addEventListener("click", async (e) => {
       e.target.disabled = true;
       try {
         await apiFetch("/api/subscriptions", { method: "POST", body: { artist_id: res.artist_id, name: res.title, preferred_storefront: res.storefront } });
@@ -785,7 +862,7 @@ async function renderDiscover(root) {
 
   const renderSongsPreview = (res, returnTo) => {
     const items = res.items || [];
-    const owned = items.filter((it) => it.in_library).length;
+    const canQueue = isAdminUser(); // bulk downloads stay with the admin; authorized members play song by song
     previewBox.innerHTML = `
       <div class="preview-panel">
         <div class="preview-head">
@@ -793,12 +870,12 @@ async function renderDiscover(root) {
           <div class="row-item-main">
             <div class="row-item-title">${esc(res.title)} <span class="pill neutral">${esc(res.storefront)}</span></div>
             <div class="row-item-sub">${esc(res.subtitle)}</div>
-            <div class="preview-summary">已在库 ${owned} 首 · 可新增 ${items.length - owned} 首</div>
+            <div class="preview-summary"></div>
           </div>
           <div class="row-actions">
-            <button class="btn btn-sm" data-act="new" type="button">全选未入库</button>
+            ${canQueue ? `<button class="btn btn-sm" data-act="new" type="button">全选未入库</button>
             <button class="btn btn-sm" data-act="none" type="button">全不选</button>
-            <button class="btn btn-sm btn-primary" data-act="go" type="button"></button>
+            <button class="btn btn-sm btn-primary" data-act="go" type="button"></button>` : ""}
             <button class="icon-btn" data-act="close" type="button" title="收起" aria-label="收起曲目预览">✕</button>
           </div>
         </div>
@@ -808,24 +885,29 @@ async function renderDiscover(root) {
     const act = (name) => previewBox.querySelector(`[data-act="${name}"]`);
     const go = act("go");
     const sync = () => {
+      const owned = items.filter((it) => it.in_library).length;
+      previewBox.querySelector(".preview-summary").textContent = `已在库 ${owned} 首 · 可新增 ${items.length - owned} 首`;
+      if (!canQueue) return;
       const n = list.selected().length;
       go.textContent = `立即入队 (${n})`;
       go.disabled = n === 0;
     };
-    const list = renderCatalogSongs(previewBox.querySelector(".preview-rows"), items, { selectable: true, onChange: () => sync() });
-    act("new").addEventListener("click", () => { list.select(isNewSong); sync(); });
-    act("none").addEventListener("click", () => { list.select(() => false); sync(); });
+    const list = renderCatalogSongs(previewBox.querySelector(".preview-rows"), items, { selectable: canQueue, onChange: () => sync() });
     act("close").addEventListener("click", () => {
       previewSeq += 1;
       previewBox.innerHTML = "";
       if (returnTo !== null) canvas.scrollTop = returnTo;
     });
-    go.addEventListener("click", async () => {
-      go.disabled = true;
-      await enqueueCatalogSongs(list.selected());
-      list.refresh();
-      sync();
-    });
+    if (canQueue) {
+      act("new").addEventListener("click", () => { list.select(isNewSong); sync(); });
+      act("none").addEventListener("click", () => { list.select(() => false); sync(); });
+      go.addEventListener("click", async () => {
+        go.disabled = true;
+        await enqueueCatalogSongs(list.selected());
+        list.refresh();
+        sync();
+      });
+    }
     sync();
   };
 
@@ -914,9 +996,10 @@ async function renderDiscover(root) {
       hubSection("热门专辑").appendChild(grid);
     }
     if (songs.length) {
-      const sec = hubSection(`热门单曲 Top ${songs.length}`, `<button class="btn btn-sm btn-primary" type="button"></button>`);
+      const sec = hubSection(`热门单曲 Top ${songs.length}`, isAdminUser() ? `<button class="btn btn-sm btn-primary" type="button"></button>` : "");
       const allBtn = sec.querySelector("button");
       const sync = () => {
+        if (!allBtn) return;
         const n = songs.filter(isNewSong).length;
         allBtn.textContent = n ? `一键入队全部未入库曲目 (${n})` : "榜单曲目均已入库或入队";
         allBtn.disabled = n === 0;
@@ -924,7 +1007,7 @@ async function renderDiscover(root) {
       const rows = document.createElement("div");
       sec.appendChild(rows);
       const list = renderCatalogSongs(rows, songs, { onChange: sync });
-      allBtn.addEventListener("click", async () => {
+      if (allBtn) allBtn.addEventListener("click", async () => {
         allBtn.disabled = true;
         await enqueueCatalogSongs(songs.filter(isNewSong));
         list.refresh();
@@ -1500,6 +1583,7 @@ async function renderJobs(root) {
         ? `<span class="pill hires">Hi-Res ${r.bit_depth || 24}bit/${r.sample_rate ? `${(r.sample_rate / 1000).toFixed(r.sample_rate % 1000 ? 1 : 0)}kHz` : ""}</span>`
         : (r.quality_tier === "LOSSLESS" ? `<span class="pill lossless">${esc((r.codec || "FLAC").toUpperCase())}</span>` : "");
       const sizeTag = r.file_size ? `<span class="pill neutral">${esc(fmtBytes(r.file_size))}</span>` : "";
+      const kindTag = j.kind === "ondemand" ? `<span class="pill neutral">在线点播</span>` : "";
       const timeTag = r.elapsed_secs ? `<span class="pill neutral">${esc(r.elapsed_secs)}s</span>` : "";
 
       let liveHtml = "";
@@ -1529,6 +1613,7 @@ async function renderJobs(root) {
             ${specTag}
             ${sizeTag}
             ${timeTag}
+            ${kindTag}
           </div>
           <div class="row-item-sub">${esc([p.artist, p.album].filter(Boolean).join(" · "))}${j.error ? ` — ${esc(j.error)}` : (r.file_path ? ` · ${esc(r.file_path)}` : "")}</div>
           ${liveHtml}
@@ -1986,6 +2071,16 @@ async function renderSettings(root) {
       <div class="check-row">
         <label><input type="checkbox" id="cfgWriteLrc" ${s.write_lrc ? "checked" : ""} /> 同时写出同名外置 .lrc 同步歌词（另自动内嵌歌词与封面）</label>
       </div>
+      <div class="toolbar">
+        <label class="field" style="flex:1;min-width:260px;max-width:420px;">
+          <span>OpenSubsonic 客户端榜单映射区服</span>
+          <select id="cfgSubsonicSf">
+            <option value="">跟随首选账号区服</option>
+            ${["TW", "US", "HK", "CN", "JP"].map((id) => `<option value="${id}" ${s.subsonic_storefront === id ? "selected" : ""}>${esc(SF_LABELS.get(id))}</option>`).join("")}
+          </select>
+          <span class="field-hint">决定 Arpeggi 等客户端歌单页里的 [榜单] / [精选] 与在线搜索来自哪个地区。</span>
+        </label>
+      </div>
       <div class="check-row">
         <label><input type="checkbox" id="cfgAutoSync" ${s.auto_sync_subscriptions ? "checked" : ""} /> 定时自动同步已启用的订阅歌手，发现新歌与缺口</label>
         <label>每 <input type="number" id="cfgAutoSyncHours" value="${esc(s.auto_sync_interval_hours)}" min="6" max="168" style="width:76px;padding:6px 8px;" aria-label="自动同步间隔（小时）" /> 小时</label>
@@ -2089,6 +2184,7 @@ async function renderSettings(root) {
         auto_sync_subscriptions: $("cfgAutoSync").checked,
         auto_sync_interval_hours: Number($("cfgAutoSyncHours").value || 24),
         auto_enqueue_synced: $("cfgAutoEnqueue").checked,
+        subsonic_storefront: $("cfgSubsonicSf").value,
       },
     });
     $("cfgAutoSyncHours").value = saved.settings.auto_sync_interval_hours; // the server clamps it to 6–168
@@ -2128,10 +2224,26 @@ async function renderSettings(root) {
         </div>
       </div>
       <div class="row-actions">
+        ${u.role === "admin"
+          ? `<span class="field-hint">管理员默认可点播库外歌曲</span>`
+          : `<label class="switch"><input type="checkbox" role="switch" data-ondemand ${u.can_ondemand_download ? "checked" : ""} /><span>允许库外点播入库</span></label>`}
         ${!isSelf ? `<button class="btn btn-sm" data-toggle-act type="button">${u.is_active ? "停用" : "启用"}</button>` : ""}
         ${!isSelf ? `<button class="btn btn-sm btn-danger-ghost" data-del type="button">删除</button>` : ""}
       </div>
     `;
+    const odSwitch = row.querySelector("[data-ondemand]");
+    if (odSwitch) odSwitch.addEventListener("change", async () => {
+      const allowed = odSwitch.checked;
+      odSwitch.disabled = true;
+      try {
+        await apiFetch(`/api/users/${u.id}`, { method: "PATCH", body: { can_ondemand_download: allowed } });
+        toast(`已${allowed ? "允许" : "禁止"}「${u.display_name}」点播库外歌曲`, "ok");
+      } catch (err) {
+        odSwitch.checked = !allowed;
+        toast(err.message, "err");
+      }
+      odSwitch.disabled = false;
+    });
     const tBtn = row.querySelector("[data-toggle-act]");
     if (tBtn) tBtn.addEventListener("click", async () => { await apiFetch(`/api/users/${u.id}`, { method: "PATCH", body: { is_active: !u.is_active } }); renderSettings(root); });
     const dBtn = row.querySelector("[data-del]");
@@ -2158,7 +2270,8 @@ async function renderSettings(root) {
         </div>
       `;
       $("copyRawTokBtn").addEventListener("click", async () => {
-        try { await navigator.clipboard.writeText(raw); toast("已复制令牌到剪贴板", "ok"); } catch (_) { toast("请手动选中上方令牌复制", "warn"); }
+        if (await copyText(raw)) toast("已复制令牌到剪贴板", "ok");
+        else toast("请手动选中上方令牌复制", "warn");
       });
       toast("API 令牌已签发", "ok");
       // Refresh token list without clearing the one-time reveal box
@@ -2205,6 +2318,67 @@ async function renderSettings(root) {
     });
   }
   renderTokenList(tokRes.tokens || []);
+}
+
+// ---------------------------------------------------------------------------
+// OpenSubsonic Client Access (account modal)
+// ---------------------------------------------------------------------------
+
+let subsonicPassword = "";
+let subsonicResetTimer = null;
+
+function renderSubsonicPassword(visible) {
+  $("subPass").textContent = visible ? subsonicPassword : "•".repeat(subsonicPassword.length);
+  $("subPassToggle").textContent = visible ? "隐藏" : "显示";
+  $("subPassToggle").setAttribute("aria-pressed", String(visible));
+}
+
+function disarmSubsonicReset() {
+  clearTimeout(subsonicResetTimer);
+  subsonicResetTimer = null;
+  $("subReset").textContent = "重新生成口令";
+}
+
+async function loadSubsonicCredential({ reset = false } = {}) {
+  $("subServer").textContent = window.location.origin;
+  $("subMsg").textContent = "";
+  try {
+    const { credential } = await apiFetch(`/api/me/subsonic${reset ? "/reset" : ""}`, { method: reset ? "POST" : "GET" });
+    $("subUser").textContent = credential.username;
+    subsonicPassword = credential.password;
+    renderSubsonicPassword(reset);
+    if (reset) toast("已生成新口令，请在客户端里更新", "ok");
+  } catch (err) {
+    $("subMsg").textContent = err.message;
+  }
+}
+
+function closeAccountModal() {
+  $("accountModal").classList.add("hidden");
+  subsonicPassword = "";
+  renderSubsonicPassword(false);
+  disarmSubsonicReset();
+}
+
+function bindSubsonicPanel() {
+  $("subPassToggle").addEventListener("click", () => renderSubsonicPassword($("subPassToggle").getAttribute("aria-pressed") !== "true"));
+  [["subServerCopy", "服务器地址", () => $("subServer").textContent],
+    ["subUserCopy", "用户名", () => $("subUser").textContent],
+    ["subPassCopy", "专用口令", () => subsonicPassword]].forEach(([id, label, value]) => {
+    $(id).addEventListener("click", async () => {
+      if (await copyText(value())) toast(`已复制${label}`, "ok");
+      else toast("复制失败，请手动选中复制", "warn");
+    });
+  });
+  $("subReset").addEventListener("click", () => { // a second click confirms: connected clients stop working
+    if (subsonicResetTimer) {
+      disarmSubsonicReset();
+      loadSubsonicCredential({ reset: true });
+      return;
+    }
+    $("subReset").textContent = "确认重新生成？旧口令将立即失效";
+    subsonicResetTimer = setTimeout(disarmSubsonicReset, 5000);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -2265,11 +2439,13 @@ function bindGlobalEvents() {
     $("meNewPass").value = "";
     $("meMsg").textContent = "";
     $("accountModal").classList.remove("hidden");
+    loadSubsonicCredential();
   });
-  $("accountModalClose").addEventListener("click", () => $("accountModal").classList.add("hidden"));
+  $("accountModalClose").addEventListener("click", closeAccountModal);
+  bindSubsonicPanel();
   $("logoutBtn").addEventListener("click", async () => {
     await apiFetch("/api/auth/logout", { method: "POST" });
-    $("accountModal").classList.add("hidden");
+    closeAccountModal();
     state.user = null;
     showAuthGate(false);
   });
@@ -2289,12 +2465,13 @@ function bindGlobalEvents() {
         },
       });
       state.user = res.user;
+      $("subUser").textContent = res.user.username;
       $("userDisplayName").textContent = res.user.display_name || res.user.username;
       $("userAvatar").textContent = (res.user.display_name || res.user.username).slice(0, 1).toUpperCase();
       msg.textContent = "账号信息已更新";
       msg.className = "form-msg ok";
       toast("用户名/密码更新成功", "ok");
-      setTimeout(() => $("accountModal").classList.add("hidden"), 600);
+      setTimeout(closeAccountModal, 600);
     } catch (err) {
       msg.textContent = err.message;
     }

@@ -190,7 +190,7 @@ class AccountPool:
             rows = conn.execute(f"SELECT * FROM accounts {_POOL_ORDER}").fetchall()
         out = [self._hydrate(r, now=now, today=today) for r in rows]
         # Persist any newly detected storefronts lazily
-        updates = [(a["storefront"], a["id"]) for a in out if a["detected_storefront"] and a["detected_storefront"] != ""]
+        updates = [(a["storefront"], a["id"]) for a, r in zip(out, rows) if a["detected_storefront"] and a["storefront"] != r["storefront"]]
         if updates:
             with self.db.write() as conn:
                 for sf, aid in updates:

@@ -21,6 +21,9 @@ SESSION_COOKIE_NAME = "auretone_session"
 RO_TOKEN_PREFIX = "at_ro_"
 RW_TOKEN_PREFIX = "at_rw_"
 VALID_TOKEN_SCOPES = {"read_only", "library_write"}
+SUBSONIC_PASSWORD_LEN = 22
+# No look-alikes (0/O, 1/l/I): the password may have to be typed on a phone.
+SUBSONIC_PASSWORD_ALPHABET = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
 class AuthError(Exception):
@@ -83,9 +86,15 @@ def _public_user(row: Any) -> dict[str, Any]:
         "display_name": row["display_name"] or row["username"],
         "role": row["role"],
         "is_active": bool(row["is_active"]),
+        "can_ondemand_download": bool(row["can_ondemand_download"]),
+        "effective_can_ondemand_download": row["role"] == "admin" or bool(row["can_ondemand_download"]),
         "created_at": int(row["created_at"]),
         "updated_at": int(row["updated_at"]),
     }
+
+
+def _new_subsonic_password() -> str:
+    return "".join(secrets.choice(SUBSONIC_PASSWORD_ALPHABET) for _ in range(SUBSONIC_PASSWORD_LEN))
 
 
 class AuthService:
@@ -240,7 +249,15 @@ class AuthService:
             rows = conn.execute("SELECT * FROM users ORDER BY created_at ASC").fetchall()
         return [_public_user(r) for r in rows]
 
-    def create_user(self, username: str, password: str, *, display_name: str = "", role: str = "member") -> dict[str, Any]:
+    def create_user(
+        self,
+        username: str,
+        password: str,
+        *,
+        display_name: str = "",
+        role: str = "member",
+        can_ondemand_download: bool = False,
+    ) -> dict[str, Any]:
         uname = validate_username(username)
         pw = validate_password(password)
         if role not in ("admin", "member"):
@@ -253,9 +270,9 @@ class AuthService:
             if exists:
                 raise AuthError("username_taken", "该用户名已存在", 409)
             conn.execute(
-                "INSERT INTO users (id, username, display_name, password_hash, role, is_active, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-                (uid, uname, dname, hash_password(pw), role, now, now),
+                "INSERT INTO users (id, username, display_name, password_hash, role, is_active, can_ondemand_download, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)",
+                (uid, uname, dname, hash_password(pw), role, 1 if can_ondemand_download else 0, now, now),
             )
             row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
         return _public_user(row)
@@ -268,6 +285,7 @@ class AuthService:
         role: str | None = None,
         is_active: bool | None = None,
         reset_password: str | None = None,
+        can_ondemand_download: bool | None = None,
     ) -> dict[str, Any]:
         now = int(time.time())
         with self.db.write() as conn:
@@ -290,6 +308,7 @@ class AuthService:
                     raise AuthError("last_admin", "系统至少需要保留一位启用中的管理员", 400)
 
             new_display = row["display_name"] if display_name is None else (display_name.strip()[:64] or row["username"])
+            new_ondemand = bool(row["can_ondemand_download"]) if can_ondemand_download is None else can_ondemand_download
             new_hash = row["password_hash"]
             revoke_sessions = not new_active
             if reset_password is not None and reset_password != "":
@@ -297,8 +316,9 @@ class AuthService:
                 revoke_sessions = True
 
             conn.execute(
-                "UPDATE users SET display_name = ?, role = ?, is_active = ?, password_hash = ?, updated_at = ? WHERE id = ?",
-                (new_display, new_role, 1 if new_active else 0, new_hash, now, target_user_id),
+                "UPDATE users SET display_name = ?, role = ?, is_active = ?, can_ondemand_download = ?, password_hash = ?, "
+                "updated_at = ? WHERE id = ?",
+                (new_display, new_role, 1 if new_active else 0, 1 if new_ondemand else 0, new_hash, now, target_user_id),
             )
             if revoke_sessions:
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
@@ -320,6 +340,81 @@ class AuthService:
                 if int(other_admins) == 0:
                     raise AuthError("last_admin", "不能删除最后一位管理员", 400)
             conn.execute("DELETE FROM users WHERE id = ?", (target_user_id,))
+
+    # ---- OpenSubsonic client credentials ----------------------------------
+
+    @staticmethod
+    def _public_subsonic_credential(row: Any) -> dict[str, Any]:
+        return {
+            "username": row["username"],
+            "password": row["subsonic_password"],
+            "created_at": int(row["created_at"]),
+            "updated_at": int(row["updated_at"]),
+        }
+
+    def _write_subsonic_credential(self, user_id: str, *, replace: bool) -> dict[str, Any]:
+        now = int(time.time())
+        on_conflict = (
+            "DO UPDATE SET subsonic_password = excluded.subsonic_password, updated_at = excluded.updated_at"
+            if replace
+            else "DO NOTHING"
+        )
+        with self.db.write() as conn:
+            if not conn.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone():
+                raise AuthError("not_found", "用户不存在", 404)
+            conn.execute(
+                "INSERT INTO subsonic_credentials (user_id, subsonic_password, created_at, updated_at) "
+                f"VALUES (?, ?, ?, ?) ON CONFLICT(user_id) {on_conflict}",
+                (user_id, _new_subsonic_password(), now, now),
+            )
+            row = conn.execute(
+                "SELECT c.*, u.username FROM subsonic_credentials c JOIN users u ON u.id = c.user_id WHERE c.user_id = ?",
+                (user_id,),
+            ).fetchone()
+        return self._public_subsonic_credential(row)
+
+    def get_or_create_subsonic_credential(self, user_id: str) -> dict[str, Any]:
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT c.*, u.username FROM subsonic_credentials c JOIN users u ON u.id = c.user_id WHERE c.user_id = ?",
+                (user_id,),
+            ).fetchone()
+        return self._public_subsonic_credential(row) if row else self._write_subsonic_credential(user_id, replace=False)
+
+    def reset_subsonic_credential(self, user_id: str) -> dict[str, Any]:
+        return self._write_subsonic_credential(user_id, replace=True)
+
+    def authenticate_subsonic(
+        self,
+        username: str,
+        *,
+        password: str | None = None,
+        token: str | None = None,
+        salt: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Check Subsonic `t`+`s` or `p` (plain or `enc:<hex>`) against the dedicated client password only."""
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT u.*, c.subsonic_password FROM users u JOIN subsonic_credentials c ON c.user_id = u.id "
+                "WHERE u.username = ?",
+                ((username or "").strip(),),
+            ).fetchone()
+        # Unknown users go through the same comparison with a throwaway secret.
+        secret = row["subsonic_password"] if row else _new_subsonic_password()
+        if token and salt:
+            expected = hashlib.md5((secret + salt).encode("utf-8"), usedforsecurity=False).hexdigest()
+            supplied = token.strip().lower()
+        elif password:
+            expected, supplied = secret, password
+            if password.startswith("enc:"):
+                try:
+                    supplied = bytes.fromhex(password[4:]).decode("utf-8")
+                except ValueError:
+                    return None
+        else:
+            return None
+        matches = hmac.compare_digest(expected.encode("utf-8"), supplied.encode("utf-8", "replace"))
+        return _public_user(row) if (matches and row and row["is_active"]) else None
 
     # ---- Read-only API tokens (at_ro_) -----------------------------------
 

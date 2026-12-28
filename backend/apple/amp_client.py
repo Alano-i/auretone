@@ -13,7 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait
-from typing import Any
+from typing import Any, Callable
 
 from backend.config import AuretoneConfig
 from backend.pipeline.filters import clean_one_line
@@ -26,6 +26,7 @@ USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36
 MAX_AMP_BYTES = 8 * 1024 * 1024
 MAX_COVER_BYTES = 12 * 1024 * 1024
 ALLOWED_APPLE_HOSTS = ("music.apple.com", "itunes.apple.com")
+APPLE_ARTWORK_DOMAINS = ("mzstatic.com", "music.apple.com")
 DISCOVER_TTL_SECS = 900.0
 DISCOVER_DEADLINE_SECS = 25.0
 DISCOVER_MAX_PLAYLISTS = 20
@@ -49,6 +50,18 @@ class AmpHttpError(RuntimeError):
     def __init__(self, status: int) -> None:
         super().__init__(f"Apple Music amp-api HTTP {status}")
         self.status = status
+
+
+class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only if the target passes the same check as the original URL."""
+
+    def __init__(self, is_allowed: Callable[[str], bool]) -> None:
+        self._is_allowed = is_allowed
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        if not self._is_allowed(newurl):
+            raise urllib.error.HTTPError(newurl, code, "redirect to a disallowed host", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def parse_apple_music_url(url: str) -> dict[str, str]:
@@ -205,13 +218,6 @@ def normalize_amp_song(song: dict[str, Any], storefront: str, lang: str) -> dict
     if not title or not artist:
         return None
     view_url = _strip_lang_query(attrs.get("url"))
-    preview_url = ""
-    previews = attrs.get("previews")
-    if isinstance(previews, list):
-        for entry in previews:
-            if isinstance(entry, dict) and str(entry.get("url") or "").strip():
-                preview_url = str(entry["url"]).strip()
-                break
     cover_url = ""
     art = attrs.get("artwork")
     if isinstance(art, dict) and str(art.get("url") or "").strip():
@@ -239,7 +245,6 @@ def normalize_amp_song(song: dict[str, Any], storefront: str, lang: str) -> dict
         "audio_traits": [str(t) for t in audio_traits if t],
         "has_lyrics": bool(attrs.get("hasLyrics")),
         "cover_url": cover_url,
-        "preview_url": preview_url,
         "view_url": view_url,
     }
 
@@ -628,7 +633,6 @@ class AmpCatalogClient:
         if not data or not isinstance(data[0], dict):
             return None
         attrs = data[0].get("attributes") if isinstance(data[0].get("attributes"), dict) else {}
-        art = attrs.get("artwork") if isinstance(attrs.get("artwork"), dict) else {}
         tracks: list[dict[str, Any]] = []
         offset = 0
         while offset < max_tracks:
@@ -652,10 +656,19 @@ class AmpCatalogClient:
             "playlist_id": pid,
             "title": clean_one_line(attrs.get("name"), 300),
             "curator": clean_one_line(attrs.get("curatorName"), 200),
-            "cover_url": str(art.get("url") or "").replace("{w}", "600").replace("{h}", "600"),
+            "cover_url": _artwork_url(attrs, 600),
             "storefront": storefront.upper(),
             "tracks": tracks,
         }
+
+    def cached_playlist_detail(self, playlist_id: str, storefront: str, lang: str) -> dict[str, Any] | None:
+        """``playlist_detail`` for clients that list and reopen the same playlists over and over."""
+        return self._cached(
+            ("playlist_detail", playlist_id, storefront.lower(), lang),
+            DISCOVER_TTL_SECS,
+            lambda: self.playlist_detail(playlist_id, storefront, lang),
+            stale_on_error=True,
+        )
 
     def lookup_songs_by_isrc(self, isrc: str, storefront: str, lang: str) -> list[dict[str, Any]]:
         """Cross-region ISRC lookup: locate the exact equivalent track in another Apple Music storefront."""
@@ -671,12 +684,25 @@ class AmpCatalogClient:
 
         return self._cached(("isrc", code, cc, lang), 600.0, _load)
 
+    def is_artwork_url(self, url: str) -> bool:
+        """Only Apple's artwork CDN over HTTPS, or the configured catalog endpoints themselves."""
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            own_origins = [urllib.parse.urlsplit(base) for base in (self.cfg.amp_api_base, self.cfg.amp_web_base)]
+        except ValueError:
+            return False
+        if any((parsed.scheme, parsed.netloc) == (own.scheme, own.netloc) for own in own_origins):
+            return True
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme == "https" and any(host == d or host.endswith("." + d) for d in APPLE_ARTWORK_DOMAINS)
+
     def fetch_cover(self, url: str) -> bytes:
         clean = (url or "").strip()
-        if not re.match(r"^https?://", clean, re.IGNORECASE):
+        if not self.is_artwork_url(clean):
             return b""
         req = urllib.request.Request(clean, headers={"User-Agent": USER_AGENT, "Accept": "image/*"})
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        opener = urllib.request.build_opener(_CheckedRedirects(self.is_artwork_url))
+        with opener.open(req, timeout=self.timeout) as resp:
             raw = resp.read(MAX_COVER_BYTES + 1)
         if len(raw) > MAX_COVER_BYTES:
             return b""

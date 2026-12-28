@@ -19,6 +19,7 @@ from backend.config import AuretoneConfig
 from backend.db import Database
 from backend.pipeline.audio import atomic_install_track, prepare_cover_bytes, transcode_or_remux, write_tags_and_cover
 from backend.pipeline.filters import build_target_relpath, clean_one_line, normalize_artist_token, normalize_title
+from backend.pipeline.matcher import match_library_tracks
 from backend.pipeline.scanner import LibraryScanner
 
 
@@ -149,6 +150,7 @@ class JobQueueWorker:
             "auto_enqueue_synced": False,
             "last_auto_sync_at": 0,
             "theme": "auto",
+            "subsonic_storefront": "",  # charts and searches in OpenSubsonic clients; "" follows the preferred account
         }
 
     def current_settings(self) -> dict[str, Any]:
@@ -212,43 +214,11 @@ class JobQueueWorker:
         return matches
 
     def annotate_in_library(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Return copies of catalog songs with `in_library` set, using a few batched queries.
+        """Return copies of catalog songs with `in_library` set.
 
-        Covers every match find_existing_track() makes (so nothing shown as new is skipped on enqueue), and also
-        matches on the track artist, e.g. a song that is only filed under a "Various Artists" compilation.
+        Covers every match find_existing_track() makes, so nothing shown as new is skipped on enqueue.
         """
-        isrcs = {clean_one_line(it.get("isrc"), 32).upper() for it in items} - {""}
-        apple_ids = {clean_one_line(it.get("apple_song_id"), 32) for it in items} - {""}
-        titles = {normalize_title(it.get("title")) for it in items} - {""}
-        known_songs: set[tuple[str, str]] = set()
-
-        with self.db.read() as conn:
-
-            def _select(sql: str, values: set[str]) -> list[Any]:
-                ordered = sorted(values)
-                rows: list[Any] = []
-                for i in range(0, len(ordered), 500):
-                    chunk = ordered[i : i + 500]
-                    rows += conn.execute(sql.format(",".join("?" * len(chunk))), chunk).fetchall()
-                return rows
-
-            known_isrcs = {r["code"] for r in _select("SELECT UPPER(isrc) AS code FROM tracks WHERE UPPER(isrc) IN ({})", isrcs)}
-            known_ids = {r["apple_song_id"] for r in _select("SELECT apple_song_id FROM tracks WHERE apple_song_id IN ({})", apple_ids)}
-            for r in _select("SELECT title_norm, artist, album_artist_norm FROM tracks WHERE title_norm IN ({})", titles):
-                known_songs.add((r["title_norm"], r["album_artist_norm"]))
-                known_songs.add((r["title_norm"], normalize_artist_token(r["artist"])))
-
-        out: list[dict[str, Any]] = []
-        for it in items:
-            title = normalize_title(it.get("title"))
-            artists = {normalize_artist_token(it.get("artist")), normalize_artist_token(it.get("album_artist"))} - {""}
-            found = (
-                clean_one_line(it.get("isrc"), 32).upper() in known_isrcs
-                or clean_one_line(it.get("apple_song_id"), 32) in known_ids
-                or any((title, a) in known_songs for a in artists)
-            )
-            out.append({**it, "in_library": found})
-        return out
+        return [{**it, "in_library": row is not None} for it, row in zip(items, match_library_tracks(self.db, items))]
 
     def enqueue_batch(self, items: list[dict[str, Any]], *, user_id: str = "", priority: int = 100) -> dict[str, Any]:
         now = int(time.time())
@@ -547,9 +517,6 @@ class JobQueueWorker:
                         self.cfg.trash_dir.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(str(old_file), str(self.cfg.trash_dir / f"upg-{replace_track_id[-6:]}-{old_file.name}"))
                         replaced_old_path = str(old_row["file_path"])
-                    if old_file != dest_audio.resolve():
-                        with self.db.write() as conn:
-                            conn.execute("DELETE FROM tracks WHERE id = ?", (replace_track_id,))
 
             lrc_written = atomic_install_track(
                 processed,
@@ -558,6 +525,9 @@ class JobQueueWorker:
                 write_lrc=write_lrc,
             )
             indexed = self.scanner.index_single_file(dest_audio)
+            if replace_track_id:
+                with self.db.write() as conn:
+                    self.db.replace_track(conn, replace_track_id, indexed["id"])
             res = {
                 "action": "upgraded" if replace_track_id else "imported",
                 "replaced_track_id": replace_track_id,

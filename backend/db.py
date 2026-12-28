@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')),
     is_active INTEGER NOT NULL DEFAULT 1,
+    can_ondemand_download INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -127,6 +128,35 @@ CREATE TABLE IF NOT EXISTS user_play_history (
 );
 CREATE INDEX IF NOT EXISTS idx_history_user_time ON user_play_history(user_id, played_at DESC);
 
+-- Dedicated client password: Subsonic token auth needs the server to know the plaintext, so the web password
+-- (scrypt only) is never accepted there and never stored here.
+CREATE TABLE IF NOT EXISTS subsonic_credentials (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    subsonic_password TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_playlists (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    comment TEXT NOT NULL DEFAULT '',
+    is_public INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_playlists_user ON user_playlists(user_id);
+
+CREATE TABLE IF NOT EXISTS user_playlist_items (
+    playlist_id TEXT NOT NULL REFERENCES user_playlists(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    added_at INTEGER NOT NULL,
+    PRIMARY KEY (playlist_id, position)
+);
+CREATE INDEX IF NOT EXISTS idx_user_playlist_items_track ON user_playlist_items(track_id);
+
 CREATE TABLE IF NOT EXISTS subscriptions (
     artist_id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -200,6 +230,7 @@ class Database:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_lock = threading.RLock()
+        self.generation = 0  # bumped after every committed write, so readers can cache derived snapshots
         self.init_schema()
 
     def connect(self) -> sqlite3.Connection:
@@ -213,6 +244,9 @@ class Database:
     def init_schema(self) -> None:
         with self.write() as conn:
             conn.executescript(SCHEMA_SQL)
+            user_columns = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+            if "can_ondemand_download" not in user_columns:
+                conn.execute("ALTER TABLE users ADD COLUMN can_ondemand_download INTEGER NOT NULL DEFAULT 0")
             # Upgrade legacy v0.1.4 api_tokens CHECK constraint so 'library_write' scope is allowed.
             row = conn.execute(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'api_tokens'"
@@ -256,8 +290,18 @@ class Database:
             try:
                 with conn:
                     yield conn
+                self.generation += 1
             finally:
                 conn.close()
+
+    @staticmethod
+    def replace_track(conn: sqlite3.Connection, old_id: str, new_id: str) -> None:
+        """Drop a track whose file moved to a new path (and so a new ID), keeping what users attached to it."""
+        if old_id == new_id:
+            return
+        for table in ("user_favorites", "user_play_history", "user_playlist_items"):
+            conn.execute(f"UPDATE OR IGNORE {table} SET track_id = ? WHERE track_id = ?", (new_id, old_id))
+        conn.execute("DELETE FROM tracks WHERE id = ?", (old_id,))
 
     # ---- settings helpers -------------------------------------------------
 

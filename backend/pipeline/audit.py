@@ -504,12 +504,13 @@ class LibraryAuditService:
                 if old_lrc.is_file():
                     shutil.move(str(old_lrc), str(dst_path.with_suffix(".lrc")))
                 prune_empty_parents(old_parent, music_root)
-                with self.db.write() as conn:
-                    conn.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
                 final_path = dst_path
                 moved = True
 
         indexed = self.scanner.index_single_file(final_path)
+        if moved:
+            with self.db.write() as conn:
+                self.db.replace_track(conn, track_id, indexed["id"])
         return {"track": indexed, "moved": moved}
 
     def batch_normalize_paths(self, track_ids: list[str]) -> dict[str, Any]:
