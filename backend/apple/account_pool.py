@@ -306,6 +306,10 @@ class AccountPool:
         )
         return eligible
 
+    def remaining_quota(self) -> int:
+        """Songs all usable accounts together may still download today."""
+        return sum(a["daily_remaining"] for a in self.select_candidates())
+
     def default_storefront(self) -> str:
         cands = self.select_candidates()
         if cands:

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -26,15 +27,18 @@ from backend.auth import SESSION_COOKIE_NAME, AuthError, AuthService
 from backend.config import AuretoneConfig
 from backend.db import Database
 from backend.pipeline.audit import AuditError, LibraryAuditService
+from backend.pipeline.faststream import FastStream
 from backend.pipeline.lyrics import read_track_lyrics, resolve_music_file
 from backend.pipeline.ondemand import FORBIDDEN_MESSAGE, OnDemandError, OnDemandStreamService
+from backend.pipeline.playcontext import CONTEXT_SONGS
 from backend.pipeline.scanner import LibraryScanner
-from backend.streaming import file_response
+from backend.streaming import file_response, is_continuation, transcode_response
 from backend.subsonic.featured import OfficialPlaylists
 from backend.subsonic.library import SUBSONIC_STOREFRONTS, SubsonicLibrary
 from backend.subsonic.router import create_subsonic_router
-from backend.workers.queue import JobQueueWorker
+from backend.workers.queue import ALBUM_AUTOCOMPLETE_MODES, JobQueueWorker
 
+PLAY_CONTEXT_PATTERN = "^(album|playlist|search)?$"
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
 
@@ -126,6 +130,23 @@ class UpdateSettingsRequest(BaseModel):
     theme: str | None = None
     subsonic_storefront: str | None = None
     subsonic_chart_storefronts: list[str] | None = Field(default=None, max_length=50)
+    ondemand_prefetch_count: int | None = None
+    auto_complete_album_mode: str | None = None
+    auto_complete_album_max_tracks: int | None = None
+    auto_quota_reserve: int | None = None
+
+
+class PlayContextSong(BaseModel):
+    id: str = Field(pattern=r"^(am-song-[0-9]{1,20}|trk_[0-9a-f]{1,64})$")
+    isrc: str = Field(default="", max_length=32)
+
+
+class PlayContextRequest(BaseModel):
+    kind: str = Field(pattern="^(album|playlist)$")
+    key: str = Field(min_length=1, max_length=200)
+    songs: list[PlayContextSong] = Field(max_length=CONTEXT_SONGS)
+    album_id: str = Field(default="", pattern="^[0-9]{0,20}$")
+    storefront: str = Field(default="", max_length=16)
 
 
 class EnqueueDownloadRequest(BaseModel):
@@ -267,6 +288,37 @@ def _format_track_row(row: Any) -> dict[str, Any]:
     }
 
 
+def _format_stream(stream: FastStream, adam_id: str) -> dict[str, Any]:
+    """The same summary for a song that is not in the library yet; its ID, lyrics and cover hash come with the archive."""
+    song, info = stream.song, stream.info
+    artist = song.get("artist") or ""
+    return {
+        "id": f"am-song-{adam_id}",
+        "title": song.get("title") or "",
+        "artist": artist,
+        "artists": song.get("artists") or [artist],
+        "album": song.get("album") or "",
+        "album_artist": song.get("album_artist") or artist,
+        "initial": "",
+        "genre": song.get("genre") or "",
+        "release_date": song.get("release_date") or "",
+        "track_no": int(song.get("track_no") or 0),
+        "disc_no": int(song.get("disc_no") or 1),
+        "duration_ms": info["duration_ms"],
+        "isrc": song.get("isrc") or "",
+        "apple_song_id": adam_id,
+        "source_storefront": song.get("source_storefront") or song.get("storefront") or "",
+        **{k: info[k] for k in ("codec", "bit_depth", "sample_rate", "bitrate_bps", "channels", "quality_tier", "file_size")},
+        "file_path": "",
+        "has_cover": bool(song.get("cover_url")),
+        "cover_hash": "",
+        "cover_url": song.get("cover_url") or "",
+        "has_lyrics": False,
+        "has_embedded_lyrics": False,
+        "has_lrc": False,
+    }
+
+
 def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     config = cfg or AuretoneConfig()
     rt = AuretoneRuntime(config)
@@ -274,6 +326,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         rt.featured.stopped = False
+        rt.ondemand.start()
         if rt.cfg.start_worker:
             rt.queue.start()
         rt.warm_subsonic_playlists()
@@ -282,6 +335,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         finally:
             rt.featured.stopped = True
             rt.logins.shutdown()
+            rt.ondemand.stop()
             rt.queue.stop()
 
     app = FastAPI(title="Auretone", version=__version__, lifespan=lifespan)
@@ -782,12 +836,33 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
 
     @app.get("/api/stream/{track_id}")
     @app.get("/api/tracks/{track_id}/stream", include_in_schema=False)
-    def stream_track(track_id: str, request: Request, _user: dict[str, Any] = Depends(require_user)):
+    def stream_track(
+        track_id: str,
+        request: Request,
+        context: str = Query(default="", pattern=PLAY_CONTEXT_PATTERN),
+        user: dict[str, Any] = Depends(require_user),
+    ):
         with rt.db.read() as conn:
             row = conn.execute("SELECT file_path FROM tracks WHERE id = ?", (track_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="曲目不存在")
-        return _serve_track(row, request)
+        response = _serve_track(row, request)
+        if not is_continuation(request):
+            rt.ondemand.on_play(user, track_id, context=context)
+        return response
+
+    @app.post("/api/me/play-context")
+    def remember_play_context(req: PlayContextRequest, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+        """Tell which list the user is about to play from, so that the songs after the current one can be prefetched."""
+        rt.ondemand.contexts.remember(
+            user["id"],
+            req.kind,
+            f"web:{req.key}",
+            [s.model_dump() for s in req.songs],
+            album_id=req.album_id,
+            storefront=normalize_storefront(req.storefront),
+        )
+        return {"ok": True, "songs": len(req.songs)}
 
     # ---- On-Demand Lossless Playback (fetches missing songs into the library) ----
 
@@ -796,19 +871,55 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         adam_id: str,
         request: Request,
         storefront: str = Query(default="", max_length=16),
+        context: str = Query(default="", pattern=PLAY_CONTEXT_PATTERN),
+        transcode: str = Query(default="", pattern="^(flac)?$", description="for browsers that cannot decode ALAC"),
         user: dict[str, Any] = Depends(require_user),
     ):
-        track, _fetched = await rt.ondemand.fetch_async(adam_id, storefront=storefront, user=user)
-        return _serve_track(track, request)
+        viewer = "|".join((user["id"], "web", transcode, request.headers.get("user-agent", "")))
+        playback = await rt.ondemand.open_async(
+            adam_id, storefront=storefront, user=user, viewer=viewer, partial="range" in request.headers and not transcode
+        )
+        if not is_continuation(request):
+            rt.ondemand.on_play(user, f"am-song-{adam_id}", context=context)
+        fast = playback.stream
+        if not fast:
+            return _serve_track(playback.track, request)
+        if transcode and fast.info["codec"] == "alac":
+            piped = await run_in_threadpool(transcode_response, fast.path, ffmpeg_bin=rt.cfg.ffmpeg_bin)
+            if piped:
+                piped.headers["Cache-Control"] = "no-store"
+                return piped
+        return file_response(fast.path, request, etag=fast.etag)
 
     @app.post("/api/apple/ondemand/{adam_id}")
     async def apple_ondemand_fetch(
         adam_id: str,
         storefront: str = Query(default="", max_length=16),
+        context: str = Query(default="", pattern=PLAY_CONTEXT_PATTERN),
         user: dict[str, Any] = Depends(require_user),
     ) -> dict[str, Any]:
-        track, fetched = await rt.ondemand.fetch_async(adam_id, storefront=storefront, user=user)
-        return {"ok": True, "track": _format_track_row(track), "fetched": fetched}
+        """Get a song ready to play. With ``archiving``, `track` is provisional; GET this URL for the library track."""
+        playback = await rt.ondemand.open_async(adam_id, storefront=storefront, user=user)
+        rt.ondemand.on_play(user, f"am-song-{adam_id}", context=context)
+        if not playback.stream:
+            track = _format_track_row(playback.track)
+            stream_url = f"/api/stream/{track['id']}"
+        else:
+            track, stream_url = _format_stream(playback.stream, adam_id), f"/api/apple/stream/{adam_id}"
+        archiving = bool(playback.stream and playback.stream.archiving)
+        return {"ok": True, "track": track, "fetched": playback.fetched, "stream_url": stream_url, "archiving": archiving}
+
+    @app.get("/api/apple/ondemand/{adam_id}")
+    def apple_ondemand_status(adam_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+        """Whether a song played on demand has reached the library. Never downloads anything."""
+        stream = rt.ondemand.streams.find([("id", adam_id)])
+        if stream and stream.archiving:
+            return {"ok": True, "state": "archiving", "track": None}
+        track = rt.ondemand.find_local({"apple_song_id": adam_id})
+        if not track and rt.ondemand.is_allowed(user) and adam_id.isdigit():
+            track = rt.ondemand.find_local(rt.ondemand.lookup_song(adam_id))  # filed under another Apple ID
+        state = "ready" if track else ("failed" if stream else "missing")
+        return {"ok": True, "state": state, "track": _format_track_row(track) if track else None}
 
     # ---- Multi-Region Apple Accounts & Settings (Admin) ------------------
 
@@ -902,6 +1013,17 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
 
     @app.patch("/api/settings")
     def patch_settings(req: UpdateSettingsRequest, _admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        # Checked before anything is stored, so that a rejected request changes nothing.
+        for name, label, lo, hi in (
+            ("ondemand_prefetch_count", "智能预取首数", 0, 2),
+            ("auto_complete_album_max_tracks", "单专辑自动补齐上限", 1, 50),
+            ("auto_quota_reserve", "自动任务日配额保底", 0, 400),
+        ):
+            value = getattr(req, name)
+            if value is not None and not lo <= value <= hi:
+                raise HTTPException(status_code=400, detail=f"{label}必须是 {lo}–{hi} 的整数")
+        if req.auto_complete_album_mode is not None and req.auto_complete_album_mode not in ALBUM_AUTOCOMPLETE_MODES:
+            raise HTTPException(status_code=400, detail=f"专辑自动补齐模式仅支持 {' / '.join(ALBUM_AUTOCOMPLETE_MODES)}")
         if req.output_format is not None:
             fmt = req.output_format.strip().lower()
             if fmt not in ("flac", "alac"):
@@ -939,6 +1061,9 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             if unknown:
                 raise HTTPException(status_code=400, detail=f"多区榜单仅支持 {' / '.join(SUBSONIC_STOREFRONTS)}")
             rt.db.set_setting("subsonic_chart_storefronts", chart_sfs)
+        for name in ("ondemand_prefetch_count", "auto_complete_album_mode", "auto_complete_album_max_tracks", "auto_quota_reserve"):
+            if getattr(req, name) is not None:
+                rt.db.set_setting(name, getattr(req, name))
         if req.subsonic_storefront is not None or req.subsonic_chart_storefronts is not None or req.metadata_lang is not None:
             rt.warm_subsonic_playlists()
         return {"ok": True, "settings": rt.queue.current_settings()}

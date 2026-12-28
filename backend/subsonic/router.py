@@ -17,7 +17,7 @@ from backend.apple.amp_client import AmpHttpError
 from backend.pipeline.filters import clean_one_line, normalize_artist_token, normalize_title
 from backend.pipeline.lyrics import parse_lrc, read_track_lyrics, resolve_music_file
 from backend.pipeline.ondemand import OnDemandError
-from backend.streaming import file_response, transcode_response
+from backend.streaming import file_response, is_continuation, transcode_response
 from backend.subsonic.library import ALBUM_LIMIT, CATALOG_SEARCH_LIMIT, SONG_ID_RE, Album
 from backend.subsonic.protocol import (
     ERR_AUTH_UNSUPPORTED,
@@ -201,13 +201,16 @@ class SubsonicApi:
         if id_.startswith("am-album-"):
             online = self.lib.catalog_album(id_)
             parent = self.lib.catalog_album_object(online)["artistId"]
-            return {"directory": {"id": id_, "parent": parent, "name": online["name"], "child": self.lib.catalog_album_songs(online, marks)}}
+            songs = self.lib.catalog_album_songs(online, marks)
+            self._remember_album(user, id_, songs, online)
+            return {"directory": {"id": id_, "parent": parent, "name": online["name"], "child": songs}}
         if id_.startswith("ar-"):
             artist = self.lib.artist(id_)
             children = [self.lib.album_directory(a, marks) for a in artist.albums]
             return {"directory": {"id": id_, "name": artist.name, "child": children}}
         album = self.lib.album(id_)
         songs = [self.lib.song_object(t, marks) for t in self.lib.album_tracks(album)]
+        self._remember_album(user, id_, songs)
         return {"directory": {"id": id_, "parent": album.artist_id, "name": album.name, "child": songs}}
 
     def get_artist(self, params: Params, user: User) -> dict[str, Any]:
@@ -235,14 +238,21 @@ class SubsonicApi:
             self.lib.album(id_) if id_.startswith("al-") else self.lib.require_track(id_)
         return {"similarArtist": []}
 
+    def _remember_album(self, user: User, id_: str, songs: list[dict[str, Any]], online: dict[str, Any] | None = None) -> None:
+        source = {"album_id": online["album_id"], "storefront": online["storefront"]} if online else {}
+        self.rt.ondemand.contexts.remember(user["id"], "album", id_, songs, **source)
+
     def get_album(self, params: Params, user: User) -> dict[str, Any]:
         id_ = params.require("id")
         marks = self.lib.marks(user["id"])
         if id_.startswith("am-album-"):
             online = self.lib.catalog_album(id_)
-            return {"album": {**self.lib.catalog_album_object(online), "song": self.lib.catalog_album_songs(online, marks)}}
+            songs = self.lib.catalog_album_songs(online, marks)
+            self._remember_album(user, id_, songs, online)
+            return {"album": {**self.lib.catalog_album_object(online), "song": songs}}
         album = self.lib.album(id_)
         songs = [self.lib.song_object(t, marks) for t in self.lib.album_tracks(album)]
+        self._remember_album(user, id_, songs)
         return {"album": {**self.lib.album_object(album, marks), "song": songs}}
 
     def get_album_info(self, params: Params, _user: User) -> dict[str, Any]:
@@ -516,8 +526,11 @@ class SubsonicApi:
     def get_playlist(self, params: Params, user: User) -> dict[str, Any]:
         id_ = params.require("id")
         if self.lib.is_virtual_playlist(id_):
-            return {"playlist": self.lib.virtual_playlist(id_, self.lib.marks(user["id"]))}
-        return self._playlist(id_, user)
+            result = {"playlist": self.lib.virtual_playlist(id_, self.lib.marks(user["id"]))}
+        else:
+            result = self._playlist(id_, user)
+        self.rt.ondemand.contexts.remember(user["id"], "playlist", id_, result["playlist"]["entry"])
+        return result
 
     def _playlist_track_ids(self, ids: list[str]) -> list[str]:
         return [self.lib.require_track(id_)["id"] for id_ in ids]
@@ -596,34 +609,48 @@ class SubsonicApi:
     # ---- media ------------------------------------------------------------
 
     async def stream(self, name: str, params: Params, user: User, request: Request) -> Response:
-        """The original file with byte ranges; transcoded only if the client explicitly asks for MP3 or an offset."""
+        """The original file with byte ranges; transcoded only if the client explicitly asks for MP3 or an offset.
+
+        A song that is just entering the library is served from its download until the library file is there.
+        """
         id_ = params.require("id")
+        ondemand = self.rt.ondemand
         virtual = SONG_ID_RE.match(id_)
+        track: dict[str, Any] | None = None
+        fast = None
         if virtual:
+            # Tells apart a user's devices, and playing from downloading: each must keep seeing one and the same file.
+            viewer = "|".join((user["id"], name, params.get("c"), request.headers.get("user-agent", "")))
             if request.method == "HEAD":
-                track = await run_in_threadpool(self.lib.track, id_)
-                if not track:
+                fast = await run_in_threadpool(ondemand.peek_stream, virtual.group(1), user=user, viewer=viewer)
+                track = None if fast else await run_in_threadpool(self.lib.track, id_)
+                if not fast and not track:
                     raise SubsonicError(ERR_NOT_FOUND, "该在线曲目尚未入库", http_status=404)
             else:
-                track, _fetched = await self.rt.ondemand.fetch_async(virtual.group(1), user=user)
+                playback = await ondemand.open_async(
+                    virtual.group(1), user=user, viewer=viewer, partial="range" in request.headers
+                )
+                track, fast = playback.track, playback.stream
         else:
             track = await run_in_threadpool(self.lib.require_track, id_)
-        path = resolve_music_file(self.rt.cfg.music_dir, track["file_path"])
+        path = fast.path if fast else resolve_music_file(self.rt.cfg.music_dir, track["file_path"])
         if not path:
             raise SubsonicError(ERR_NOT_FOUND, "音频文件不存在")
 
         if name == "stream" and request.method != "HEAD":
+            if not is_continuation(request):
+                ondemand.on_play(user, id_)
             offset = params.integer("timeOffset", 0)
             max_kbps = params.integer("maxBitRate", 0)
             want_mp3 = params.get("format").lower() == "mp3" and max_kbps > 0
             if want_mp3 or offset:
-                kbps = min(max_kbps or MP3_MAX_KBPS, MP3_MAX_KBPS) if want_mp3 or track["quality_tier"] == "LOSSY" else 0
+                kbps = min(max_kbps or MP3_MAX_KBPS, MP3_MAX_KBPS) if want_mp3 or (fast.info if fast else track)["quality_tier"] == "LOSSY" else 0
                 transcoded = await run_in_threadpool(
                     transcode_response, path, ffmpeg_bin=self.rt.cfg.ffmpeg_bin, mp3_kbps=kbps, offset_secs=offset
                 )
                 if transcoded:
                     return transcoded
-        return file_response(path, request)
+        return file_response(path, request, etag=fast.etag if fast else "")
 
     def get_cover_art(self, params: Params, _user: User) -> Response:
         data, mime = self.lib.cover(params.require("id"), params.integer("size", 0))

@@ -656,6 +656,7 @@ class AmpCatalogClient:
         return {
             **album,
             "title": album["name"],
+            "is_compilation": bool(attrs.get("isCompilation")),
             "notes": _plain_text(notes.get("standard") or notes.get("short"), 2000),
             "tracks": tracks,
         }

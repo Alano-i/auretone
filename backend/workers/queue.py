@@ -3,24 +3,52 @@
 from __future__ import annotations
 
 import json
+import logging
 import random
 import shutil
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 from backend.apple.account_pool import AccountPool
 from backend.apple.amp_client import AmpCatalogClient, parse_apple_music_url
-from backend.apple.hiro_runner import HiroError, HiroRunner
+from backend.apple.hiro_runner import HiroDownloadResult, HiroError, HiroRunner
 from backend.config import AuretoneConfig
 from backend.db import Database
 from backend.pipeline.audio import atomic_install_track, prepare_cover_bytes, transcode_or_remux, write_tags_and_cover
 from backend.pipeline.filters import build_target_relpath, clean_one_line, normalize_artist_token, normalize_title
 from backend.pipeline.matcher import match_library_tracks
 from backend.pipeline.scanner import LibraryScanner
+
+logger = logging.getLogger(__name__)
+
+# Downloads nobody asked for explicitly. They stop once the accounts' daily quota is down to the reserve.
+AUTOMATIC_SOURCES = ("prefetch", "album_autocomplete")
+ALBUM_AUTOCOMPLETE_MODES = ("off", "album_only", "all")
+SAME_SONG_RETRY_SECS = 3
+QUOTA_RETRY_SECS = 60
+
+
+@dataclass
+class FetchedSource:
+    """A finished Hiro download that still has to be converted, tagged and installed by ``archive_source``."""
+
+    job_id: str
+    meta: dict[str, Any]
+    result: HiroDownloadResult
+    account: dict[str, Any]
+    work_dir: Path
+    output_format: str
+    write_lrc: bool
+    replace_track_id: str
+    preferred_storefront: str
+    started: float
+    tried_storefronts: list[str] = field(default_factory=list)
+    cover: Future[bytes] | None = None  # catalog artwork, requested while the audio was downloading
 
 
 class JobQueueWorker:
@@ -52,6 +80,10 @@ class JobQueueWorker:
         self._live_progress: dict[str, dict[str, Any]] = {}
         self._cover_cache_lock = threading.Lock()
         self._cover_cache: dict[str, tuple[bytes, str]] = {}
+        self._cover_requests: dict[str, Future[bytes]] = {}
+        self._cover_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="auretone-cover")
+        # Told about every downloaded source before it is archived; may return a callback for the archive's outcome.
+        self.on_source: Callable[[FetchedSource], Callable[[dict[str, Any]], None] | None] | None = None
         self._batch_counter_lock = threading.Lock()
         self._completed_since_pause = 0
         self._recover_interrupted_jobs()
@@ -93,7 +125,30 @@ class JobQueueWorker:
             "elapsed_secs": elapsed,
         }
 
-    def _get_or_fetch_cover(self, cover_url: str, hiro_cover_bytes: bytes) -> tuple[bytes, str]:
+    def _request_cover(self, cover_url: str) -> Future[bytes] | None:
+        """Start fetching catalog artwork in the background; tracks of one album share a request."""
+        url = (cover_url or "").strip()
+        if not url:
+            return None
+        with self._cover_cache_lock:
+            if url in self._cover_cache:
+                return None
+            pending = self._cover_requests.get(url)
+            if pending:
+                return pending
+            request = self._cover_requests[url] = self._cover_pool.submit(self.amp.fetch_cover, url)
+
+        def forget(_done: Future[bytes]) -> None:
+            with self._cover_cache_lock:
+                self._cover_requests.pop(url, None)
+
+        request.add_done_callback(forget)
+        return request
+
+    def _get_or_fetch_cover(
+        self, cover_url: str, hiro_cover_bytes: bytes, requested: Future[bytes] | None = None
+    ) -> tuple[bytes, str]:
+        """Hiro's own cover (sidecar, then embedded), else the catalog artwork, which may already be on its way."""
         url = (cover_url or "").strip()
         if url:
             with self._cover_cache_lock:
@@ -101,7 +156,12 @@ class JobQueueWorker:
             if hit:
                 return hit
 
-        for load in (lambda: hiro_cover_bytes, lambda: self.amp.fetch_cover(url) if url else b""):
+        def from_catalog() -> bytes:
+            if requested:
+                return requested.result()
+            return self.amp.fetch_cover(url) if url else b""
+
+        for load in (lambda: hiro_cover_bytes, from_catalog):
             try:
                 prepared = prepare_cover_bytes(load())
             except Exception:  # unreadable image or unreachable CDN: try the next source
@@ -211,6 +271,10 @@ class JobQueueWorker:
             "theme": "auto",
             "subsonic_storefront": "",  # charts and searches in OpenSubsonic clients; "" follows the preferred account
             "subsonic_chart_storefronts": [],  # top songs charts to list there; empty means just the one of subsonic_storefront
+            "ondemand_prefetch_count": 1,  # songs to fetch ahead of the one being played
+            "auto_complete_album_mode": "off",  # one of ALBUM_AUTOCOMPLETE_MODES
+            "auto_complete_album_max_tracks": 20,
+            "auto_quota_reserve": 50,  # daily quota that AUTOMATIC_SOURCES must leave untouched
         }
 
     def current_settings(self) -> dict[str, Any]:
@@ -280,19 +344,128 @@ class JobQueueWorker:
         """
         return [{**it, "in_library": row is not None} for it, row in zip(items, match_library_tracks(self.db, items))]
 
+    # ---- one active job per song ------------------------------------------
+
+    @staticmethod
+    def _song_ids(payload: dict[str, Any]) -> tuple[str, str]:
+        return (
+            clean_one_line(payload.get("apple_song_id") or payload.get("track_id"), 32),
+            clean_one_line(payload.get("isrc"), 32).upper(),
+        )
+
+    def _dedupe_keys(self, payload: dict[str, Any]) -> list[tuple[str, str]]:
+        apple_id, isrc = self._song_ids(payload)
+        keys = [("id", apple_id), ("isrc", isrc), ("replace", clean_one_line(payload.get("replace_track_id"), 64))]
+        return [k for k in keys if k[1]]
+
+    def _active_jobs_of(self, conn: Any, payload: dict[str, Any], *, exclude: str = "") -> list[dict[str, Any]]:
+        """Queued and running jobs for the same recording (Apple ID or ISRC), running ones first."""
+        apple_id, isrc = self._song_ids(payload)
+        rows = conn.execute(
+            """
+            SELECT id, status, payload_json FROM jobs WHERE status IN ('queued', 'running') AND id != ? AND (
+                (? != '' AND CAST(COALESCE(json_extract(payload_json, '$.apple_song_id'), json_extract(payload_json, '$.track_id')) AS TEXT) = ?)
+                OR (? != '' AND UPPER(json_extract(payload_json, '$.isrc')) = ?)
+            ) ORDER BY status = 'queued', priority, created_at, rowid
+            """,
+            (exclude, apple_id, apple_id, isrc, isrc),
+        ).fetchall()
+        return [{"id": r["id"], "status": r["status"], "payload": json.loads(r["payload_json"])} for r in rows]
+
+    def has_active_job(self, payload: dict[str, Any]) -> bool:
+        with self.db.read() as conn:
+            return bool(self._active_jobs_of(conn, payload))
+
+    def is_running(self, job_id: str) -> bool:
+        with self.db.read() as conn:
+            row = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return bool(row) and row["status"] == "running"
+
+    def claim_song(self, payload: dict[str, Any], *, user_id: str, priority: int) -> tuple[str, bool]:
+        """Reserve a song for an immediate download outside the queue: (job ID, whether the caller has to run it).
+
+        If the song is being downloaded already, that job's ID is returned. A job still waiting in the queue is taken over.
+        """
+        now = int(time.time())
+        with self.db.write() as conn:
+            jobs = self._active_jobs_of(conn, payload)
+            if jobs and jobs[0]["status"] == "running":
+                return jobs[0]["id"], False
+            waiting = next((j for j in jobs if not j["payload"].get("replace_track_id")), None)
+            # Inserted as already running, so the background dispatcher never picks it up. If the process dies
+            # midway, the queue's restart recovery finishes it as a normal job.
+            if waiting:
+                merged = {**payload, **{k: v for k, v in waiting["payload"].items() if v}, "source": payload["source"]}
+                conn.execute(
+                    "UPDATE jobs SET kind = 'ondemand', status = 'running', priority = ?, payload_json = ?, started_at = ?, "
+                    "updated_at = ? WHERE id = ?",
+                    (priority, json.dumps(merged, ensure_ascii=False), now, now, waiting["id"]),
+                )
+                return waiting["id"], True
+            job_id = f"job_{uuid.uuid4().hex[:16]}"
+            conn.execute(
+                "INSERT INTO jobs (id, kind, status, priority, created_by_user_id, payload_json, scheduled_at, "
+                "started_at, created_at, updated_at) VALUES (?, 'ondemand', 'running', ?, ?, ?, ?, ?, ?, ?)",
+                (job_id, priority, user_id, json.dumps(payload, ensure_ascii=False), now, now, now, now),
+            )
+        return job_id, True
+
+    def _claim_queued(self, job_id: str) -> bool:
+        """Mark a queued job as running unless it was cancelled or taken over, or has to wait."""
+        reserve = int(self.current_settings().get("auto_quota_reserve") or 0)
+        remaining = self.pool.remaining_quota()
+        now = int(time.time())
+        with self.db.write() as conn:
+            row = conn.execute("SELECT payload_json FROM jobs WHERE id = ? AND status = 'queued'", (job_id,)).fetchone()
+            if not row:
+                return False
+            payload = json.loads(row["payload_json"] or "{}")
+            delay = 0
+            if any(j["status"] == "running" for j in self._active_jobs_of(conn, payload, exclude=job_id)):
+                delay = SAME_SONG_RETRY_SECS  # by then it is in the library and this job ends as a duplicate
+            elif payload.get("source") in AUTOMATIC_SOURCES:
+                running = conn.execute("SELECT COUNT(*) FROM jobs WHERE status = 'running'").fetchone()[0]
+                if remaining - running < reserve:  # running jobs are about to use up quota as well
+                    delay = QUOTA_RETRY_SECS
+            if delay:
+                conn.execute("UPDATE jobs SET scheduled_at = ?, updated_at = ? WHERE id = ?", (now + delay, now, job_id))
+                return False
+            conn.execute("UPDATE jobs SET status = 'running', started_at = ?, updated_at = ? WHERE id = ?", (now, now, job_id))
+        return True
+
     def enqueue_batch(self, items: list[dict[str, Any]], *, user_id: str = "", priority: int = 100) -> dict[str, Any]:
         now = int(time.time())
         queued_ids: list[str] = []
         skipped = 0
         with self.db.write() as conn:
+            active: set[tuple[str, str]] = set()
+            automatic: dict[tuple[str, str], str] = {}  # songs waiting in jobs nobody asked for explicitly
+            for r in conn.execute("SELECT id, status, payload_json FROM jobs WHERE status IN ('queued', 'running')"):
+                payload = json.loads(r["payload_json"] or "{}")
+                keys = self._dedupe_keys(payload)
+                active.update(keys)
+                if r["status"] == "queued" and payload.get("source") in AUTOMATIC_SOURCES:
+                    automatic.update({key: r["id"] for key in keys})
             for raw in items:
                 if not isinstance(raw, dict):
                     continue
                 if not clean_one_line(raw.get("title"), 300) and not clean_one_line(raw.get("apple_song_id") or raw.get("view_url"), 300):
                     continue
-                if not raw.get("replace_track_id") and self.find_existing_track(raw):
+                keys = self._dedupe_keys(raw)
+                # An upgrade is only a repeat of the same upgrade: the song it replaces is in the library anyway.
+                upgrade = bool(raw.get("replace_track_id"))
+                repeated = active.intersection(k for k in keys if k[0] == "replace" or not upgrade)
+                if repeated or (not upgrade and self.find_existing_track(raw)):
+                    waiting = next((automatic[k] for k in keys if k in automatic), None)
+                    if waiting and not upgrade and raw.get("source") not in AUTOMATIC_SOURCES:  # now it is asked for
+                        conn.execute(
+                            "UPDATE jobs SET priority = MIN(priority, ?), payload_json = json_set(payload_json, '$.source', ?), "
+                            "scheduled_at = ?, updated_at = ? WHERE id = ?",
+                            (int(priority), str(raw.get("source") or ""), now, now, waiting),
+                        )
                     skipped += 1
                     continue
+                active.update(keys)
                 jid = f"job_{uuid.uuid4().hex[:16]}"
                 conn.execute(
                     """
@@ -420,6 +593,22 @@ class JobQueueWorker:
 
     def process_job(self, job_id: str) -> dict[str, Any]:
         """Execute a single queued download job synchronously (called by worker pool or tests)."""
+        source = self.fetch_source(job_id)
+        if isinstance(source, dict):
+            return source
+        settle = None
+        if self.on_source:
+            try:
+                settle = self.on_source(source)
+            except Exception:
+                logger.exception("Offering the source of %s for playback failed", job_id)
+        outcome = self.archive_source(source)
+        if settle:
+            settle(outcome)
+        return outcome
+
+    def fetch_source(self, job_id: str) -> FetchedSource | dict[str, Any]:
+        """First half of a job: download the original audio. Returns the outcome instead if the job ends here."""
         now = int(time.time())
         with self.db.write() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -442,6 +631,7 @@ class JobQueueWorker:
         work_dir = self.cfg.staging_dir / job_id
         replace_track_id = str(payload.get("replace_track_id") or "").strip()
         self._set_live(job_id, stage="preparing", stage_label="准备任务", percent=5, work_dir=str(work_dir))
+        fetched = False
         try:
             # Deduplicate again just before downloading (unless this is an explicit Apple upgrade replacement)
             if not replace_track_id:
@@ -463,6 +653,7 @@ class JobQueueWorker:
                 metadata_lang,
             )
 
+            cover_request = self._request_cover(str(canonical_meta.get("cover_url") or ""))
             dl_result = None
             winning_acc: dict[str, Any] | None = None
             tried_storefronts: list[str] = []
@@ -518,6 +709,35 @@ class JobQueueWorker:
             if dl_result is None or winning_acc is None:
                 raise RuntimeError(f"{last_error}（已尝试区服：{', '.join(tried_storefronts) or '无'}）")
 
+            fetched = True
+            return FetchedSource(
+                job_id=job_id,
+                meta=canonical_meta,
+                result=dl_result,
+                account=winning_acc,
+                work_dir=work_dir,
+                output_format=output_format,
+                write_lrc=write_lrc,
+                replace_track_id=replace_track_id,
+                preferred_storefront=preferred_sf,
+                started=job_started,
+                tried_storefronts=tried_storefronts,
+                cover=cover_request,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._mark_failed(job_id, clean_one_line(exc, 500))
+            return {"ok": False, "error": clean_one_line(exc, 500)}
+        finally:
+            if not fetched:
+                self._clear_live(job_id)
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+    def archive_source(self, source: FetchedSource) -> dict[str, Any]:
+        """Second half of a job: convert, tag and install the audio. Only ever reads the downloaded file itself."""
+        job_id, work_dir, dl_result = source.job_id, source.work_dir, source.result
+        canonical_meta, winning_acc = source.meta, source.account
+        output_format, write_lrc, replace_track_id = source.output_format, source.write_lrc, source.replace_track_id
+        try:
             # Transcode / remux according to user's FLAC vs ALAC preference
             self._set_live(
                 job_id,
@@ -541,6 +761,7 @@ class JobQueueWorker:
             cover_bytes, cover_mime = self._get_or_fetch_cover(
                 str(canonical_meta.get("cover_url") or ""),
                 dl_result.cover_bytes,
+                source.cover,
             )
 
             canonical_meta["source_storefront"] = winning_acc["storefront"]
@@ -606,13 +827,13 @@ class JobQueueWorker:
                 "quality_tier": indexed["quality_tier"],
                 "source_storefront": winning_acc["storefront"],
                 "account_id": winning_acc["id"],
-                "cross_region_fallback": bool(preferred_sf and winning_acc["storefront"] != preferred_sf),
-                "tried_storefronts": tried_storefronts,
+                "cross_region_fallback": bool(source.preferred_storefront and winning_acc["storefront"] != source.preferred_storefront),
+                "tried_storefronts": source.tried_storefronts,
                 "has_cover": bool(indexed["has_cover"]),
                 "has_lyrics": bool(indexed["has_lyrics"]),
                 "has_embedded_lyrics": indexed["has_embedded_lyrics"],
                 "has_lrc": bool(lrc_written is not None),
-                "elapsed_secs": round(max(0.1, time.monotonic() - job_started), 1),
+                "elapsed_secs": round(max(0.1, time.monotonic() - source.started), 1),
             }
             self._mark_succeeded(job_id, winning_acc["id"], res)
             return {"ok": True, **res}
@@ -663,6 +884,8 @@ class JobQueueWorker:
 
     def _run_and_release(self, job_id: str) -> None:
         try:
+            if not self._claim_queued(job_id):
+                return
             outcome = self.process_job(job_id)
             settings = self.current_settings()
             lo = float(settings.get("throttle_min_secs") or 0.0)
@@ -716,7 +939,7 @@ class JobQueueWorker:
                 with self.db.read() as conn:
                     rows = conn.execute(
                         "SELECT id FROM jobs WHERE status = 'queued' AND scheduled_at <= ? "
-                        "ORDER BY priority ASC, created_at ASC LIMIT ?",
+                        "ORDER BY priority ASC, created_at ASC, rowid ASC LIMIT ?",
                         (now, slots + len(active_snapshot)),
                     ).fetchall()
                 dispatched = 0

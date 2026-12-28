@@ -173,7 +173,7 @@ def transcode_or_remux(
             "-c:a",
             "flac",
             "-compression_level",
-            "2",
+            "0",  # just as lossless; twice as fast on a NAS for about 3% more space
             "-map_metadata",
             "-1",
             str(dst),

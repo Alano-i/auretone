@@ -28,10 +28,20 @@ def audio_mime(name: str) -> str:
     return AUDIO_MIME_TYPES.get(Path(name).suffix.lower(), "application/octet-stream")
 
 
-def file_response(audio_path: Path, request: Request) -> Response:
-    """Serve an audio file, honoring a single HTTP byte range."""
+def is_continuation(request: Request) -> bool:
+    """Whether the request asks for a later part of a file, as when seeking, rather than starting to play it."""
+    return not (request.headers.get("range") or "bytes=0-").strip().startswith("bytes=0-")
+
+
+def file_response(audio_path: Path, request: Request, *, etag: str = "") -> Response:
+    """Serve an audio file, honoring a single HTTP byte range.
+
+    ``etag`` marks a temporary file whose URL will lead to another file later, so clients must not cache it.
+    """
     size = audio_path.stat().st_size
     range_header = (request.headers.get("range") or "").strip()
+    if request.headers.get("if-range") and request.headers["if-range"].strip() != etag:
+        range_header = ""  # the client has part of a different file: send all of this one
     start, end = 0, size - 1
     if range_header:
         unsatisfiable = Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
@@ -63,6 +73,8 @@ def file_response(audio_path: Path, request: Request) -> Response:
         "Content-Length": str(length),
         "Cache-Control": "private, max-age=3600",
     }
+    if etag:
+        headers |= {"ETag": etag, "Cache-Control": "no-store"}
     if range_header:
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
     status, mime = (206 if range_header else 200), audio_mime(audio_path.name)
