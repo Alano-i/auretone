@@ -2085,6 +2085,45 @@ async function renderSubscriptions(root) {
 // Views: Library Audit Center (Apple Upgrade / Duplicates / Path Cleanup)
 // ---------------------------------------------------------------------------
 
+async function runBulkSimplifyLyrics(btn, onDone) {
+  if (!confirm("确认扫描已入库曲目，将内嵌繁体中文歌词原位转换为简体中文？（已是简体、英文、韩文或日语原词会自动保持原样）")) return;
+  const origLabel = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "转换中…";
+  let totalScanned = 0;
+  let totalConverted = 0;
+  let totalUnchanged = 0;
+  let totalErrors = 0;
+  let afterId = "";
+  try {
+    while (true) {
+      const res = await apiFetch("/api/audit/simplify-lyrics", {
+        method: "POST",
+        body: { after_id: afterId, max_writes: 80 },
+      });
+      totalScanned += Number(res.scanned || 0);
+      totalConverted += Number(res.converted || 0);
+      totalUnchanged += Number(res.unchanged || 0);
+      totalErrors += (res.errors || []).length;
+      if (!res.has_more || !res.next_after_id) break;
+      afterId = res.next_after_id;
+      btn.textContent = `转换中 (已转 ${totalConverted} / 已查 ${totalScanned})…`;
+    }
+    toast(
+      `歌词繁转简完成：共检查 ${totalScanned} 首，已转简体 ${totalConverted} 首（未变跳过 ${totalUnchanged} 首）`,
+      totalErrors ? "warn" : "ok"
+    );
+    if (onDone) await onDone();
+  } catch (err) {
+    toast(err.message, "err");
+  } finally {
+    if (btn.isConnected) {
+      btn.disabled = false;
+      btn.textContent = origLabel;
+    }
+  }
+}
+
 async function renderAudit(root) {
   let activeTab = "upgrade"; // upgrade | duplicates | paths | metadata
   let metaFilter = "all"; // all | cover | lyrics | tags
@@ -2123,7 +2162,10 @@ async function renderAudit(root) {
           <h1 class="page-title">曲库体检中心</h1>
           <p class="page-sub">老库 Apple 原版洗版 · 同曲去重留高配 · 路径归正 · 缺失封面/内嵌歌词/标签统计与回填（旧文件均安全移入 /data/trash）</p>
         </div>
-        <button class="btn btn-sm" id="auditRefreshBtn" type="button">重新体检</button>
+        <div class="row-actions">
+          <button class="btn btn-sm" id="auditSimplifyLyricsBtn" type="button">存量歌词繁转简</button>
+          <button class="btn btn-sm" id="auditRefreshBtn" type="button">重新体检</button>
+        </div>
       </div>
 
       <div class="stats-grid">
@@ -2180,6 +2222,12 @@ async function renderAudit(root) {
       toast("曲库体检已刷新", "ok");
       draw();
     });
+    $("auditSimplifyLyricsBtn").addEventListener("click", (e) =>
+      runBulkSimplifyLyrics(e.currentTarget, async () => {
+        report = await fetchAuditReport();
+        draw();
+      })
+    );
     root.querySelectorAll("[data-atab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         activeTab = btn.dataset.atab;
@@ -3177,7 +3225,10 @@ async function renderSettings(root) {
     <div class="card">
       <div class="card-head">
         <h3 class="card-title">下载、格式与元数据策略</h3>
-        <button class="btn btn-sm" id="setScanBtn" type="button">立即增量扫描 /music</button>
+        <div class="row-actions">
+          <button class="btn btn-sm" id="setSimplifyLyricsBtn" type="button">存量歌词繁转简</button>
+          <button class="btn btn-sm" id="setScanBtn" type="button">立即增量扫描 /music</button>
+        </div>
       </div>
       <div class="toolbar">
         <label class="field" style="flex:1;min-width:170px;">
@@ -3210,6 +3261,7 @@ async function renderSettings(root) {
         </label>
       </div>
       <div class="check-row">
+        <label><input type="checkbox" id="cfgSimplifyLyrics" ${s.simplify_lyrics ? "checked" : ""} /> 歌词繁体转简体（开启后写入内嵌及外置歌词时自动将繁体中文转为简体，智能跳过日语假名行）</label>
         <label><input type="checkbox" id="cfgWriteLrc" ${s.write_lrc ? "checked" : ""} /> 额外写出同名外置 .lrc 文件（默认仅自动内嵌同步歌词与封面，目录更整洁）</label>
       </div>
       <div class="toolbar">
@@ -3405,6 +3457,8 @@ async function renderSettings(root) {
     toast(`扫盘完成：共 ${r.scan.scanned} 首，新增/更新 ${r.scan.added_or_updated} 首`, "ok");
   });
 
+  $("setSimplifyLyricsBtn").addEventListener("click", (e) => runBulkSimplifyLyrics(e.currentTarget));
+
   $("saveSettingsBtn").addEventListener("click", async () => {
     const numOr = (raw, fb) => {
       const s = String(raw ?? "").trim();
@@ -3417,6 +3471,7 @@ async function renderSettings(root) {
       body: {
         output_format: $("cfgFormat").value,
         metadata_lang: $("cfgLang").value,
+        simplify_lyrics: $("cfgSimplifyLyrics").checked,
         write_lrc: $("cfgWriteLrc").checked,
         concurrency: numOr($("cfgConc").value, 3),
         throttle_min_secs: numOr($("cfgTMin").value, 0),

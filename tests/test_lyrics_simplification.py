@@ -1,0 +1,350 @@
+"""Tests for Traditional -> Simplified Chinese lyrics conversion on download, audit backfill, and bulk library sweep."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from mutagen.flac import FLAC
+from PIL import Image
+
+from backend.app import create_app
+from backend.config import AuretoneConfig
+from backend.pipeline.audio import maybe_simplify_lyrics, simplify_chinese_lyrics, write_tags_and_cover
+from tests.test_multi_region_pipeline import FAKE_HIRO, _generate_english_alac
+
+QINGHUACI_TRAD_TTML = """<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml">
+  <body>
+    <div>
+      <p begin="00:00:21.610">素胚勾勒出青花筆鋒濃轉淡</p>
+      <p begin="00:00:26.130">瓶身描繪的牡丹一如妳初妝</p>
+      <p begin="00:01:01.570">炊煙裊裊昇起 隔江千萬里</p>
+      <p begin="00:01:06.100">在瓶底書漢隸仿前朝的飄逸</p>
+      <p begin="00:01:55.020">臨摹宋體落款時卻惦記著妳</p>
+    </div>
+  </body>
+</tt>
+"""
+
+
+def _make_flac(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.25",
+            "-c:a", "flac", str(path),
+        ],
+        check=True,
+    )
+
+
+def _sample_cover() -> bytes:
+    img = Image.new("RGB", (400, 400), color=(40, 120, 200))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=88)
+    return buf.getvalue()
+
+
+def test_simplify_chinese_lyrics_accuracy_kana_guard_and_hk_variants() -> None:
+    raw = (
+        "[00:21.61]素胚勾勒出青花筆鋒濃轉淡\n"
+        "[01:01.57]炊煙裊裊昇起 隔江千萬里\n"
+        "[01:55.02]臨摹宋體落款時卻惦記著妳\n"
+        "[02:00.00]皇后在後面理頭髮再出發，乾隆把衣服晾乾，名著裏寫著故事\n"
+        "[02:10.00]衞星連線化新粧，幾時喺度見過嗰個人\n"
+        "[02:20.00]桜が咲く頃、風の中で夢を見る\n"
+        "[02:20.00]櫻花盛開之時 在風中做著夢\n"
+    )
+    out = simplify_chinese_lyrics(raw)
+    lines = out.splitlines()
+    assert lines[0] == "[00:21.61]素胚勾勒出青花笔锋浓转淡"
+    assert lines[1] == "[01:01.57]炊烟袅袅升起 隔江千万里"
+    assert lines[2] == "[01:55.02]临摹宋体落款时却惦记着妳"
+    assert lines[3] == "[02:00.00]皇后在后面理头发再出发，乾隆把衣服晾干，名著里写着故事"
+    assert lines[4] == "[02:10.00]卫星连线化新妆，几时喺度见过嗰个人"
+    # Japanese line containing kana MUST remain untouched, while its Chinese translation line IS simplified!
+    assert lines[5] == "[02:20.00]桜が咲く頃、風の中で夢を見る"
+    assert lines[6] == "[02:20.00]樱花盛开之时 在风中做着梦"
+
+    # Pure Japanese song (>55% kana lines) with a kanji-only line ("最終電車") and Korean Hangul line MUST NOT be simplified
+    pure_jp_and_ko = (
+        "[00:05.00]沈むように溶けてゆくように\n"
+        "[00:10.00]二人だけの空が広がる夜に\n"
+        "[00:15.00]最終電車\n"
+        "[00:20.00]さよならだけだった\n"
+        "[00:25.00]사랑 (愛)\n"
+    )
+    assert simplify_chinese_lyrics(pure_jp_and_ko) == pure_jp_and_ko
+
+    # Pure Simplified Chinese with CRLF (\r\n) and trailing blank lines (\n\n) MUST return exact identical string (0 churn)
+    crlf_simp = "[00:01.00]窗外的麻雀\r\n[00:05.00]在电线杆上多嘴\r\n\r\n"
+    assert simplify_chinese_lyrics(crlf_simp) == crlf_simp
+
+    # Off by default; converts only when explicitly enabled
+    assert "筆鋒" in maybe_simplify_lyrics(raw)
+    assert "筆鋒" in maybe_simplify_lyrics(raw, enabled=False)
+    assert "筆鋒" not in maybe_simplify_lyrics(raw, enabled=True)
+
+
+def test_download_pipeline_simplifies_lyrics_only_when_switch_is_enabled(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    os.chmod(FAKE_HIRO, 0o755)
+    src_alac = tmp_path / "src.m4a"
+    _generate_english_alac(src_alac)
+    ttml_file = tmp_path / "qinghuaci.ttml"
+    ttml_file.write_text(QINGHUACI_TRAD_TTML, encoding="utf-8")
+    monkeypatch.setenv("FAKE_HIRO_AUDIO_FILE", str(src_alac))
+    monkeypatch.setenv("FAKE_HIRO_TTML_FILE", str(ttml_file))
+
+    cfg = AuretoneConfig(
+        data_dir=tmp_path / "data",
+        music_dir=tmp_path / "music",
+        admin_user="admin",
+        admin_password="admin-password",
+        hiro_bin=str(FAKE_HIRO),
+        amp_token_override="fake-jwt",
+        start_worker=False,
+    )
+    cn_dir = cfg.accounts_dir / "cn-main"
+    cn_dir.mkdir(parents=True, exist_ok=True)
+    (cn_dir / "session.json").write_text(json.dumps({"storefront": "143465-19,29"}), encoding="utf-8")
+
+    app = create_app(cfg)
+    rt = app.state.rt
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"}).status_code == 200
+        js = client.get("/static/app.js").text
+        assert 'id="cfgSimplifyLyrics"' in js
+        assert "simplify_lyrics" in js
+
+        # 1) Default setting is OFF -> original Traditional Chinese lyrics are preserved as-is!
+        init_settings = client.get("/api/settings").json()["settings"]
+        assert init_settings["simplify_lyrics"] is False
+
+        enq1 = client.post(
+            "/api/jobs/download",
+            json={
+                "items": [
+                    {
+                        "title": "青花瓷 (原词版)",
+                        "artist": "周杰伦",
+                        "artists": ["周杰伦"],
+                        "album": "我很忙",
+                        "album_artist": "周杰伦",
+                        "isrc": "TWK970701303-ORIG",
+                        "apple_song_id": "536030999",
+                        "storefront": "CN",
+                        "genre": "国语流行",
+                        "release_date": "2007-11-02",
+                        "track_no": 3,
+                        "view_url": "https://music.apple.com/cn/album/on-the-run/536030690?i=536030999",
+                    }
+                ]
+            },
+        ).json()
+        res1 = rt.queue.process_job(enq1["job_ids"][0])
+        assert res1["ok"] is True, res1
+        fl1 = FLAC(str(cfg.music_dir / res1["file_path"]))
+        assert "素胚勾勒出青花筆鋒濃轉淡" in fl1["lyrics"][0]
+
+        # 2) Turning ON simplify_lyrics in settings -> embedded (and optional sidecar) lyrics are simplified on write!
+        patched = client.patch("/api/settings", json={"simplify_lyrics": True})
+        assert patched.status_code == 200
+        assert patched.json()["settings"]["simplify_lyrics"] is True
+
+        enq2 = client.post(
+            "/api/jobs/download",
+            json={
+                "items": [
+                    {
+                        "title": "青花瓷",
+                        "artist": "周杰伦",
+                        "artists": ["周杰伦"],
+                        "album": "我很忙",
+                        "album_artist": "周杰伦",
+                        "isrc": "TWK970701303",
+                        "apple_song_id": "536030695",
+                        "storefront": "CN",
+                        "genre": "国语流行",
+                        "release_date": "2007-11-02",
+                        "track_no": 3,
+                        "view_url": "https://music.apple.com/cn/album/on-the-run/536030690?i=536030695",
+                    }
+                ]
+            },
+        ).json()
+        res2 = rt.queue.process_job(enq2["job_ids"][0])
+        assert res2["ok"] is True, res2
+        fl2 = FLAC(str(cfg.music_dir / res2["file_path"]))
+        embedded2 = fl2["lyrics"][0]
+        assert "[00:21.61]素胚勾勒出青花笔锋浓转淡" in embedded2
+        assert "[01:01.57]炊烟袅袅升起 隔江千万里" in embedded2
+        assert "[01:55.02]临摹宋体落款时却惦记着妳" in embedded2
+        assert "筆鋒" not in embedded2
+
+
+def test_bulk_simplify_existing_library_lyrics_in_place_and_idempotency(tmp_path: Path) -> None:
+    music = tmp_path / "music"
+    cov = _sample_cover()
+
+    # Track 1: Existing downloaded FLAC with Traditional Chinese embedded lyrics
+    trad_song = music / "Z" / "周杰伦" / "我很忙" / "周杰伦 - 青花瓷.flac"
+    _make_flac(trad_song)
+    write_tags_and_cover(
+        trad_song,
+        meta={
+            "title": "青花瓷",
+            "artists": ["周杰伦"],
+            "album": "我很忙",
+            "album_artist": "周杰伦",
+            "genre": "国语流行",
+            "release_date": "2007-11-02",
+            "track_no": 3,
+            "isrc": "TWK970701303",
+            "source_storefront": "CN",
+        },
+        cover_bytes=cov,
+        lyrics_lrc="[00:21.61]素胚勾勒出青花筆鋒濃轉淡\n[01:55.02]臨摹宋體落款時卻惦記著妳\n",
+    )
+
+    # Track 2: Japanese track with kana lyrics -> MUST NOT be touched
+    jp_song = music / "Y" / "YOASOBI" / "THE BOOK" / "YOASOBI - 夜に駆ける.flac"
+    _make_flac(jp_song)
+    jp_lyrics = "[00:01.00]沈むように溶けてゆくように\n[00:05.00]風の中で夢を見る\n"
+    write_tags_and_cover(
+        jp_song,
+        meta={"title": "夜に駆ける", "artists": ["YOASOBI"], "album": "THE BOOK", "album_artist": "YOASOBI"},
+        cover_bytes=cov,
+        lyrics_lrc=jp_lyrics,
+    )
+
+    # Track 3: Already-simplified Chinese lyrics -> MUST NOT be rewritten
+    simp_song = music / "Z" / "周杰伦" / "七里香" / "周杰伦 - 七里香.flac"
+    _make_flac(simp_song)
+    write_tags_and_cover(
+        simp_song,
+        meta={"title": "七里香", "artists": ["周杰伦"], "album": "七里香", "album_artist": "周杰伦"},
+        cover_bytes=cov,
+        lyrics_lrc="[00:12.50]窗外的麻雀 在电线杆上多嘴\n",
+    )
+
+    cfg = AuretoneConfig(
+        data_dir=tmp_path / "data",
+        music_dir=music,
+        admin_user="admin",
+        admin_password="admin-password",
+        start_worker=False,
+    )
+    app = create_app(cfg)
+    with TestClient(app) as admin_cli, TestClient(app) as bot_cli:
+        assert admin_cli.post("/api/auth/login", json={"username": "admin", "password": "admin-password"}).status_code == 200
+        assert admin_cli.post("/api/library/scan").json()["scan"]["added_or_updated"] == 3
+
+        # API tokens are forbidden from bulk tag mutation
+        rw_tok = admin_cli.post("/api/api-tokens", json={"label": "bot", "scope": "library_write"}).json()["raw_token"]
+        assert bot_cli.post(
+            "/api/audit/simplify-lyrics",
+            json={},
+            headers={"Authorization": f"Bearer {rw_tok}"},
+        ).status_code == 403
+
+        jp_mtime_before = jp_song.stat().st_mtime_ns
+        simp_mtime_before = simp_song.stat().st_mtime_ns
+
+        # First run: converts ONLY 青花瓷, leaving Japanese and already-simplified files untouched on disk!
+        r1 = admin_cli.post("/api/audit/simplify-lyrics", json={})
+        assert r1.status_code == 200, r1.text
+        b1 = r1.json()
+        assert b1["scanned"] == 3
+        assert b1["converted"] == 1
+        assert b1["unchanged"] == 2
+        assert b1["errors"] == []
+
+        assert jp_song.stat().st_mtime_ns == jp_mtime_before
+        assert simp_song.stat().st_mtime_ns == simp_mtime_before
+
+        fl_qhc = FLAC(str(trad_song))
+        assert fl_qhc["lyrics"][0] == "[00:21.61]素胚勾勒出青花笔锋浓转淡\n[01:55.02]临摹宋体落款时却惦记着妳\n"
+        # Existing cover art and tags remain completely intact
+        assert len(fl_qhc.pictures) == 1
+        assert fl_qhc["genre"] == ["国语流行"]
+        assert fl_qhc["isrc"] == ["TWK970701303"]
+
+        # Second run: strictly idempotent (0 writes)
+        r2 = admin_cli.post("/api/audit/simplify-lyrics", json={}).json()
+        assert r2["converted"] == 0
+        assert r2["unchanged"] == 3
+
+
+def test_bulk_simplify_cursor_pagination_concurrency_lock_and_symlink_escape_guard(tmp_path: Path) -> None:
+    music = tmp_path / "music"
+    outside_secret = tmp_path / "outside_secret.lrc"
+    outside_secret.write_text("[00:01.00]外部機密繁體文件絕不可被改寫\n", encoding="utf-8")
+
+    s1 = music / "Z" / "周杰伦" / "我很忙" / "周杰伦 - 彩虹.flac"
+    s2 = music / "Z" / "周杰伦" / "我很忙" / "周杰伦 - 甜甜的.flac"
+    _make_flac(s1)
+    _make_flac(s2)
+    write_tags_and_cover(
+        s1,
+        meta={"title": "彩虹", "artists": ["周杰伦"], "album": "我很忙", "album_artist": "周杰伦"},
+        lyrics_lrc="[00:10.00]哪裡有彩虹告訴我\n",
+    )
+    write_tags_and_cover(
+        s2,
+        meta={"title": "甜甜的", "artists": ["周杰伦"], "album": "我很忙", "album_artist": "周杰伦"},
+        lyrics_lrc="[00:12.00]我輕輕地嚐一口妳說的愛我\n",
+    )
+    # Plant a symlink sidecar escaping music_dir next to s1
+    s1.with_suffix(".lrc").symlink_to(outside_secret)
+
+    cfg = AuretoneConfig(
+        data_dir=tmp_path / "data",
+        music_dir=music,
+        admin_user="admin",
+        admin_password="admin-password",
+        start_worker=False,
+    )
+    app = create_app(cfg)
+    rt = app.state.rt
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"}).status_code == 200
+        assert client.post("/api/library/scan").json()["scan"]["added_or_updated"] == 2
+
+        # 1) Concurrent re-entrancy guard returns 409 immediately when lock is held
+        assert rt.audit._simplify_lock.acquire(blocking=False)
+        try:
+            conflict = client.post("/api/audit/simplify-lyrics", json={})
+            assert conflict.status_code == 409
+        finally:
+            rt.audit._simplify_lock.release()
+
+        # 2) Cursor pagination with max_writes=1 processes 1 write per request without timing out
+        page1 = client.post("/api/audit/simplify-lyrics", json={"max_writes": 1}).json()
+        assert page1["converted"] == 1
+        assert page1["has_more"] is True
+        assert page1["next_after_id"] != ""
+
+        page2 = client.post(
+            "/api/audit/simplify-lyrics",
+            json={"after_id": page1["next_after_id"], "max_writes": 1},
+        ).json()
+        assert page2["converted"] == 1
+        assert page2["has_more"] is False
+
+        # Both library tracks are now simplified, and no leftover hidden .auretone.* temp files exist
+        assert "哪里有彩虹告诉我" in FLAC(str(s1))["lyrics"][0]
+        assert "我轻轻地尝一口妳说的爱我" in FLAC(str(s2))["lyrics"][0]
+        assert list(music.rglob(".auretone.*")) == []
+
+        # 3) Symlink outside music_dir was NEVER modified!
+        assert outside_secret.read_text(encoding="utf-8") == "[00:01.00]外部機密繁體文件絕不可被改寫\n"
+

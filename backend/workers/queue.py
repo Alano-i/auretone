@@ -26,6 +26,7 @@ from backend.db import Database
 from backend.pipeline.audio import (
     atomic_install_track,
     detect_image_mime,
+    maybe_simplify_lyrics,
     normalize_lyrics_text,
     prepare_cover_bytes,
     probe_audio_file,
@@ -327,6 +328,7 @@ class JobQueueWorker:
         return {
             "output_format": self.cfg.default_output_format,
             "metadata_lang": self.cfg.default_metadata_lang,
+            "simplify_lyrics": self.cfg.default_simplify_lyrics,
             "write_lrc": self.cfg.default_write_lrc,
             "concurrency": self.cfg.default_concurrency,
             "throttle_min_secs": self.cfg.default_throttle_min_secs,
@@ -835,6 +837,7 @@ class JobQueueWorker:
         if output_format not in ("flac", "alac"):
             output_format = "flac"
         metadata_lang = str(settings.get("metadata_lang") or self.cfg.default_metadata_lang)
+        simplify_lyrics = bool(settings.get("simplify_lyrics", False))
         write_lrc = bool(settings.get("write_lrc"))
 
         job_source = str(payload.get("source") or "")
@@ -1038,6 +1041,12 @@ class JobQueueWorker:
                     self._defer_job(job_id, defer_to, undo_attempt=True)
                     return {"ok": False, "deferred": True, "scheduled_at": defer_to, "reason": "storefront_cooldown"}
                 raise RuntimeError(f"{last_error}（已尝试区服：{', '.join(tried_storefronts) or '无'}）")
+
+            if dl_result.lyrics_lrc:
+                dl_result.lyrics_lrc = maybe_simplify_lyrics(
+                    dl_result.lyrics_lrc,
+                    enabled=simplify_lyrics,
+                )
 
             fetched = True
             return FetchedSource(
