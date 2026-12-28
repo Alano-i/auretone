@@ -103,6 +103,9 @@ class SubsonicApi:
             user = await run_in_threadpool(self.authenticate, params, client_ip(request))
             if name in ("stream", "download"):
                 return await self.stream(name, params, user, request)
+            if name == "getAlbum":
+                result = await run_in_threadpool(self.get_album, params, user, prepare=request.method != "HEAD")
+                return render(params, result)
             handler = self.handlers.get(name)
             if not handler:
                 raise SubsonicError(ERR_GENERIC, f"不支持的接口：{name[:64]}", http_status=404)
@@ -254,13 +257,16 @@ class SubsonicApi:
         source = {"album_id": online["album_id"], "storefront": online["storefront"]} if online else {}
         self.rt.ondemand.contexts.remember(user["id"], "album", id_, songs, **source)
 
-    def get_album(self, params: Params, user: User) -> dict[str, Any]:
+    def get_album(self, params: Params, user: User, *, prepare: bool = True) -> dict[str, Any]:
         id_ = params.require("id")
         marks = self.lib.marks(user["id"])
         if id_.startswith("am-album-"):
             online = self.lib.catalog_album(id_)
             songs = self.lib.catalog_album_songs(online, marks)
             self._remember_album(user, id_, songs, online)
+            if prepare:
+                album_key = f"{online['storefront'].upper()}:{online['album_id']}"
+                self.rt.ondemand.on_open_album(user, album_key, songs, storefront=online["storefront"])
             return {"album": {**self.lib.catalog_album_object(online), "song": songs}}
         album = self.lib.album(id_)
         songs = [self.lib.song_object(t, marks) for t in self.lib.album_tracks(album)]
@@ -426,12 +432,18 @@ class SubsonicApi:
 
     def scrobble(self, params: Params, user: User) -> dict[str, Any]:
         params.require("id")
+        ids = params.all("id")
         if not params.flag("submission", True):  # a "now playing" notice, not a finished play
+            for id_ in ids:
+                if not SONG_ID_RE.match(id_) and not self.lib.track(id_):
+                    raise SubsonicError(ERR_NOT_FOUND, "曲目不存在")
+            client = f"subsonic:{params.get('c').strip().lower()}"
+            self.rt.ondemand.on_now_playing(user, ids[0], client=client)
             return {}
         now = int(time.time())
         times = params.all("time")
         entries: list[tuple[str, str, int]] = []
-        for i, id_ in enumerate(params.all("id")):
+        for i, id_ in enumerate(ids):
             try:
                 played_at = min(now, int(times[i]) // 1000) if i < len(times) else now
             except ValueError:
@@ -651,7 +663,8 @@ class SubsonicApi:
 
         if name == "stream" and request.method != "HEAD":
             if not is_continuation(request):
-                ondemand.on_play(user, id_)
+                client = f"subsonic:{params.get('c').strip().lower()}"
+                ondemand.on_stream_play(user, id_, client=client)
             offset = params.integer("timeOffset", 0)
             max_kbps = params.integer("maxBitRate", 0)
             want_mp3 = params.get("format").lower() == "mp3" and max_kbps > 0

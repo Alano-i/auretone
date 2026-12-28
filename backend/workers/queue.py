@@ -27,7 +27,7 @@ from backend.pipeline.scanner import LibraryScanner
 logger = logging.getLogger(__name__)
 
 # Downloads nobody asked for explicitly. They stop once the accounts' daily quota is down to the reserve.
-AUTOMATIC_SOURCES = ("prefetch", "album_autocomplete")
+AUTOMATIC_SOURCES = ("prefetch", "album_open", "album_autocomplete")
 ALBUM_AUTOCOMPLETE_MODES = ("off", "album_only", "all")
 SAME_SONG_RETRY_SECS = 3
 QUOTA_RETRY_SECS = 60
@@ -49,6 +49,7 @@ class FetchedSource:
     started: float
     tried_storefronts: list[str] = field(default_factory=list)
     cover: Future[bytes] | None = None  # catalog artwork, requested while the audio was downloading
+    playable_at: float | None = None  # monotonic timestamp once audio can be streamed (FastStream or archive)
 
 
 class JobQueueWorker:
@@ -273,6 +274,7 @@ class JobQueueWorker:
             "subsonic_chart_storefronts": [],  # top songs charts to list there; empty means just the one of subsonic_storefront
             "public_base_url": "",  # optional external URL (e.g. reverse proxy) shown in client setup and share cards
             "ondemand_prefetch_count": 1,  # songs to fetch ahead of the one being played
+            "ondemand_prefetch_album_first": True,  # prepare an album's track 1 when it is opened
             "auto_complete_album_mode": "off",  # one of ALBUM_AUTOCOMPLETE_MODES
             "auto_complete_album_max_tracks": 20,
             "auto_quota_reserve": 50,  # daily quota that AUTOMATIC_SOURCES must leave untouched
@@ -818,6 +820,8 @@ class JobQueueWorker:
             indexed = self.scanner.index_single_file(dest_audio)
             if replace_track_id:
                 self.db.replace_track_preserve_userdata(replace_track_id, indexed["id"])
+            finished = time.monotonic()
+            playable_end = source.playable_at if source.playable_at is not None else finished
             res = {
                 "action": "upgraded" if replace_track_id else "imported",
                 "replaced_track_id": replace_track_id,
@@ -837,7 +841,8 @@ class JobQueueWorker:
                 "has_lyrics": bool(indexed["has_lyrics"]),
                 "has_embedded_lyrics": indexed["has_embedded_lyrics"],
                 "has_lrc": bool(lrc_written is not None),
-                "elapsed_secs": round(max(0.1, time.monotonic() - source.started), 1),
+                "playable_secs": round(max(0.1, playable_end - source.started), 1),
+                "elapsed_secs": round(max(0.1, finished - source.started), 1),
             }
             self._mark_succeeded(job_id, winning_acc["id"], res)
             return {"ok": True, **res}
