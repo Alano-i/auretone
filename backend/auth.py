@@ -18,6 +18,7 @@ USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,31}$")
 MIN_PASSWORD_LEN = 6
 MAX_PASSWORD_LEN = 128
 SESSION_COOKIE_NAME = "auretone_session"
+RO_TOKEN_PREFIX = "at_ro_"
 
 
 class AuthError(Exception):
@@ -317,3 +318,83 @@ class AuthService:
                 if int(other_admins) == 0:
                     raise AuthError("last_admin", "不能删除最后一位管理员", 400)
             conn.execute("DELETE FROM users WHERE id = ?", (target_user_id,))
+
+    # ---- Read-only API tokens (at_ro_) -----------------------------------
+
+    @staticmethod
+    def _public_api_token(row: Any) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "label": row["label"],
+            "token_prefix": row["token_prefix"],
+            "scope": row["scope"],
+            "created_by_user_id": row["created_by_user_id"],
+            "last_used_at": int(row["last_used_at"] or 0),
+            "revoked_at": int(row["revoked_at"] or 0),
+            "is_revoked": bool(row["revoked_at"]),
+            "created_at": int(row["created_at"]),
+        }
+
+    def create_read_only_token(self, label: str, *, created_by_user_id: str) -> tuple[dict[str, Any], str]:
+        clean_label = (label or "").strip()[:80]
+        if not clean_label:
+            raise AuthError("invalid_label", "请填写令牌用途说明（例如：音乐管家只读巡检）", 400)
+        raw_token = RO_TOKEN_PREFIX + secrets.token_urlsafe(32)
+        tok_hash = hash_session_token(raw_token)
+        tok_prefix = raw_token[:12] + "…"
+        tid = f"tok_{uuid.uuid4().hex[:14]}"
+        now = int(time.time())
+        with self.db.write() as conn:
+            conn.execute(
+                """
+                INSERT INTO api_tokens (id, label, token_prefix, token_hash, scope, created_by_user_id, last_used_at, revoked_at, created_at)
+                VALUES (?, ?, ?, ?, 'read_only', ?, 0, 0, ?)
+                """,
+                (tid, clean_label, tok_prefix, tok_hash, created_by_user_id, now),
+            )
+            row = conn.execute("SELECT * FROM api_tokens WHERE id = ?", (tid,)).fetchone()
+        return self._public_api_token(row), raw_token
+
+    def list_api_tokens(self) -> list[dict[str, Any]]:
+        with self.db.read() as conn:
+            rows = conn.execute("SELECT * FROM api_tokens ORDER BY created_at DESC").fetchall()
+        return [self._public_api_token(r) for r in rows]
+
+    def revoke_api_token(self, token_id: str) -> dict[str, Any]:
+        now = int(time.time())
+        with self.db.write() as conn:
+            row = conn.execute("SELECT * FROM api_tokens WHERE id = ?", (token_id,)).fetchone()
+            if not row:
+                raise AuthError("not_found", "API 令牌不存在", 404)
+            conn.execute("UPDATE api_tokens SET revoked_at = ? WHERE id = ?", (now, token_id))
+            updated = conn.execute("SELECT * FROM api_tokens WHERE id = ?", (token_id,)).fetchone()
+        return self._public_api_token(updated)
+
+    def authenticate_api_token(self, raw_token: str | None) -> dict[str, Any] | None:
+        tok = (raw_token or "").strip()
+        if not tok or not tok.startswith(RO_TOKEN_PREFIX):
+            return None
+        tok_hash = hash_session_token(tok)
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM api_tokens WHERE token_hash = ? AND revoked_at = 0",
+                (tok_hash,),
+            ).fetchone()
+        if not row:
+            return None
+        now = int(time.time())
+        if now - int(row["last_used_at"] or 0) >= 60:
+            try:
+                with self.db.write() as conn:
+                    conn.execute("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (now, row["id"]))
+            except Exception:
+                pass
+        return {
+            "id": f"tok:{row['id']}",
+            "username": f"token:{row['label']}",
+            "display_name": row["label"],
+            "role": "read_only",
+            "scope": row["scope"],
+            "is_active": True,
+            "is_api_token": True,
+        }

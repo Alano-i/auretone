@@ -2,7 +2,7 @@
  * Auretone Apple Music-style WebUI SPA controller.
  */
 
-import { AuretonePlayer, fmtDurationMs } from "/static/player.js?v=0.1.3";
+import { AuretonePlayer, fmtDurationMs } from "/static/player.js?v=0.1.4";
 
 const state = {
   user: null,
@@ -898,10 +898,11 @@ async function renderJobs(root) {
 // ---------------------------------------------------------------------------
 
 async function renderSettings(root) {
-  const [accRes, setRes, usrRes] = await Promise.all([
+  const [accRes, setRes, usrRes, tokRes] = await Promise.all([
     apiFetch("/api/accounts"),
     apiFetch("/api/settings"),
     apiFetch("/api/users"),
+    apiFetch("/api/api-tokens"),
   ]);
   const s = setRes.settings;
 
@@ -987,6 +988,19 @@ async function renderSettings(root) {
         <button class="btn btn-primary" id="createUserBtn" type="button">+ 新增用户</button>
       </div>
       <div id="userListBox" style="display:flex;flex-direction:column;gap:8px;"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">只读 API 令牌（外部 Bot / 巡检接入 · ${(tokRes.tokens || []).filter((t) => !t.is_revoked).length} 有效）</h3></div>
+      <div class="callout info">
+        只读令牌（前缀 <span class="code-inline">at_ro_</span>）仅允许调用 <span class="code-inline">GET</span> 巡检接口（曲库统计、曲目、下载队列、歌手订阅、多区账号配额），服务端强制禁止任何写入/删除/改密操作。明文仅在签发时展示一次，请妥善保存至本机 <span class="code-inline">0600</span> 隔离文件。
+      </div>
+      <div class="toolbar">
+        <input type="text" id="newTokLabel" placeholder="令牌用途，例如 音乐管家只读巡检" style="flex:1;min-width:200px;" />
+        <button class="btn btn-primary" id="createTokBtn" type="button">+ 签发只读令牌</button>
+      </div>
+      <div id="newTokRevealBox" class="hidden"></div>
+      <div id="tokListBox" style="display:flex;flex-direction:column;gap:8px;"></div>
     </div>
   `;
 
@@ -1116,6 +1130,70 @@ async function renderSettings(root) {
     if (dBtn) dBtn.addEventListener("click", async () => { await apiFetch(`/api/users/${u.id}`, { method: "DELETE" }); toast("已删除用户", "ok"); renderSettings(root); });
     uBox.appendChild(row);
   });
+
+  $("createTokBtn").addEventListener("click", async () => {
+    const label = $("newTokLabel").value.trim() || "只读巡检令牌";
+    try {
+      const res = await apiFetch("/api/api-tokens", { method: "POST", body: { label } });
+      const raw = res.raw_token || "";
+      const box = $("newTokRevealBox");
+      box.classList.remove("hidden");
+      box.innerHTML = `
+        <div class="callout info">
+          <div style="font-weight:650;margin-bottom:6px;">新签发的只读令牌（明文仅展示这一次，刷新后不可再查看）：</div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <span class="code-inline" style="word-break:break-all;padding:6px 10px;">${esc(raw)}</span>
+            <button class="btn btn-sm btn-primary" id="copyRawTokBtn" type="button">复制令牌</button>
+          </div>
+        </div>
+      `;
+      $("copyRawTokBtn").addEventListener("click", async () => {
+        try { await navigator.clipboard.writeText(raw); toast("已复制只读令牌到剪贴板", "ok"); } catch (_) { toast("请手动选中上方令牌复制", "warn"); }
+      });
+      toast("只读令牌已签发", "ok");
+      // Refresh token list without clearing the one-time reveal box
+      const refreshed = await apiFetch("/api/api-tokens");
+      renderTokenList(refreshed.tokens || []);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  function renderTokenList(tokens) {
+    const tBox = $("tokListBox");
+    tBox.innerHTML = "";
+    if (!tokens.length) {
+      tBox.innerHTML = `<div class="empty-state">尚未签发只读 API 令牌。</div>`;
+      return;
+    }
+    tokens.forEach((t) => {
+      const row = document.createElement("div");
+      row.className = "row-item";
+      row.innerHTML = `
+        <div class="row-item-main">
+          <div class="row-item-title">
+            ${esc(t.label)} <span class="code-inline">${esc(t.token_prefix)}</span>
+            <span class="pill ${t.is_revoked ? "danger" : "ok"}">${t.is_revoked ? "已吊销" : "只读有效"}</span>
+          </div>
+          <div class="row-item-sub">权限：${esc(t.scope)} · ${t.last_used_at ? `最近使用：${new Date(t.last_used_at * 1000).toLocaleString()}` : "尚未使用"}</div>
+        </div>
+        <div class="row-actions">
+          ${!t.is_revoked ? `<button class="btn btn-sm btn-danger-ghost" data-revoke type="button">吊销</button>` : ""}
+        </div>
+      `;
+      const revBtn = row.querySelector("[data-revoke]");
+      if (revBtn) {
+        revBtn.addEventListener("click", async () => {
+          await apiFetch(`/api/api-tokens/${t.id}`, { method: "DELETE" });
+          toast(`已吊销令牌「${t.label}」`, "ok");
+          const refreshed = await apiFetch("/api/api-tokens");
+          renderTokenList(refreshed.tokens || []);
+        });
+      }
+      tBox.appendChild(row);
+    });
+  }
+  renderTokenList(tokRes.tokens || []);
 }
 
 // ---------------------------------------------------------------------------

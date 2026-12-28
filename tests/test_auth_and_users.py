@@ -115,3 +115,47 @@ def test_multi_user_rbac_and_last_admin_protection(tmp_path: Path) -> None:
         # Admin disables member -> member session is revoked immediately
         assert admin_cli.patch(f"/api/users/{member_id}", json={"is_active": False}).status_code == 200
         assert member_cli.get("/api/auth/me").status_code == 401
+
+
+def test_read_only_api_token_rbac_and_revocation(tmp_path: Path) -> None:
+    cfg = AuretoneConfig(
+        data_dir=tmp_path / "data",
+        music_dir=tmp_path / "music",
+        admin_user="admin",
+        admin_password="admin-password",
+        start_worker=False,
+    )
+    app = create_app(cfg)
+    with TestClient(app) as admin_cli, TestClient(app) as bot_cli:
+        assert admin_cli.post("/api/auth/login", json={"username": "admin", "password": "admin-password"}).status_code == 200
+
+        created = admin_cli.post("/api/api-tokens", json={"label": "音乐管家只读巡检"})
+        assert created.status_code == 200, created.text
+        body = created.json()
+        raw_tok = body["raw_token"]
+        tok_id = body["token"]["id"]
+        assert raw_tok.startswith("at_ro_")
+
+        # Listing tokens must never leak raw_token or token_hash
+        listed = admin_cli.get("/api/api-tokens").json()["tokens"]
+        assert len(listed) == 1
+        assert raw_tok not in str(listed)
+
+        hdrs = {"Authorization": f"Bearer {raw_tok}"}
+        # Read-only observability GET endpoints succeed
+        for path in ("/api/library/stats", "/api/library/tracks", "/api/jobs", "/api/jobs/summary", "/api/subscriptions", "/api/accounts", "/api/settings"):
+            resp = bot_cli.get(path, headers=hdrs)
+            assert resp.status_code == 200, f"{path}: {resp.status_code} {resp.text}"
+
+        # Sensitive admin GET endpoints & ALL write endpoints are strictly rejected with 403
+        assert bot_cli.get("/api/users", headers=hdrs).status_code == 403
+        assert bot_cli.get("/api/api-tokens", headers=hdrs).status_code == 403
+        assert bot_cli.post("/api/library/scan", headers=hdrs).status_code == 403
+        assert bot_cli.post("/api/jobs/download", json={"items": []}, headers=hdrs).status_code == 403
+        assert bot_cli.patch("/api/settings", json={"output_format": "alac"}, headers=hdrs).status_code == 403
+        assert bot_cli.delete("/api/jobs/finished", headers=hdrs).status_code == 403
+
+        # Revoking token immediately invalidates Bearer access
+        assert admin_cli.delete(f"/api/api-tokens/{tok_id}").status_code == 200
+        assert bot_cli.get("/api/jobs", headers=hdrs).status_code == 401
+

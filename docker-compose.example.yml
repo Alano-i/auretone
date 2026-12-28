@@ -2,7 +2,7 @@ services:
   auretone:
     build:
       context: .
-    image: auretone:0.1.3
+    image: auretone:0.1.4
     container_name: auretone
     restart: unless-stopped
     ports:

@@ -123,6 +123,10 @@ class ParseUrlRequest(BaseModel):
     url: str
 
 
+class CreateApiTokenRequest(BaseModel):
+    label: str
+
+
 # ---------------------------------------------------------------------------
 # App container & factory
 # ---------------------------------------------------------------------------
@@ -223,7 +227,18 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
 
     def get_optional_user(request: Request) -> dict[str, Any] | None:
         raw = request.cookies.get(SESSION_COOKIE_NAME)
-        return rt.auth.authenticate_token(raw)
+        if raw:
+            return rt.auth.authenticate_token(raw)
+        auth_hdr = (request.headers.get("authorization") or "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            tok = auth_hdr[7:].strip()
+            principal = rt.auth.authenticate_api_token(tok)
+            if principal:
+                # Hard guardrail: read_only API tokens are strictly restricted to GET/HEAD requests.
+                if request.method.upper() not in ("GET", "HEAD"):
+                    raise AuthError("forbidden", "只读 API 令牌（at_ro_）禁止执行任何写入或变更操作", 403)
+                return principal
+        return None
 
     def require_user(user: dict[str, Any] | None = Depends(get_optional_user)) -> dict[str, Any]:
         if not user:
@@ -231,8 +246,14 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         return user
 
     def require_admin(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
-        if user.get("role") != "admin":
+        if user.get("role") != "admin" or user.get("is_api_token"):
             raise AuthError("forbidden", "仅管理员可执行此操作", 403)
+        return user
+
+    def require_observer(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+        """Allow admin sessions OR read_only API tokens (at_ro_) on GET observability routes."""
+        if user.get("role") not in ("admin", "read_only"):
+            raise AuthError("forbidden", "仅管理员或只读巡检令牌可访问此接口", 403)
         return user
 
     # ---- Health & Auth ---------------------------------------------------
@@ -326,6 +347,22 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     def delete_user(user_id: str, admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
         rt.auth.delete_user(user_id, actor_user_id=admin["id"])
         return {"ok": True, "deleted": user_id}
+
+    # ---- Read-Only API Tokens (Admin-only management) --------------------
+
+    @app.get("/api/api-tokens")
+    def list_api_tokens(_admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        return {"ok": True, "tokens": rt.auth.list_api_tokens()}
+
+    @app.post("/api/api-tokens")
+    def create_api_token(req: CreateApiTokenRequest, admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        meta, raw_token = rt.auth.create_read_only_token(req.label, created_by_user_id=admin["id"])
+        return {"ok": True, "token": meta, "raw_token": raw_token}
+
+    @app.delete("/api/api-tokens/{token_id}")
+    def revoke_api_token(token_id: str, _admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        revoked = rt.auth.revoke_api_token(token_id)
+        return {"ok": True, "token": revoked}
 
     # ---- Library & Streaming ---------------------------------------------
 
@@ -576,7 +613,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     # ---- Multi-Region Apple Accounts & Settings (Admin) ------------------
 
     @app.get("/api/accounts")
-    def list_accounts(_admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    def list_accounts(_obs: dict[str, Any] = Depends(require_observer)) -> dict[str, Any]:
         rt.pool.discover_existing_state_dirs()
         return {"ok": True, "accounts": rt.pool.list_accounts()}
 
@@ -667,7 +704,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     def list_jobs(
         status: str | None = Query(default=None),
         limit: int = Query(default=100, ge=1, le=500),
-        _admin: dict[str, Any] = Depends(require_admin),
+        _obs: dict[str, Any] = Depends(require_observer),
     ) -> dict[str, Any]:
         return {"ok": True, "items": rt.queue.list_jobs(status=status, limit=limit)}
 
@@ -692,7 +729,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         return {"ok": True, "job_id": job_id}
 
     @app.get("/api/jobs/summary")
-    def jobs_summary(_admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    def jobs_summary(_obs: dict[str, Any] = Depends(require_observer)) -> dict[str, Any]:
         with rt.db.read() as conn:
             counts = dict(conn.execute("SELECT status, COUNT(*) FROM jobs GROUP BY status").fetchall())
         return {
@@ -719,7 +756,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         return {"ok": True, **rt.subs.parse_url(req.url)}
 
     @app.get("/api/subscriptions")
-    def list_subscriptions(_admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    def list_subscriptions(_obs: dict[str, Any] = Depends(require_observer)) -> dict[str, Any]:
         return {"ok": True, "items": rt.subs.list_subscriptions()}
 
     @app.post("/api/subscriptions")
@@ -769,7 +806,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         artist_id: str,
         state: str | None = Query(default=None),
         limit: int = Query(default=500, ge=1, le=1000),
-        _admin: dict[str, Any] = Depends(require_admin),
+        _obs: dict[str, Any] = Depends(require_observer),
     ) -> dict[str, Any]:
         return {"ok": True, "items": rt.subs.list_items(artist_id, state=state, limit=limit)}
 
