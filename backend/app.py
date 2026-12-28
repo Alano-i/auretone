@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -17,6 +19,7 @@ from pydantic import BaseModel, Field
 from backend import __version__
 from backend.apple.account_pool import AccountPool, AccountPoolError
 from backend.apple.amp_client import DISCOVER_CATEGORIES, AmpCatalogClient, AmpHttpError
+from backend.apple.hiro_login import HiroLoginManager
 from backend.apple.hiro_runner import HiroRunner
 from backend.apple.storefronts import STOREFRONT_COUNTRY_CODES, normalize_storefront
 from backend.apple.subscriptions import SubscriptionError, SubscriptionService
@@ -88,6 +91,23 @@ class UpdateAccountRequest(BaseModel):
     clear_cooldown: bool = False
 
 
+class ReorderAccountsRequest(BaseModel):
+    account_ids: list[str]
+
+
+class StartLoginRequest(BaseModel):
+    email: str
+    password: str = Field(repr=False)
+    label: str = ""
+    account_id: str | None = None
+    two_factor_code: str | None = Field(default=None, repr=False)
+    no_library_init: bool = True
+
+
+class SubmitTwoFactorRequest(BaseModel):
+    code: str = Field(repr=False)
+
+
 class UpdateSettingsRequest(BaseModel):
     output_format: str | None = None
     metadata_lang: str | None = None
@@ -95,6 +115,9 @@ class UpdateSettingsRequest(BaseModel):
     concurrency: int | None = None
     throttle_min_secs: float | None = None
     throttle_max_secs: float | None = None
+    auto_sync_subscriptions: bool | None = None
+    auto_sync_interval_hours: int | None = None
+    auto_enqueue_synced: bool | None = None
     theme: str | None = None
 
 
@@ -171,9 +194,11 @@ class AuretoneRuntime:
         self.pool.discover_existing_state_dirs()
         self.amp = AmpCatalogClient(cfg)
         self.hiro = HiroRunner(cfg)
+        self.logins = HiroLoginManager(cfg, self.pool, self.hiro)
         self.scanner = LibraryScanner(self.db, cfg)
         self.queue = JobQueueWorker(self.db, cfg, self.pool, self.amp, self.hiro, self.scanner)
         self.subs = SubscriptionService(self.db, self.pool, self.amp, self.queue)
+        self.queue.auto_sync = self.subs.run_auto_sync
         self.audit = LibraryAuditService(self.db, cfg, self.pool, self.amp, self.scanner, self.queue)
 
 
@@ -237,10 +262,21 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         try:
             yield
         finally:
+            rt.logins.shutdown()
             rt.queue.stop()
 
     app = FastAPI(title="Auretone", version=__version__, lifespan=lifespan)
     app.state.rt = rt
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_exc(req: Request, exc: RequestValidationError):
+        # FastAPI's default 422 echoes the submitted body, which here would contain the Apple ID password.
+        if req.url.path.startswith("/api/accounts/login-sessions"):
+            return JSONResponse(
+                status_code=422,
+                content={"ok": False, "error": {"code": "invalid_request", "message": "登录请求格式不正确"}},
+            )
+        return await request_validation_exception_handler(req, exc)
 
     @app.exception_handler(AuthError)
     async def _auth_exc(_req: Request, exc: AuthError):
@@ -288,6 +324,15 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         if user.get("role") != "admin" or user.get("is_api_token"):
             raise AuthError("forbidden", "仅管理员会话可执行此敏感操作（API 令牌无权访问）", 403)
         return user
+
+    def require_human_admin(
+        request: Request,
+        user: dict[str, Any] | None = Depends(get_optional_user),
+    ) -> dict[str, Any]:
+        """Interactive Apple logins: admin session cookie only. Any Bearer credential is refused, even next to a cookie."""
+        if (request.headers.get("authorization") or "").strip().lower().startswith("bearer"):
+            raise AuthError("forbidden", "API 令牌禁止访问交互式登录接口，请使用管理员账号登录网页操作", 403)
+        return require_admin(require_user(user))
 
     def require_observer(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
         """Allow admin sessions OR at_ro_ / at_rw_ API tokens on GET observability routes."""
@@ -742,6 +787,44 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         )
         return {"ok": True, "account": acc}
 
+    @app.post("/api/accounts/reorder")
+    def reorder_accounts(req: ReorderAccountsRequest, _admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        return {"ok": True, "accounts": rt.pool.reorder_accounts(req.account_ids)}
+
+    @app.post("/api/accounts/login-sessions")
+    def start_login_session(
+        req: StartLoginRequest, _admin: dict[str, Any] = Depends(require_human_admin)
+    ) -> dict[str, Any]:
+        sess = rt.logins.start(
+            email=req.email,
+            password=req.password,
+            label=req.label,
+            account_id=req.account_id,
+            two_factor_code=req.two_factor_code,
+            no_library_init=req.no_library_init,
+        )
+        return {"ok": True, "session": sess}
+
+    @app.get("/api/accounts/login-sessions/{session_id}")
+    def get_login_session(session_id: str, _admin: dict[str, Any] = Depends(require_human_admin)) -> dict[str, Any]:
+        return {"ok": True, "session": rt.logins.get(session_id)}
+
+    @app.post("/api/accounts/login-sessions/{session_id}/2fa")
+    def submit_login_2fa(
+        session_id: str,
+        req: SubmitTwoFactorRequest,
+        _admin: dict[str, Any] = Depends(require_human_admin),
+    ) -> dict[str, Any]:
+        return {"ok": True, "session": rt.logins.submit_2fa(session_id, req.code)}
+
+    @app.delete("/api/accounts/login-sessions/{session_id}")
+    def cancel_login_session(session_id: str, _admin: dict[str, Any] = Depends(require_human_admin)) -> dict[str, Any]:
+        return {"ok": True, "session": rt.logins.cancel(session_id)}
+
+    @app.post("/api/accounts/{account_id}/check-session")
+    def check_account_session(account_id: str, _admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        return rt.logins.check_session(account_id)
+
     @app.patch("/api/accounts/{account_id}")
     def update_account(
         account_id: str,
@@ -762,6 +845,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
 
     @app.delete("/api/accounts/{account_id}")
     def delete_account(account_id: str, _admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        rt.logins.cancel_for_account(account_id)
         rt.pool.delete_account(account_id)
         return {"ok": True, "deleted": account_id}
 
@@ -786,6 +870,12 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             rt.db.set_setting("throttle_min_secs", max(0.0, min(60.0, float(req.throttle_min_secs))))
         if req.throttle_max_secs is not None:
             rt.db.set_setting("throttle_max_secs", max(0.0, min(120.0, float(req.throttle_max_secs))))
+        if req.auto_sync_subscriptions is not None:
+            rt.db.set_setting("auto_sync_subscriptions", req.auto_sync_subscriptions)
+        if req.auto_sync_interval_hours is not None:
+            rt.db.set_setting("auto_sync_interval_hours", max(6, min(168, req.auto_sync_interval_hours)))
+        if req.auto_enqueue_synced is not None:
+            rt.db.set_setting("auto_enqueue_synced", req.auto_enqueue_synced)
         if req.theme is not None and req.theme in ("auto", "light", "dark"):
             rt.db.set_setting("theme", req.theme)
         return {"ok": True, "settings": rt.queue.current_settings()}

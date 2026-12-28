@@ -1097,7 +1097,7 @@ async function renderSubscriptions(root) {
           ${s.skip_soundtracks ? `<span class="pill neutral">跳过 OST</span>` : ""}
           ${s.artist_match_only ? `<span class="pill neutral">仅本歌手</span>` : ""}
         </div>
-        <div class="row-item-sub">共 ${s.total} 首 · 待下载 ${s.pending} · 已入队 ${s.queued} · 已入库 ${s.imported}${s.skipped ? ` · 已过滤 ${s.skipped}` : ""}</div>
+        <div class="row-item-sub">共 ${s.total} 首 · 待下载 ${s.pending} · 已入队 ${s.queued} · 已入库 ${s.imported}${s.skipped ? ` · 已过滤 ${s.skipped}` : ""}${s.last_error ? ` · 上次同步失败：${esc(s.last_error)}` : ""}</div>
       </div>
       <div class="row-actions">
         <button class="btn btn-primary btn-sm" data-enq type="button" ${s.pending ? "" : "disabled"}>后台入队 (${s.pending})</button>
@@ -1553,6 +1553,361 @@ async function renderJobs(root) {
 // Views: Multi-Region Accounts, Global Settings & Multi-User Admin
 // ---------------------------------------------------------------------------
 
+const CHECK_PILLS = { valid: ["ok", "会话有效"], expired: ["danger", "会话已失效"], not_ready: ["warn", "尚未登录"], unknown: ["warn", "无法确认"] };
+const accountChecks = new Map(); // account id -> last check result, kept across list re-renders
+
+async function withToast(fn) {
+  try { return await fn(); } catch (err) { toast(err.message, "err"); return undefined; }
+}
+
+async function reloadAccounts() {
+  const res = await apiFetch("/api/accounts");
+  renderAccountList(res.accounts);
+}
+
+function patchAccount(id, body) {
+  return apiFetch(`/api/accounts/${encodeURIComponent(id)}`, { method: "PATCH", body });
+}
+
+function renderAccountList(accounts) {
+  const box = $("accListBox");
+  if (!box) return; // the user already left the settings page
+  $("accCount").textContent = accounts.length;
+  box.innerHTML = accounts.length ? "" : `<div class="empty-state">还没有 Apple Music 账号，点击「+ 登录 Apple 账号」开始。</div>`;
+  accounts.forEach((a, idx) => box.appendChild(buildAccountCard(a, idx, accounts)));
+
+  const savedOrder = accounts.map((a) => a.id).join();
+  const currentOrder = () => [...box.children].map((el) => el.dataset.accId);
+  let dropped = false;
+  box.ondragover = (e) => {
+    const dragged = box.querySelector(".acc-card.dragging");
+    if (!dragged) return;
+    e.preventDefault();
+    const next = [...box.children].find((el) => {
+      const r = el.getBoundingClientRect();
+      return el !== dragged && e.clientY < r.top + r.height / 2;
+    });
+    if (next !== dragged.nextElementSibling) box.insertBefore(dragged, next || null);
+  };
+  box.ondrop = (e) => { e.preventDefault(); dropped = true; };
+  box.ondragend = () => { // fires after drop; without a drop (Esc, released outside) the old order returns
+    if (currentOrder().join() === savedOrder) box.querySelector(".dragging")?.classList.remove("dragging");
+    else if (dropped) saveAccountOrder(currentOrder());
+    else renderAccountList(accounts);
+    dropped = false;
+  };
+}
+
+async function saveAccountOrder(ids, focus) {
+  $("accListBox").inert = true;
+  try {
+    const res = await apiFetch("/api/accounts/reorder", { method: "POST", body: { account_ids: ids } });
+    renderAccountList(res.accounts);
+    toast("账号优先级已更新", "ok");
+  } catch (err) {
+    toast(err.message, "err");
+    await withToast(reloadAccounts);
+  } finally {
+    if ($("accListBox")) $("accListBox").inert = false;
+  }
+  if (focus) { // keep keyboard users on the card they are moving
+    const card = document.querySelector(`[data-acc-id="${CSS.escape(focus.id)}"]`);
+    const btn = card && (card.querySelector(`[data-move="${focus.move}"]:not(:disabled)`) || card.querySelector("[data-move]:not(:disabled)"));
+    if (btn) btn.focus();
+  }
+}
+
+function checkPillHtml(id) {
+  const res = accountChecks.get(id);
+  if (!res) return "";
+  const [cls, text] = CHECK_PILLS[res.status] || CHECK_PILLS.unknown;
+  return `<span class="pill ${cls}" title="${esc(res.summary)}">${text} · ${new Date(res.checked_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>`;
+}
+
+function buildAccountCard(a, idx, accounts) {
+  const last = accounts.length - 1;
+  const card = document.createElement("div");
+  card.className = `acc-card${a.enabled ? "" : " disabled"}`;
+  card.dataset.accId = a.id;
+  card.innerHTML = `
+    <div class="acc-order">
+      <span class="acc-rank" title="优先级">#${idx + 1}</span>
+      <span class="drag-handle" draggable="true" title="拖动调整优先级" aria-hidden="true">⠿</span>
+    </div>
+    <div class="acc-main">
+      <div class="row-item-title">
+        ${esc(a.label)}
+        <span class="pill neutral">${esc(a.storefront || "区服待识别")}</span>
+        ${accountChecks.has(a.id) ? checkPillHtml(a.id) : `<span class="pill ${a.state_ready ? "ok" : "warn"}">${a.state_ready ? "已登录" : "尚未登录"}</span>`}
+        ${a.enabled ? "" : `<span class="pill neutral">已停用</span>`}
+        ${a.in_cooldown ? `<span class="pill danger">冷却中 ${a.cooldown_remaining_secs}s</span>` : ""}
+        ${a.region_tags.map((t) => `<span class="pill lossless">${esc(t)}</span>`).join("")}
+      </div>
+      <div class="row-item-sub">今日 ${a.daily_used} / ${a.daily_limit} 首${a.last_error ? ` · 最近错误：${esc(a.last_error)}` : ""}</div>
+    </div>
+    <div class="acc-moves">
+      <button class="icon-btn" data-move="top" type="button" title="置顶" aria-label="置顶" ${idx === 0 ? "disabled" : ""}>⤒</button>
+      <button class="icon-btn" data-move="up" type="button" title="上移" aria-label="上移" ${idx === 0 ? "disabled" : ""}>↑</button>
+      <button class="icon-btn" data-move="down" type="button" title="下移" aria-label="下移" ${idx === last ? "disabled" : ""}>↓</button>
+    </div>
+    <div class="acc-actions">
+      <button class="btn btn-sm" data-act="edit" type="button">编辑</button>
+      <button class="btn btn-sm" data-act="check" type="button">检测会话</button>
+      <button class="btn btn-sm" data-act="login" type="button">${a.state_ready ? "重新登录" : "登录"}</button>
+      <button class="btn btn-sm" data-act="toggle" type="button">${a.enabled ? "停用" : "启用"}</button>
+      ${a.in_cooldown ? `<button class="btn btn-sm" data-act="cooldown" type="button">清除冷却</button>` : ""}
+      <button class="btn btn-sm btn-danger-ghost" data-act="delete" type="button">删除</button>
+    </div>
+  `;
+
+  card.querySelector(".drag-handle").addEventListener("dragstart", (e) => {
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", a.id);
+    e.dataTransfer.setDragImage(card, 20, 20);
+    setTimeout(() => card.classList.add("dragging"), 0); // after the browser snapshots the drag image
+  });
+
+  card.querySelectorAll("[data-move]").forEach((btn) => btn.addEventListener("click", () => {
+    const ids = accounts.map((x) => x.id);
+    ids.splice(idx, 1);
+    ids.splice({ top: 0, up: idx - 1, down: idx + 1 }[btn.dataset.move], 0, a.id);
+    saveAccountOrder(ids, { id: a.id, move: btn.dataset.move });
+  }));
+
+  const actions = {
+    edit: () => openAccountEditor(a),
+    login: () => openAppleLogin(a),
+    check: async (btn) => {
+      btn.textContent = "检测中…";
+      const res = await apiFetch(`/api/accounts/${encodeURIComponent(a.id)}/check-session`, { method: "POST" });
+      accountChecks.set(a.id, res);
+      toast(`「${a.label}」${res.summary}`, res.valid ? "ok" : "warn");
+      await reloadAccounts();
+    },
+    toggle: async () => { await patchAccount(a.id, { enabled: !a.enabled }); await reloadAccounts(); },
+    cooldown: async () => { await patchAccount(a.id, { clear_cooldown: true }); toast("已清除冷却", "ok"); await reloadAccounts(); },
+    delete: async () => {
+      if (!window.confirm(`删除账号「${a.label}」？\n\n账号会从列表移除；位于账号目录内的会话文件会改名为 .removed_* 保留。`)) return;
+      await apiFetch(`/api/accounts/${encodeURIComponent(a.id)}`, { method: "DELETE" });
+      accountChecks.delete(a.id);
+      toast("已删除账号", "ok");
+      await reloadAccounts();
+    },
+  };
+  card.querySelectorAll("[data-act]").forEach((btn) => btn.addEventListener("click", async () => {
+    const text = btn.textContent;
+    btn.disabled = true;
+    await withToast(() => actions[btn.dataset.act](btn));
+    btn.disabled = false;
+    btn.textContent = text;
+  }));
+  return card;
+}
+
+// ---- Account editor ---------------------------------------------------------
+
+let editingAccount = null;
+
+function openAccountEditor(a) {
+  editingAccount = a;
+  $("accEditLabel").value = a.label;
+  $("accEditTags").value = a.region_tags.join(", ");
+  $("accEditLimit").value = a.daily_limit;
+  $("accEditSf").innerHTML = `${a.storefront ? "" : `<option value="">待识别</option>`}${storefrontOptions(a.storefront)}`;
+  $("accEditSf").disabled = Boolean(a.detected_storefront);
+  $("accEditSfHint").textContent = a.detected_storefront
+    ? "区服由登录会话自动识别，无需手动设置"
+    : "会话中没有区服信息时，以此处设置为准";
+  $("accEditMsg").textContent = "";
+  $("accEditModal").classList.remove("hidden");
+  $("accEditLabel").focus();
+}
+
+function closeAccountEditor() {
+  $("accEditModal").classList.add("hidden");
+  editingAccount = null;
+}
+
+async function submitAccountEditor(e) {
+  e.preventDefault();
+  const btn = e.submitter;
+  if (btn) btn.disabled = true;
+  try {
+    const body = {
+      label: $("accEditLabel").value.trim(),
+      region_tags: $("accEditTags").value.split(/[,，]/).map((t) => t.trim()).filter(Boolean),
+      daily_limit: Number($("accEditLimit").value),
+    };
+    if (!body.label) throw new Error("请填写账号别名");
+    if (!$("accEditSf").disabled && $("accEditSf").value) body.storefront = $("accEditSf").value;
+    await patchAccount(editingAccount.id, body);
+    closeAccountEditor();
+    toast("账号信息已保存", "ok");
+    await withToast(reloadAccounts);
+  } catch (err) {
+    $("accEditMsg").textContent = err.message;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// ---- Interactive Apple login --------------------------------------------------
+
+const LOGIN_SESSIONS_URL = "/api/accounts/login-sessions";
+let appleLogin = null; // { account, sessionId, timer, deadline } while the modal is open
+
+function showAppleLoginStep(step, busyText = "") {
+  $("appleLoginForm").classList.toggle("hidden", step !== "form");
+  $("appleLoginBusy").classList.toggle("hidden", step !== "busy");
+  $("appleCodeForm").classList.toggle("hidden", step !== "code");
+  $("appleLoginBusyText").textContent = busyText;
+}
+
+function openAppleLogin(account = null) {
+  appleLogin = { account, sessionId: null, timer: null, deadline: 0 };
+  $("appleLoginTitle").textContent = !account ? "登录 Apple 账号" : (account.state_ready ? "重新登录 Apple 账号" : "登录已绑定的账号");
+  $("appleLoginForm").reset();
+  $("appleLoginLabel").value = account ? account.label : "";
+  $("appleLoginLabel").readOnly = Boolean(account);
+  $("appleLoginNote").classList.toggle("hidden", !account);
+  $("appleLoginNote").textContent = account ? "登录成功后将保留原有别名、优先级、每日配额和标签，并清除冷却与错误记录。" : "";
+  $("appleLoginMsg").textContent = "";
+  showAppleLoginStep("form");
+  $("appleLoginModal").classList.remove("hidden");
+  $(account ? "appleLoginEmail" : "appleLoginLabel").focus();
+}
+
+function hideAppleLogin() {
+  if (appleLogin) clearTimeout(appleLogin.timer);
+  appleLogin = null;
+  $("appleLoginPass").value = $("appleCodeInput").value = "";
+  $("appleLoginModal").classList.add("hidden");
+}
+
+function appleLoginSucceeded(flow, sess) {
+  if (appleLogin === flow) hideAppleLogin();
+  accountChecks.delete(sess.account.id);
+  toast(`「${sess.account.label}」登录成功${sess.account.storefront ? `（${sess.account.storefront}）` : ""}`, "ok");
+  withToast(reloadAccounts);
+}
+
+async function cancelAppleLogin() {
+  const flow = appleLogin;
+  hideAppleLogin();
+  if (!flow || !flow.sessionId) return;
+  await withToast(async () => {
+    const { session } = await apiFetch(`${LOGIN_SESSIONS_URL}/${flow.sessionId}`, { method: "DELETE" });
+    if (session.status === "succeeded") appleLoginSucceeded(flow, session); // finished just before the cancel
+    else toast("已取消登录", "warn");
+  });
+}
+
+function appleLoginFailed(message) {
+  appleLogin.sessionId = null;
+  $("appleLoginMsg").textContent = message;
+  showAppleLoginStep("form");
+  $("appleLoginPass").focus();
+}
+
+function handleAppleLoginSession(flow, sess) {
+  if (appleLogin !== flow) return;
+  if (sess.status === "succeeded") { appleLoginSucceeded(flow, sess); return; }
+  if (sess.status === "awaiting_2fa") {
+    if ($("appleCodeForm").classList.contains("hidden")) {
+      $("appleCodeInput").value = "";
+      $("appleCodeMsg").textContent = "";
+      showAppleLoginStep("code");
+      $("appleCodeInput").focus();
+    }
+    const left = Math.max(0, Math.round((flow.deadline - Date.now()) / 1000));
+    $("appleCodeTimer").textContent = `剩余 ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+  } else if (sess.status === "starting") {
+    showAppleLoginStep("busy", "正在连接 Apple 并验证账号…");
+  } else if (sess.status === "verifying") {
+    showAppleLoginStep("busy", "正在验证双重认证码…");
+  } else {
+    const detail = sess.error_detail ? `\n${sess.error_detail}` : "";
+    appleLoginFailed(sess.status === "cancelled" ? "登录已取消" : `${sess.error || "登录失败，请重试"}${detail}`);
+    return;
+  }
+  clearTimeout(flow.timer);
+  flow.timer = setTimeout(() => pollAppleLogin(flow), 1000);
+}
+
+async function pollAppleLogin(flow) {
+  try {
+    const { session } = await apiFetch(`${LOGIN_SESSIONS_URL}/${flow.sessionId}`);
+    handleAppleLoginSession(flow, session);
+  } catch (err) {
+    if (appleLogin !== flow) return;
+    // Transient network trouble: keep polling until the server-side session must have ended.
+    if (!err.status && Date.now() < flow.deadline) flow.timer = setTimeout(() => pollAppleLogin(flow), 2000);
+    else appleLoginFailed(err.message);
+  }
+}
+
+async function submitAppleLogin(e) {
+  e.preventDefault();
+  const flow = appleLogin;
+  const body = {
+    label: $("appleLoginLabel").value.trim(),
+    email: $("appleLoginEmail").value.trim(),
+    password: $("appleLoginPass").value,
+    account_id: flow.account ? flow.account.id : null,
+    no_library_init: $("appleLoginNoLib").checked,
+  };
+  $("appleLoginPass").value = "";
+  $("appleLoginMsg").textContent = "";
+  showAppleLoginStep("busy", "正在连接 Apple 并验证账号…");
+  try {
+    const { session } = await apiFetch(LOGIN_SESSIONS_URL, { method: "POST", body });
+    flow.sessionId = session.id;
+    flow.deadline = Date.now() + (session.expires_at - session.created_at) * 1000;
+    if (appleLogin !== flow) { // closed while the request was in flight
+      await apiFetch(`${LOGIN_SESSIONS_URL}/${session.id}`, { method: "DELETE" });
+      return;
+    }
+    handleAppleLoginSession(flow, session);
+  } catch (err) {
+    if (appleLogin === flow) appleLoginFailed(err.message);
+  }
+}
+
+async function submitAppleCode(e) {
+  e.preventDefault();
+  const flow = appleLogin;
+  const code = $("appleCodeInput").value;
+  clearTimeout(flow.timer);
+  showAppleLoginStep("busy", "正在验证双重认证码…");
+  try {
+    const { session } = await apiFetch(`${LOGIN_SESSIONS_URL}/${flow.sessionId}/2fa`, { method: "POST", body: { code } });
+    handleAppleLoginSession(flow, session);
+  } catch (err) {
+    if (appleLogin !== flow) return;
+    toast(err.message, "err");
+    pollAppleLogin(flow); // the server knows whether it still wants a code
+  }
+}
+
+function bindAccountModals() {
+  $("appleLoginForm").addEventListener("submit", submitAppleLogin);
+  $("appleCodeForm").addEventListener("submit", submitAppleCode);
+  $("appleCodeInput").addEventListener("input", (e) => { e.target.value = e.target.value.replace(/[^0-9]/g, ""); });
+  ["appleLoginClose", "appleLoginCancel", "appleCodeCancel"].forEach((id) => $(id).addEventListener("click", cancelAppleLogin));
+  $("accEditForm").addEventListener("submit", submitAccountEditor);
+  ["accEditClose", "accEditCancel"].forEach((id) => $(id).addEventListener("click", closeAccountEditor));
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || e.isComposing) return;
+    if (appleLogin) cancelAppleLogin();
+    else if (editingAccount) closeAccountEditor();
+  });
+  window.addEventListener("pagehide", () => { // closing the tab must not leave a login waiting on the server
+    if (appleLogin && appleLogin.sessionId) {
+      fetch(`${LOGIN_SESSIONS_URL}/${appleLogin.sessionId}`, { method: "DELETE", credentials: "same-origin", keepalive: true });
+    }
+  });
+}
+
 async function renderSettings(root) {
   const [accRes, setRes, usrRes, tokRes] = await Promise.all([
     apiFetch("/api/accounts"),
@@ -1567,27 +1922,30 @@ async function renderSettings(root) {
 
     <div class="card">
       <div class="card-head">
-        <h3 class="card-title">多区 Apple Music 账号池（${accRes.accounts.length}）</h3>
-        <button class="btn btn-sm" id="discoverAccBtn" type="button">扫描已有会话目录</button>
+        <h3 class="card-title">多区 Apple Music 账号池（<span id="accCount">0</span>）</h3>
+        <div class="row-actions">
+          <button class="btn btn-sm" id="manualBindToggle" type="button" aria-expanded="false" aria-controls="manualBindBox">手动绑定目录</button>
+          <button class="btn btn-sm" id="discoverAccBtn" type="button">自动扫描目录</button>
+          <button class="btn btn-primary" id="loginAppleBtn" type="button">+ 登录 Apple 账号</button>
+        </div>
       </div>
       <div class="callout info">
-        支持同时绑定美区（US）、台区（TW）、港区（HK）、国区（CN）、日区（JP）等多个账号。放入 <span class="code-inline">/data/accounts/&lt;目录名&gt;</span> 且含 <span class="code-inline">session.json</span> 的会话会自动识别；下载遇到某区灰歌时会自动按 ISRC 切换其他区服补齐。
+        排在前面的账号优先用于检索和下载；遇到某区灰歌时，会自动按 ISRC 切换到其他区服补齐。拖动左侧手柄或使用箭头即可调整顺序。
       </div>
-      <div class="toolbar">
-        <input type="text" id="newAccLabel" placeholder="账号别名，例如 美区主号 / 港区备用" style="flex:1;min-width:170px;" />
-        <select id="newAccSf" style="width:120px;">
-          <option value="">自动识别</option>
-          <option value="US">US 美区</option>
-          <option value="TW">TW 台区</option>
-          <option value="HK">HK 港区</option>
-          <option value="CN">CN 国区</option>
-          <option value="JP">JP 日区</option>
-        </select>
-        <input type="text" id="newAccStateDir" placeholder="会话目录（可选，如 /data/accounts/us-main）" style="flex:1;min-width:210px;" />
-        <input type="number" id="newAccLimit" value="500" min="50" max="3000" style="width:100px;" title="每日配额" />
-        <button class="btn btn-primary" id="addAccBtn" type="button">+ 新增区服账号</button>
+      <div class="manual-bind hidden" id="manualBindBox">
+        <div class="field-hint">适用于已在别处登录好的 Hiro 会话目录。放在 <span class="code-inline">/data/accounts/&lt;目录名&gt;</span> 且含 <span class="code-inline">session.json</span> 的会话可直接用「自动扫描目录」。</div>
+        <div class="toolbar">
+          <input type="text" id="newAccLabel" placeholder="账号别名，例如 美区主号" style="flex:1;min-width:170px;" />
+          <select id="newAccSf" style="width:120px;" aria-label="区服">
+            <option value="">自动识别</option>
+            ${storefrontOptions("")}
+          </select>
+          <input type="text" id="newAccStateDir" placeholder="会话目录，如 /data/accounts/us-main" style="flex:1;min-width:210px;" />
+          <input type="number" id="newAccLimit" value="500" min="1" max="5000" style="width:100px;" title="每日配额" aria-label="每日配额" />
+          <button class="btn" id="addAccBtn" type="button">绑定</button>
+        </div>
       </div>
-      <div id="accListBox" style="display:flex;flex-direction:column;gap:8px;"></div>
+      <div id="accListBox" class="acc-list"></div>
     </div>
 
     <div class="card">
@@ -1627,6 +1985,12 @@ async function renderSettings(root) {
       </div>
       <div class="check-row">
         <label><input type="checkbox" id="cfgWriteLrc" ${s.write_lrc ? "checked" : ""} /> 同时写出同名外置 .lrc 同步歌词（另自动内嵌歌词与封面）</label>
+      </div>
+      <div class="check-row">
+        <label><input type="checkbox" id="cfgAutoSync" ${s.auto_sync_subscriptions ? "checked" : ""} /> 定时自动同步已启用的订阅歌手，发现新歌与缺口</label>
+        <label>每 <input type="number" id="cfgAutoSyncHours" value="${esc(s.auto_sync_interval_hours)}" min="6" max="168" style="width:76px;padding:6px 8px;" aria-label="自动同步间隔（小时）" /> 小时</label>
+        <label><input type="checkbox" id="cfgAutoEnqueue" ${s.auto_enqueue_synced ? "checked" : ""} /> 同步后自动把待补曲目加入下载队列</label>
+        <span class="field-hint">${s.last_auto_sync_at ? `上次自动同步：${esc(new Date(s.last_auto_sync_at * 1000).toLocaleString())}` : "尚未自动同步过"}</span>
       </div>
       <div><button class="btn btn-primary" id="saveSettingsBtn" type="button">保存全局配置</button></div>
     </div>
@@ -1673,67 +2037,38 @@ async function renderSettings(root) {
   `;
   loadVersionInfo();
 
-  $("discoverAccBtn").addEventListener("click", async () => {
+  renderAccountList(accRes.accounts);
+
+  $("loginAppleBtn").addEventListener("click", () => openAppleLogin());
+
+  $("manualBindToggle").addEventListener("click", () => {
+    const hidden = $("manualBindBox").classList.toggle("hidden");
+    $("manualBindToggle").setAttribute("aria-expanded", String(!hidden));
+  });
+
+  $("discoverAccBtn").addEventListener("click", () => withToast(async () => {
     const r = await apiFetch("/api/accounts/discover", { method: "POST" });
     const n = (r.discovered || []).length;
     toast(n ? `自动发现并绑定了 ${n} 个已有 Hiro 会话账号` : "未发现新的未绑定会话目录", "ok");
-    renderSettings(root);
-  });
+    renderAccountList(r.accounts);
+  }));
 
-  $("addAccBtn").addEventListener("click", async () => {
+  $("addAccBtn").addEventListener("click", () => withToast(async () => {
     const label = $("newAccLabel").value.trim();
     if (!label) { toast("请输入账号别名", "warn"); return; }
-    const sd = $("newAccStateDir").value.trim();
-    try {
-      await apiFetch("/api/accounts", {
-        method: "POST",
-        body: {
-          label,
-          storefront: $("newAccSf").value,
-          daily_limit: Number($("newAccLimit").value || 500),
-          state_dir: sd || null,
-        },
-      });
-      toast(`已添加账号「${label}」`, "ok");
-      renderSettings(root);
-    } catch (err) {
-      toast(err.message, "err");
-    }
-  });
-
-  const accBox = $("accListBox");
-  if (!accRes.accounts.length) {
-    accBox.innerHTML = `<div class="empty-state">尚未添加 Apple Music 账号。</div>`;
-  } else {
-    accRes.accounts.forEach((a) => {
-      const row = document.createElement("div");
-      row.className = "row-item";
-      row.innerHTML = `
-        <div class="row-item-main">
-          <div class="row-item-title">
-            ${esc(a.label)}
-            <span class="pill neutral">${esc(a.storefront || "待识别")}</span>
-            <span class="pill ${a.state_ready ? "ok" : "warn"}">${a.state_ready ? "会话就绪" : "待登录 Hiro"}</span>
-            ${a.in_cooldown ? `<span class="pill danger">冷却中 ${a.cooldown_remaining_secs}s</span>` : ""}
-          </div>
-          <div class="row-item-sub">
-            今日配额：${a.daily_used} / ${a.daily_limit} · 优先级 ${a.priority}
-            ${!a.state_ready ? `<br/>容器内登录命令：<span class="code-inline">hiro login --state ${esc(a.state_dir)}</span>` : ""}
-          </div>
-        </div>
-        <div class="row-actions">
-          ${a.in_cooldown ? `<button class="btn btn-sm" data-clear-cd type="button">解除冷却</button>` : ""}
-          <button class="btn btn-sm" data-toggle type="button">${a.enabled ? "停用" : "启用"}</button>
-          <button class="btn btn-sm btn-danger-ghost" data-del type="button">删除</button>
-        </div>
-      `;
-      const cdBtn = row.querySelector("[data-clear-cd]");
-      if (cdBtn) cdBtn.addEventListener("click", async () => { await apiFetch(`/api/accounts/${a.id}`, { method: "PATCH", body: { clear_cooldown: true } }); toast("已解除冷却", "ok"); renderSettings(root); });
-      row.querySelector("[data-toggle]").addEventListener("click", async () => { await apiFetch(`/api/accounts/${a.id}`, { method: "PATCH", body: { enabled: !a.enabled } }); renderSettings(root); });
-      row.querySelector("[data-del]").addEventListener("click", async () => { await apiFetch(`/api/accounts/${a.id}`, { method: "DELETE" }); toast("已移除账号", "ok"); renderSettings(root); });
-      accBox.appendChild(row);
+    await apiFetch("/api/accounts", {
+      method: "POST",
+      body: {
+        label,
+        storefront: $("newAccSf").value,
+        daily_limit: Number($("newAccLimit").value || 500),
+        state_dir: $("newAccStateDir").value.trim() || null,
+      },
     });
-  }
+    toast(`已绑定账号「${label}」`, "ok");
+    $("newAccLabel").value = $("newAccStateDir").value = "";
+    await reloadAccounts();
+  }));
 
   $("setScanBtn").addEventListener("click", async () => {
     toast("正在扫描 /music…", "ok");
@@ -1742,7 +2077,7 @@ async function renderSettings(root) {
   });
 
   $("saveSettingsBtn").addEventListener("click", async () => {
-    await apiFetch("/api/settings", {
+    const saved = await apiFetch("/api/settings", {
       method: "PATCH",
       body: {
         output_format: $("cfgFormat").value,
@@ -1751,8 +2086,12 @@ async function renderSettings(root) {
         concurrency: Number($("cfgConc").value || 2),
         throttle_min_secs: Number($("cfgTMin").value || 2),
         throttle_max_secs: Number($("cfgTMax").value || 5),
+        auto_sync_subscriptions: $("cfgAutoSync").checked,
+        auto_sync_interval_hours: Number($("cfgAutoSyncHours").value || 24),
+        auto_enqueue_synced: $("cfgAutoEnqueue").checked,
       },
     });
+    $("cfgAutoSyncHours").value = saved.settings.auto_sync_interval_hours; // the server clamps it to 6–168
     toast("全局配置已保存", "ok");
   });
 
@@ -1960,6 +2299,8 @@ function bindGlobalEvents() {
       msg.textContent = err.message;
     }
   });
+
+  bindAccountModals();
 
   // Track light metadata editor modal
   $("trackEditClose").addEventListener("click", () => $("trackEditModal").classList.add("hidden"));

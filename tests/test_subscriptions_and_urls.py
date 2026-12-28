@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -96,6 +97,8 @@ class FakeCatalogAmp:
                             ]
                         },
                     )
+                if p == "/v1/catalog/us/artists/500/albums":
+                    return self._json(500, {"error": "boom"})
                 self._json(404, {"error": "not found"})
 
         return Handler
@@ -202,3 +205,138 @@ def test_subscriptions_url_parse_and_multi_user_favorites(tmp_path: Path) -> Non
             assert member_cli.get("/api/me/history").json()["items"] == []
     finally:
         amp.close()
+
+
+@pytest.fixture
+def subs_env(tmp_path: Path):
+    amp = FakeCatalogAmp()
+    cfg = AuretoneConfig(
+        data_dir=tmp_path / "data",
+        music_dir=tmp_path / "music",
+        admin_user="admin",
+        admin_password="admin-password",
+        amp_api_base=amp.base,
+        amp_token_override="fake-jwt",
+        start_worker=False,
+    )
+    try:
+        with TestClient(create_app(cfg)) as client:
+            client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+            yield client
+    finally:
+        amp.close()
+
+
+def _add_song(client: TestClient, title: str, isrc: str) -> Path:
+    path = client.app.state.rt.cfg.music_dir / f"{title}.flac"
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.2", str(path)],
+        check=True,
+    )
+    write_tags_and_cover(
+        path, meta={"title": title, "artists": ["周杰伦"], "album": "叶惠美", "album_artist": "周杰伦", "isrc": isrc}
+    )
+    client.post("/api/library/scan")
+    return path
+
+
+def test_reconcile_reverts_imported_items_when_files_disappear(subs_env: TestClient) -> None:
+    client = subs_env
+    songs = [_add_song(client, "晴天", "TWK970300503"), _add_song(client, "以父之名", "TWK970300501")]
+    sub = client.post(
+        "/api/subscriptions", json={"artist_id": "300117743", "name": "周杰伦", "preferred_storefront": "US"}
+    ).json()["subscription"]
+    assert (sub["imported"], sub["pending"]) == (2, 0)
+    # An imported item that today's filters would reject must not come back as a gap once its file is gone.
+    with client.app.state.rt.db.write() as conn:
+        conn.execute(
+            "INSERT INTO subscription_items (ref_id, artist_id, title, artist, state, created_at, updated_at) "
+            "VALUES ('am:US:9', '300117743', '晴天 (Live)', '周杰伦', 'imported', 0, 0)"
+        )
+
+    songs[0].unlink()
+    assert client.post("/api/library/scan").json()["scan"]["removed"] == 1
+    [now] = client.get("/api/subscriptions").json()["items"]
+    assert (now["imported"], now["pending"], now["skipped"]) == (1, 1, 1)
+
+    assert client.post("/api/subscriptions/enqueue-all").json()["queued"] == 1
+    assert [j["payload"]["title"] for j in client.get("/api/jobs").json()["items"]] == ["晴天"]
+    [now] = client.get("/api/subscriptions").json()["items"]
+    assert (now["imported"], now["queued"], now["pending"]) == (1, 1, 0)
+
+
+def test_library_matcher_agrees_with_find_existing_track(subs_env: TestClient) -> None:
+    _add_song(subs_env, "晴天", "TWK970300503")
+    queue = subs_env.app.state.rt.queue
+    with queue.db.write() as conn:
+        conn.execute("UPDATE tracks SET apple_song_id = '5001'")
+    matches = queue.library_matcher()
+    items = [
+        {"isrc": "twk970300503"},
+        {"isrc": "NOPE", "apple_song_id": "5001"},
+        {"title": "晴天", "artist": "周杰伦", "album": "别的专辑"},
+        {"title": "晴天", "artist": "林俊杰"},
+        {"title": "晴天"},
+        {"isrc": "", "apple_song_id": "", "title": ""},
+    ]
+    assert [matches(i) for i in items] == [queue.find_existing_track(i) is not None for i in items]
+    assert [matches(i) for i in items] == [True, True, True, False, False, False]
+
+
+def test_auto_sync_settings_roundtrip(subs_env: TestClient) -> None:
+    keys = ("auto_sync_subscriptions", "auto_sync_interval_hours", "auto_enqueue_synced")
+
+    def current() -> tuple:
+        got = subs_env.get("/api/settings").json()["settings"]
+        return tuple(got[k] for k in keys)
+
+    assert current() == (False, 24, False)
+    subs_env.patch("/api/settings", json=dict(zip(keys, (True, 48, True))))
+    assert current() == (True, 48, True)
+    for raw, stored in ((1, 6), (999, 168)):
+        subs_env.patch("/api/settings", json={"auto_sync_interval_hours": raw})
+        assert current() == (True, stored, True)
+
+
+def test_auto_sync_runs_when_due_and_isolates_failures(subs_env: TestClient) -> None:
+    client, rt = subs_env, subs_env.app.state.rt
+    # The first artist makes the catalog fail (HTTP 500); the disabled one must not be touched.
+    for aid, name in (("500", "失败歌手"), ("300117743", "周杰伦"), ("405", "停用歌手")):
+        client.post("/api/subscriptions", json={"artist_id": aid, "name": name, "preferred_storefront": "US", "sync_now": False})
+    client.patch("/api/subscriptions/405", json={"enabled": False})
+    with rt.db.write() as conn:
+        conn.execute("UPDATE subscriptions SET created_at = 0 WHERE artist_id = '500'")
+
+    def tick() -> bool:
+        started = rt.queue.maybe_start_auto_sync(rt.queue.current_settings())
+        if started:
+            rt.queue._auto_sync_thread.join(timeout=20)
+            assert not rt.queue._auto_sync_thread.is_alive()
+        return started
+
+    assert tick() is False  # off by default
+    client.patch("/api/settings", json={"auto_sync_subscriptions": True, "auto_sync_interval_hours": 6})
+    assert tick() is True
+    subs = {s["artist_id"]: s for s in client.get("/api/subscriptions").json()["items"]}
+    assert subs["500"]["last_error"] and subs["500"]["last_sync_at"] == 0
+    assert (subs["300117743"]["pending"], subs["300117743"]["last_error"]) == (2, "")
+    assert (subs["405"]["last_sync_at"], subs["405"]["last_error"]) == (0, "")
+    assert client.get("/api/jobs").json()["items"] == []  # discovering gaps does not download by itself
+
+    assert tick() is False  # not due again yet
+    client.patch("/api/settings", json={"auto_enqueue_synced": True})
+    rt.db.set_setting("last_auto_sync_at", int(time.time()) - 6 * 3600)
+    assert tick() is True
+    assert len(client.get("/api/jobs").json()["items"]) == 2
+
+
+def test_worker_loop_triggers_auto_sync(subs_env: TestClient) -> None:
+    queue = subs_env.app.state.rt.queue
+    ran = threading.Event()
+    queue.auto_sync = lambda _stop: ran.set()
+    subs_env.patch("/api/settings", json={"auto_sync_subscriptions": True})
+    queue.start()
+    try:
+        assert ran.wait(5)
+    finally:
+        queue.stop()

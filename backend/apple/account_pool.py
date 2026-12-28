@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import time
 import uuid
 from datetime import datetime
@@ -24,6 +26,18 @@ class AccountPoolError(Exception):
 
 def _today_str() -> str:
     return datetime.now().strftime("%Y-%m-%d")
+
+
+_INSERT_ACCOUNT_SQL = """
+INSERT INTO accounts (
+    id, label, storefront, state_dir, enabled, priority, region_tags,
+    daily_limit, daily_used, daily_reset_date, cooldown_until,
+    consecutive_errors, last_error, created_at, updated_at
+) VALUES (?, ?, ?, ?, 1, ?, ?, ?, 0, ?, 0, 0, '', ?, ?)
+"""
+
+# Single source of truth for the pool order shown in the UI and rewritten by reorder_accounts().
+_POOL_ORDER = "ORDER BY priority ASC, created_at ASC, rowid ASC"
 
 
 class AccountPool:
@@ -99,16 +113,40 @@ class AccountPool:
             if dup:
                 raise AccountPoolError("duplicate_state_dir", "该 Hiro state 目录已绑定其他账号", 409)
             conn.execute(
-                """
-                INSERT INTO accounts (
-                    id, label, storefront, state_dir, enabled, priority, region_tags,
-                    daily_limit, daily_used, daily_reset_date, cooldown_until,
-                    consecutive_errors, last_error, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, 0, ?, 0, 0, '', ?, ?)
-                """,
+                _INSERT_ACCOUNT_SQL,
                 (aid, clean_label, sf, str(sdir), prio, json.dumps(tags, ensure_ascii=False), limit, today, now, now),
             )
             row = conn.execute("SELECT * FROM accounts WHERE id = ?", (aid,)).fetchone()
+        return self._hydrate(row, now=now, today=today)
+
+    def adopt_state_dir(self, staged_dir: Path, label: str) -> dict[str, Any]:
+        """Register a freshly logged-in staging dir as a new account, moving it to ``accounts_dir/acc_<id>``.
+
+        The rename happens inside the write transaction: a concurrent directory discovery either does not
+        see the final directory yet, or is rejected by the unique ``state_dir`` row; a failed rename or
+        commit leaves neither a row nor a final directory behind.
+        """
+        clean_label = (label or "").strip()[:80]
+        aid = f"acc_{uuid.uuid4().hex[:12]}"
+        final_dir = (self.cfg.accounts_dir / aid).resolve()
+        sf = detect_storefront_from_state_dir(staged_dir)
+        now = int(time.time())
+        today = _today_str()
+        moved = False
+        try:
+            with self.db.write() as conn:
+                last = conn.execute("SELECT COALESCE(MAX(priority), 0) FROM accounts").fetchone()[0]
+                prio = max(100, int(last) + 10)  # new accounts join at the end of the current order
+                conn.execute(
+                    _INSERT_ACCOUNT_SQL, (aid, clean_label, sf, str(final_dir), prio, "[]", 500, today, now, now)
+                )
+                row = conn.execute("SELECT * FROM accounts WHERE id = ?", (aid,)).fetchone()
+                os.rename(staged_dir, final_dir)
+                moved = True
+        except BaseException:
+            if moved:
+                shutil.rmtree(final_dir, ignore_errors=True)
+            raise
         return self._hydrate(row, now=now, today=today)
 
     def discover_existing_state_dirs(self) -> list[dict[str, Any]]:
@@ -149,7 +187,7 @@ class AccountPool:
         now = int(time.time())
         today = _today_str()
         with self.db.read() as conn:
-            rows = conn.execute("SELECT * FROM accounts ORDER BY priority ASC, created_at ASC").fetchall()
+            rows = conn.execute(f"SELECT * FROM accounts {_POOL_ORDER}").fetchall()
         out = [self._hydrate(r, now=now, today=today) for r in rows]
         # Persist any newly detected storefronts lazily
         updates = [(a["storefront"], a["id"]) for a in out if a["detected_storefront"] and a["detected_storefront"] != ""]
@@ -200,11 +238,43 @@ class AccountPool:
             updated = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
         return self._hydrate(updated, now=now, today=today)
 
-    def delete_account(self, account_id: str) -> None:
+    def reorder_accounts(self, account_ids: list[str]) -> list[dict[str, Any]]:
+        """Rewrite priorities to 10, 20, 30… in the given order; unlisted accounts keep their order after them."""
+        ids = [str(i) for i in account_ids or []]
+        if not ids:
+            raise AccountPoolError("invalid_order", "排序列表不能为空", 400)
+        if len(set(ids)) != len(ids):
+            raise AccountPoolError("invalid_order", "排序列表包含重复账号", 400)
+        now = int(time.time())
         with self.db.write() as conn:
-            changed = conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,)).rowcount
-        if not changed:
-            raise AccountPoolError("not_found", "账号不存在", 404)
+            current = [r["id"] for r in conn.execute(f"SELECT id FROM accounts {_POOL_ORDER}").fetchall()]
+            if set(ids) - set(current):
+                raise AccountPoolError("not_found", "排序列表包含不存在的账号，请刷新后重试", 404)
+            listed = set(ids)
+            ordered = ids + [aid for aid in current if aid not in listed]
+            conn.executemany(
+                "UPDATE accounts SET priority = ?, updated_at = ? WHERE id = ?",
+                [((idx + 1) * 10, now, aid) for idx, aid in enumerate(ordered)],
+            )
+        return self.list_accounts()
+
+    def delete_account(self, account_id: str) -> None:
+        """Remove an account; its session dir under accounts_dir is parked as ``.removed_*``.
+
+        Without parking it, the next discover_existing_state_dirs() would re-register the account at once.
+        """
+        root = self.cfg.accounts_dir.resolve()
+        with self.db.write() as conn:
+            row = conn.execute("SELECT state_dir FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            if not row:
+                raise AccountPoolError("not_found", "账号不存在", 404)
+            conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+            state_dir = Path(row["state_dir"])
+            if state_dir.parent == root and state_dir.is_dir():
+                try:
+                    state_dir.rename(root / f".removed_{state_dir.name}_{uuid.uuid4().hex[:8]}")
+                except OSError as exc:
+                    raise AccountPoolError("state_dir_busy", "无法移走该账号的会话目录，账号未删除", 500) from exc
 
     def select_candidates(
         self,

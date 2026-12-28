@@ -66,6 +66,7 @@ class AuretoneConfig:
     )
     amp_token_override: str = field(default_factory=lambda: (os.environ.get("AURETONE_AMP_TOKEN") or "").strip())
     job_timeout_secs: float = field(default_factory=lambda: _env_float("AURETONE_JOB_TIMEOUT_SECS", 600.0, 15.0, 3600.0))
+    login_timeout_secs: float = field(default_factory=lambda: _env_float("AURETONE_LOGIN_TIMEOUT_SECS", 180.0, 30.0, 900.0))
     start_worker: bool = field(default_factory=lambda: _env_bool("AURETONE_START_WORKER", True))
 
     def __post_init__(self) -> None:

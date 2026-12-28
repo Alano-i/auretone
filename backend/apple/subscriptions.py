@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -20,6 +22,9 @@ from backend.pipeline.filters import (
     is_soundtrack,
 )
 from backend.workers.queue import JobQueueWorker
+
+
+logger = logging.getLogger(__name__)
 
 
 class SubscriptionError(Exception):
@@ -51,7 +56,11 @@ class SubscriptionService:
         return sf or self.pool.default_storefront()
 
     def _prune_and_reconcile(self, artist_id: str | None = None) -> int:
-        """Apply filter switches to pending items and mark tracks already in /music as imported."""
+        """Reconcile item states with the local library, both ways.
+
+        Open items found in the tracks table become imported; imported items whose file is gone become pending
+        again; whatever ends up pending but hits a filter switch becomes skipped.
+        """
         with self.db.read() as conn:
             sub_rows = conn.execute(
                 "SELECT artist_id, name, skip_soundtracks, artist_match_only FROM subscriptions"
@@ -64,20 +73,23 @@ class SubscriptionService:
                 )
                 for r in sub_rows
             }
-            sql = "SELECT * FROM subscription_items WHERE state IN ('pending', 'queued')"
+            sql = "SELECT * FROM subscription_items WHERE state IN ('pending', 'queued', 'imported')"
             args: list[Any] = []
             if artist_id:
                 sql += " AND artist_id = ?"
                 args.append(artist_id)
             rows = conn.execute(sql, args).fetchall()
 
-        updates: list[tuple[str, str]] = []
+        if not rows:
+            return 0
+        in_library = self.queue.library_matcher()
+        updates: list[tuple[str, str, str]] = []
         for r in rows:
             ref_id = str(r["ref_id"])
             state = str(r["state"])
             sub_name, skip_ost, match_artist = sub_map.get(str(r["artist_id"]), ("", True, True))
             # Check if already present in local /music
-            existing = self.queue.find_existing_track(
+            exists = in_library(
                 {
                     "isrc": r["isrc"],
                     "apple_song_id": r["apple_song_id"],
@@ -87,27 +99,31 @@ class SubscriptionService:
                     "album": r["album"],
                 }
             )
-            if existing:
-                updates.append(("imported", ref_id))
-                continue
-            if state == "pending":
-                if (
-                    is_non_studio(r["title"])
-                    or is_non_studio(r["album"])
-                    or is_remix(r["title"])
-                    or (skip_ost and (is_soundtrack(r["album"]) or is_soundtrack(r["title"])))
-                    or (match_artist and sub_name and not artist_matches(sub_name, r["artist"]))
-                ):
-                    updates.append(("skipped", ref_id))
+            if exists:
+                new_state = "imported"
+            elif state == "queued":
+                new_state = "queued"
+            elif (
+                is_non_studio(r["title"])
+                or is_non_studio(r["album"])
+                or is_remix(r["title"])
+                or (skip_ost and (is_soundtrack(r["album"]) or is_soundtrack(r["title"])))
+                or (match_artist and sub_name and not artist_matches(sub_name, r["artist"]))
+            ):
+                new_state = "skipped"
+            else:
+                new_state = "pending"
+            if new_state != state:
+                updates.append((new_state, ref_id, state))
 
         if not updates:
             return 0
         now = int(time.time())
         with self.db.write() as conn:
-            for new_state, ref_id in updates:
+            for new_state, ref_id, old_state in updates:
                 conn.execute(
-                    "UPDATE subscription_items SET state = ?, updated_at = ? WHERE ref_id = ?",
-                    (new_state, now, ref_id),
+                    "UPDATE subscription_items SET state = ?, updated_at = ? WHERE ref_id = ? AND state = ?",
+                    (new_state, now, ref_id, old_state),
                 )
         return len(updates)
 
@@ -387,6 +403,27 @@ class SubscriptionService:
         summary["new_tracks"] = added
         summary["storefront"] = sf
         return summary
+
+    def run_auto_sync(self, stop: threading.Event) -> None:
+        """Sync every enabled subscription in turn; one artist failing is recorded and never stops the rest."""
+        with self.db.read() as conn:
+            artist_ids = [
+                str(r[0]) for r in conn.execute("SELECT artist_id FROM subscriptions WHERE enabled = 1 ORDER BY created_at ASC")
+            ]
+        for idx, aid in enumerate(artist_ids):
+            if stop.wait(1.0 if idx else 0):  # gentle pacing between artists
+                return
+            try:
+                self.sync_subscription(aid)
+                if self.queue.current_settings().get("auto_enqueue_synced"):
+                    self.enqueue_pending(artist_id=aid)
+            except Exception as exc:
+                logger.warning("auto sync failed for artist %s: %s", aid, exc)
+                with self.db.write() as conn:
+                    conn.execute(
+                        "UPDATE subscriptions SET last_error = ? WHERE artist_id = ?",
+                        (clean_one_line(str(exc), 300) or type(exc).__name__, aid),
+                    )
 
     def list_items(self, artist_id: str, *, state: str | None = None, limit: int = 500) -> list[dict[str, Any]]:
         aid = re.sub(r"\D", "", str(artist_id or ""))

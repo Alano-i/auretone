@@ -10,7 +10,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from backend.apple.account_pool import AccountPool
 from backend.apple.amp_client import AmpCatalogClient
@@ -38,6 +38,9 @@ class JobQueueWorker:
         self.amp = amp
         self.hiro = hiro
         self.scanner = scanner
+        # Set by the runtime (SubscriptionService depends on this queue, not the other way round).
+        self.auto_sync: Callable[[threading.Event], None] | None = None
+        self._auto_sync_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -141,6 +144,10 @@ class JobQueueWorker:
             "concurrency": self.cfg.default_concurrency,
             "throttle_min_secs": self.cfg.default_throttle_min_secs,
             "throttle_max_secs": self.cfg.default_throttle_max_secs,
+            "auto_sync_subscriptions": False,
+            "auto_sync_interval_hours": 24,
+            "auto_enqueue_synced": False,
+            "last_auto_sync_at": 0,
             "theme": "auto",
         }
 
@@ -179,6 +186,30 @@ class JobQueueWorker:
                 if row:
                     return dict(row)
         return None
+
+    def library_matcher(self) -> Callable[[dict[str, Any]], bool]:
+        """Bulk equivalent of ``find_existing_track(item) is not None`` over one snapshot of the tracks table."""
+        isrcs: set[str] = set()
+        apple_ids: set[str] = set()
+        songs: set[tuple[str, str]] = set()
+        with self.db.read() as conn:
+            for r in conn.execute("SELECT UPPER(isrc) AS isrc, apple_song_id, title_norm, album_artist_norm FROM tracks"):
+                isrcs.add(r["isrc"])
+                apple_ids.add(r["apple_song_id"])
+                songs.add((r["title_norm"], r["album_artist_norm"]))
+
+        def matches(item: dict[str, Any]) -> bool:
+            isrc = clean_one_line(item.get("isrc"), 32).upper()
+            apple_id = clean_one_line(item.get("apple_song_id") or item.get("track_id"), 32)
+            title = normalize_title(item.get("title"))
+            artist = normalize_artist_token(item.get("album_artist") or item.get("artist"))
+            return bool(
+                (isrc and isrc in isrcs)
+                or (apple_id and apple_id in apple_ids)
+                or (title and artist and (title, artist) in songs)
+            )
+
+        return matches
 
     def annotate_in_library(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Return copies of catalog songs with `in_library` set, using a few batched queries.
@@ -588,6 +619,8 @@ class JobQueueWorker:
         self._wake.set()
         if self._thread:
             self._thread.join(timeout=5)
+        if self._auto_sync_thread:
+            self._auto_sync_thread.join(timeout=5)
         if self._executor:
             self._executor.shutdown(wait=False, cancel_futures=True)
 
@@ -614,9 +647,28 @@ class JobQueueWorker:
                 self._active_jobs.discard(job_id)
             self._wake.set()
 
+    def maybe_start_auto_sync(self, settings: dict[str, Any]) -> bool:
+        """Start the periodic subscription sync when due, on its own thread so downloads keep being dispatched."""
+        if not self.auto_sync or not settings.get("auto_sync_subscriptions"):
+            return False
+        if self._auto_sync_thread and self._auto_sync_thread.is_alive():
+            return False
+        now = int(time.time())
+        interval = max(6, min(168, int(settings.get("auto_sync_interval_hours") or 24))) * 3600
+        if 0 <= now - int(settings.get("last_auto_sync_at") or 0) < interval:
+            return False
+        # Stamped before running: a crash or restart mid-run must not hammer Apple again right away.
+        self.db.set_setting("last_auto_sync_at", now)
+        self._auto_sync_thread = threading.Thread(
+            target=self.auto_sync, args=(self._stop,), name="auretone-auto-sync", daemon=True
+        )
+        self._auto_sync_thread.start()
+        return True
+
     def _loop(self) -> None:
         while not self._stop.is_set():
             settings = self.current_settings()
+            self.maybe_start_auto_sync(settings)
             max_conc = max(1, min(4, int(settings.get("concurrency") or 2)))
             with self._active_lock:
                 slots = max(0, max_conc - len(self._active_jobs))

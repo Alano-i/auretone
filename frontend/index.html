@@ -245,6 +245,83 @@
     </div>
   </div>
 
+  <!-- Interactive Apple Account Login Modal (Admin, two steps) -->
+  <div id="appleLoginModal" class="modal-backdrop hidden">
+    <div class="modal-card glass" role="dialog" aria-modal="true" aria-labelledby="appleLoginTitle">
+      <div class="modal-head">
+        <h3 id="appleLoginTitle">登录 Apple 账号</h3>
+        <button class="icon-btn" id="appleLoginClose" type="button" title="取消并关闭" aria-label="取消并关闭">✕</button>
+      </div>
+
+      <form id="appleLoginForm" class="auth-form" autocomplete="off">
+        <div class="callout info hidden" id="appleLoginNote"></div>
+        <label class="field">
+          <span>账号别名</span>
+          <input type="text" id="appleLoginLabel" maxlength="80" placeholder="例如 美区主号 / 港区备用" required />
+        </label>
+        <label class="field">
+          <span>Apple ID 邮箱</span>
+          <input type="email" id="appleLoginEmail" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="name@example.com" required />
+        </label>
+        <label class="field">
+          <span>密码</span>
+          <input type="password" id="appleLoginPass" autocomplete="off" maxlength="256" required />
+        </label>
+        <div class="check-row">
+          <label><input type="checkbox" id="appleLoginNoLib" checked /> 跳过云端资料库初始化（--no-library-init，推荐）</label>
+        </div>
+        <p class="field-hint">密码仅用于本次登录，不会保存。</p>
+        <div class="form-msg" id="appleLoginMsg" role="alert"></div>
+        <div class="modal-actions">
+          <button class="btn" id="appleLoginCancel" type="button">取消</button>
+          <button class="btn btn-primary" type="submit">登录</button>
+        </div>
+      </form>
+
+      <div id="appleLoginBusy" class="login-busy hidden" role="status">
+        <span class="spinner" aria-hidden="true"></span>
+        <strong id="appleLoginBusyText"></strong>
+        <span class="field-hint">通常需要几秒到一分钟，关闭窗口会立即取消登录。</span>
+      </div>
+
+      <form id="appleCodeForm" class="auth-form hidden" autocomplete="off">
+        <p class="code-lead">请输入 Apple 发送到受信任设备或手机的 6 位验证码</p>
+        <input type="text" id="appleCodeInput" class="code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="000000" aria-label="6 位双重认证验证码" required />
+        <div class="field-hint code-timer" id="appleCodeTimer"></div>
+        <div class="form-msg" id="appleCodeMsg" role="alert"></div>
+        <div class="modal-actions">
+          <button class="btn" id="appleCodeCancel" type="button">取消登录</button>
+          <button class="btn btn-primary" type="submit">验证并完成登录</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Apple Account Editor Modal (Admin) -->
+  <div id="accEditModal" class="modal-backdrop hidden">
+    <div class="modal-card glass" role="dialog" aria-modal="true" aria-labelledby="accEditTitle">
+      <div class="modal-head">
+        <h3 id="accEditTitle">编辑账号</h3>
+        <button class="icon-btn" id="accEditClose" type="button" title="关闭" aria-label="关闭">✕</button>
+      </div>
+      <form id="accEditForm" class="auth-form">
+        <label class="field"><span>账号别名</span><input type="text" id="accEditLabel" maxlength="80" required /></label>
+        <label class="field"><span>区域标签（用逗号分隔，最多 10 个）</span><input type="text" id="accEditTags" placeholder="例如 主力, 华语" /></label>
+        <label class="field"><span>每日配额（首）</span><input type="number" id="accEditLimit" min="1" max="5000" required /></label>
+        <label class="field">
+          <span>区服</span>
+          <select id="accEditSf"></select>
+          <span class="field-hint" id="accEditSfHint"></span>
+        </label>
+        <div class="form-msg" id="accEditMsg" role="alert"></div>
+        <div class="modal-actions">
+          <button class="btn" id="accEditCancel" type="button">取消</button>
+          <button class="btn btn-primary" type="submit">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Toast Container -->
   <div id="toastStack" class="toast-stack"></div>
   <audio id="audioEl" preload="metadata"></audio>
