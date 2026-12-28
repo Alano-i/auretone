@@ -305,6 +305,10 @@ function navigate(view, param = null) {
     clearTimeout(state.jobsTimer);
     state.jobsTimer = null;
   }
+  if (state.viewCleanup) {
+    try { state.viewCleanup(); } catch (_) {}
+    state.viewCleanup = null;
+  }
   document.querySelectorAll(".nav-item").forEach((b) => {
     b.classList.toggle("active", b.dataset.view === view || (view === "albumDetail" && b.dataset.view === "albums") || (view === "artistDetail" && b.dataset.view === "artists"));
   });
@@ -1132,13 +1136,126 @@ async function renderDiscover(root) {
 // Views: Artist Subscriptions (Admin)
 // ---------------------------------------------------------------------------
 
+const SUB_FILTER_CATEGORIES = [
+  { key: "live", label: "现场 / 巡演", defaultOn: false },
+  { key: "instrumental", label: "伴奏 / 纯音乐", defaultOn: false },
+  { key: "demo", label: "Demo / 翻唱", defaultOn: false },
+  { key: "remix", label: "Remix / DJ 版", defaultOn: false },
+  { key: "ost", label: "原声带 OST", defaultOn: false },
+  { key: "compilation", label: "合辑", defaultOn: false },
+  { key: "single", label: "单曲", defaultOn: true },
+  { key: "other_artist", label: "非本歌手", defaultOn: false },
+];
+
+const SUB_CATEGORY_LABELS = Object.fromEntries(SUB_FILTER_CATEGORIES.map((c) => [c.key, c.label]));
+const SUB_STOREFRONT_OPTIONS = [
+  { value: "", label: "自动区服" },
+  { value: "US", label: "美区 US" },
+  { value: "TW", label: "台区 TW" },
+  { value: "HK", label: "港区 HK" },
+  { value: "CN", label: "国区 CN" },
+  { value: "JP", label: "日区 JP" },
+];
+
+function safeImgUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (s.startsWith("https://") || s.startsWith("http://") || s.startsWith("/")) return s;
+  return "";
+}
+
+function defaultSubRules() {
+  const out = {};
+  SUB_FILTER_CATEGORIES.forEach((c) => { out[c.key] = c.defaultOn; });
+  return out;
+}
+
+function effectiveSubRules(sub) {
+  const base = defaultSubRules();
+  const src = (sub && sub.filter_rules) || {};
+  SUB_FILTER_CATEGORIES.forEach((c) => {
+    if (typeof src[c.key] === "boolean") base[c.key] = src[c.key];
+  });
+  return base;
+}
+
+async function fetchAllSubscriptionItems(artistId) {
+  const all = [];
+  let offset = 0;
+  const pageSize = 1000;
+  for (;;) {
+    const r = await apiFetch(`/api/subscriptions/${encodeURIComponent(artistId)}/items?limit=${pageSize}&offset=${offset}`);
+    const batch = Array.isArray(r.items) ? r.items : [];
+    all.push(...batch);
+    if (!r.has_more || !batch.length) break;
+    offset += batch.length;
+  }
+  return all;
+}
+
+function groupItemsByAlbum(items) {
+  const map = new Map();
+  items.forEach((it) => {
+    const key = it.album_id ? `id:${it.album_id}` : `name:${it.album || "未知专辑"}`;
+    if (!map.has(key)) {
+      map.set(key, {
+        key,
+        album_id: it.album_id || "",
+        album: it.album || "未知专辑",
+        release_date: it.release_date || "",
+        cover_url: it.cover_url || "",
+        is_single: Boolean(it.is_single),
+        is_compilation: Boolean(it.is_compilation),
+        tracks: [],
+      });
+    }
+    const g = map.get(key);
+    if (!g.cover_url && it.cover_url) g.cover_url = it.cover_url;
+    if (!g.release_date && it.release_date) g.release_date = it.release_date;
+    g.tracks.push(it);
+  });
+  return Array.from(map.values());
+}
+
 async function renderSubscriptions(root) {
   const res = await apiFetch("/api/subscriptions");
+  let subs = Array.isArray(res.items) ? res.items : [];
+  const subTimers = [];
+  const clearSubTimers = () => {
+    while (subTimers.length) clearTimeout(subTimers.pop());
+  };
+  state.viewCleanup = clearSubTimers;
+
+  // Per-artist UI state preserved across in-place re-renders
+  const expandedSubs = new Set();
+  const drafts = new Map(); // artist_id -> { preferred_storefront, enabled, filter_rules }
+  const itemsCache = new Map(); // artist_id -> { loading, error, items }
+  const activeTabs = new Map(); // artist_id -> "pending" | "skipped" | "imported" | "queued"
+  const collapsedCats = new Set(); // `${artist_id}|${catKey}`
+  const expandedAlbums = new Set(); // `${artist_id}|${tab}|${catKey}|${albumKey}`
+  const saveFeedback = new Map(); // artist_id -> { text, isErr }
+
+  const getDraft = (sub) => {
+    if (!drafts.has(sub.artist_id)) {
+      drafts.set(sub.artist_id, {
+        preferred_storefront: sub.preferred_storefront || "",
+        enabled: Boolean(sub.enabled),
+        filter_rules: effectiveSubRules(sub),
+      });
+    }
+    return drafts.get(sub.artist_id);
+  };
+
+  const sfOptionsHtml = (selected) =>
+    SUB_STOREFRONT_OPTIONS.map(
+      (opt) => `<option value="${esc(opt.value)}" ${opt.value === (selected || "") ? "selected" : ""}>${esc(opt.label)}</option>`
+    ).join("");
+
   root.innerHTML = `
     <div class="page-head">
       <div>
         <h1 class="page-title">歌手订阅</h1>
-        <p class="page-sub">自动过滤 Live / 伴奏 / Kala / 纯音乐 / 原声带 OST / 非本歌手，一键全部交由后台队列下载</p>
+        <p class="page-sub">按歌手自定义收录规则（支持现场、伴奏、Demo、Remix、原声带、合辑、单曲与非本歌手），可查看已过滤明细并单独放行或跳过</p>
       </div>
       <button class="btn btn-primary" id="enqAllSubsBtn" type="button">全部待下载后台入队</button>
     </div>
@@ -1147,35 +1264,57 @@ async function renderSubscriptions(root) {
       <div class="card-head"><h3 class="card-title">新增歌手订阅</h3></div>
       <div class="toolbar">
         <input type="text" id="subArtistQuery" class="grow" placeholder="搜索歌手，例如 周杰伦 / 林俊杰 / 陈奕迅" />
-        <select id="subPreferredSf" style="width:120px;">
-          <option value="">自动区服</option>
-          <option value="US">美区 US</option>
-          <option value="TW">台区 TW</option>
-          <option value="HK">港区 HK</option>
-          <option value="CN">国区 CN</option>
-          <option value="JP">日区 JP</option>
+        <select id="subPreferredSf" style="width:120px;" aria-label="新增订阅区服">
+          ${sfOptionsHtml("")}
         </select>
         <button class="btn btn-primary" id="subArtistSearchBtn" type="button">搜索歌手</button>
       </div>
-      <div class="check-row">
-        <label><input type="checkbox" id="subOptSingles" checked /> 含单曲</label>
-        <label><input type="checkbox" id="subOptSkipOst" checked /> 跳过原声带/OST</label>
-        <label><input type="checkbox" id="subOptArtistOnly" checked /> 仅含本歌手</label>
+      <div class="sub-editor-section">
+        <span class="sub-section-label">收录种类（打开 = 收录，默认仅收录正规专辑与单曲）</span>
+        <div class="sub-rules-grid" id="subCreateRules">
+          ${SUB_FILTER_CATEGORIES.map((c) => `
+            <label class="sub-rule-chip ${c.defaultOn ? "is-on" : ""}">
+              <span class="switch"><input type="checkbox" role="switch" data-create-rule="${esc(c.key)}" ${c.defaultOn ? "checked" : ""} /></span>
+              <span class="sub-rule-name">${esc(c.label)}</span>
+            </label>
+          `).join("")}
+        </div>
       </div>
       <div id="subSearchResults" style="display:flex;flex-direction:column;gap:6px;"></div>
     </div>
 
     <div class="card">
-      <div class="card-head"><h3 class="card-title">已订阅歌手（${res.items.length}）</h3></div>
-      <div id="subListBox" style="display:flex;flex-direction:column;gap:8px;"></div>
+      <div class="card-head"><h3 class="card-title" id="subListHeading">已订阅歌手（${subs.length}）</h3></div>
+      <div id="subListBox" style="display:flex;flex-direction:column;gap:10px;"></div>
     </div>
   `;
 
+  root.querySelectorAll("#subCreateRules input[data-create-rule]").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      cb.closest(".sub-rule-chip").classList.toggle("is-on", cb.checked);
+    });
+  });
+
+  const readCreateRules = () => {
+    const out = defaultSubRules();
+    root.querySelectorAll("#subCreateRules input[data-create-rule]").forEach((cb) => {
+      out[cb.dataset.createRule] = Boolean(cb.checked);
+    });
+    return out;
+  };
+
   $("enqAllSubsBtn").addEventListener("click", async () => {
-    const r = await apiFetch("/api/subscriptions/enqueue-all", { method: "POST" });
-    toast(`全部后台入队：新入队 ${r.queued} 首，跳过已在库 ${r.skipped} 首`, "ok");
-    pollJobBadge();
-    renderSubscriptions(root);
+    try {
+      const r = await apiFetch("/api/subscriptions/enqueue-all", { method: "POST" });
+      toast(`全部后台入队：新入队 ${r.queued} 首，跳过已在库 ${r.skipped} 首`, "ok");
+      pollJobBadge();
+      const fresh = await apiFetch("/api/subscriptions");
+      subs = fresh.items || [];
+      itemsCache.clear();
+      renderSubList();
+    } catch (err) {
+      toast(err.message, "err");
+    }
   });
 
   const doArtistSearch = async () => {
@@ -1208,13 +1347,15 @@ async function renderSubscriptions(root) {
                 artist_id: ar.artist_id,
                 name: ar.name,
                 preferred_storefront: $("subPreferredSf").value,
-                include_singles: $("subOptSingles").checked,
-                skip_soundtracks: $("subOptSkipOst").checked,
-                artist_match_only: $("subOptArtistOnly").checked,
+                filter_rules: readCreateRules(),
               },
             });
-            toast(`已订阅「${ar.name}」：共 ${added.subscription.total} 首（待下载 ${added.subscription.pending}）`, "ok");
-            renderSubscriptions(root);
+            toast(`已订阅「${ar.name}」：共 ${added.subscription.total} 首（待下载 ${added.subscription.pending}，已过滤 ${added.subscription.skipped || 0}）`, "ok");
+            const fresh = await apiFetch("/api/subscriptions");
+            subs = fresh.items || [];
+            itemsCache.delete(ar.artist_id);
+            renderSubList();
+            e.target.textContent = "已订阅";
           } catch (err) {
             toast(err.message, "err");
             e.target.disabled = false;
@@ -1230,50 +1371,610 @@ async function renderSubscriptions(root) {
   $("subArtistSearchBtn").addEventListener("click", doArtistSearch);
   $("subArtistQuery").addEventListener("keydown", (e) => { if (e.key === "Enter") doArtistSearch(); });
 
-  const listBox = $("subListBox");
-  if (!res.items.length) {
-    listBox.innerHTML = `<div class="empty-state">尚未订阅任何歌手，从上方搜索开始吧。</div>`;
-    return;
-  }
-  res.items.forEach((s) => {
-    const row = document.createElement("div");
-    row.className = "row-item";
-    row.innerHTML = `
-      <div class="row-item-main">
-        <div class="row-item-title">
-          ${esc(s.name)}
-          ${s.preferred_storefront ? `<span class="pill neutral">${esc(s.preferred_storefront)}</span>` : ""}
-          ${s.skip_soundtracks ? `<span class="pill neutral">跳过 OST</span>` : ""}
-          ${s.artist_match_only ? `<span class="pill neutral">仅本歌手</span>` : ""}
+  const loadItemsForArtist = async (artistId, { force = false } = {}) => {
+    const existing = itemsCache.get(artistId);
+    if (!force && existing && (existing.loading || existing.items)) return;
+    itemsCache.set(artistId, { loading: true, error: "", items: null });
+    renderSubList();
+    try {
+      const items = await fetchAllSubscriptionItems(artistId);
+      itemsCache.set(artistId, { loading: false, error: "", items });
+    } catch (err) {
+      itemsCache.set(artistId, { loading: false, error: err.message || "加载曲目失败", items: null });
+    }
+    renderSubList();
+  };
+
+  const replaceSubInList = (updated) => {
+    const idx = subs.findIndex((x) => x.artist_id === updated.artist_id);
+    if (idx >= 0) subs[idx] = updated;
+    else subs.unshift(updated);
+  };
+
+  const applyOverrides = async (artistId, payloadItems, successLabel) => {
+    const beforeSub = subs.find((x) => x.artist_id === artistId);
+    const beforePending = beforeSub ? Number(beforeSub.pending || 0) : 0;
+    try {
+      const r = await apiFetch(`/api/subscriptions/${encodeURIComponent(artistId)}/overrides`, {
+        method: "POST",
+        body: { items: payloadItems },
+      });
+      if (r.subscription) replaceSubInList(r.subscription);
+      const afterPending = r.subscription ? Number(r.subscription.pending || 0) : beforePending;
+      const delta = afterPending - beforePending;
+      let msg = successLabel;
+      if (delta > 0) msg += `，新增 ${delta} 首待下载，尚未开始下载`;
+      else if (delta < 0) msg += `，减少 ${Math.abs(delta)} 首待下载`;
+      toast(msg, "ok");
+      saveFeedback.set(artistId, { text: msg, isErr: false });
+      await loadItemsForArtist(artistId, { force: true });
+    } catch (err) {
+      toast(err.message, "err");
+      saveFeedback.set(artistId, { text: err.message, isErr: true });
+      renderSubList();
+    }
+  };
+
+  const buildAlbumListEl = (sub, tab, catKey, tracks, allArtistItems = []) => {
+    const albums = groupItemsByAlbum(tracks);
+    const list = document.createElement("div");
+    list.className = "sub-album-list";
+    if (!albums.length) {
+      list.innerHTML = `<div class="empty-state" style="padding:18px;">暂无曲目</div>`;
+      return list;
+    }
+
+    albums.forEach((alb) => {
+      const albStateKey = `${sub.artist_id}|${tab}|${catKey}|${alb.key}`;
+      const isOpen = expandedAlbums.has(albStateKey);
+      const box = document.createElement("div");
+      box.className = "sub-album-box";
+      const year = alb.release_date ? alb.release_date.slice(0, 4) : "";
+      const imgUrl = safeImgUrl(alb.cover_url);
+      const hasManualAllow = alb.tracks.some((t) => t.manual_override === "allow");
+      const hasManualSkip = alb.tracks.some((t) => t.manual_override === "skip");
+      const isDupGroup = catKey === "duplicate";
+      const totalInAlbum = alb.album_id
+        ? allArtistItems.filter((x) => x.album_id === alb.album_id).length
+        : 0;
+      const useWholeAlbumId = Boolean(alb.album_id) && totalInAlbum > 0 && totalInAlbum === alb.tracks.length;
+
+      const albumTargetPayload = (overrideVal) =>
+        useWholeAlbumId
+          ? [{ album_id: alb.album_id, override: overrideVal }]
+          : alb.tracks.map((t) => ({ ref_id: t.ref_id, override: overrideVal }));
+
+      const head = document.createElement("div");
+      head.className = "sub-album-head";
+      head.innerHTML = `
+        <button class="sub-album-toggle" type="button" aria-expanded="${isOpen ? "true" : "false"}">
+          <span class="sub-chevron" aria-hidden="true">${isOpen ? "▾" : "▸"}</span>
+          <span class="sub-album-cover">${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : "♫"}</span>
+          <span class="sub-album-meta">
+            <span class="sub-album-name">${esc(alb.album)}</span>
+            <span class="sub-album-sub">
+              ${year ? `<span>${esc(year)}</span><span>·</span>` : ""}
+              <span>${alb.tracks.length} 首</span>
+              ${alb.is_compilation ? `<span class="pill neutral">合辑</span>` : ""}
+              ${alb.is_single ? `<span class="pill neutral">单曲</span>` : ""}
+              ${hasManualAllow ? `<span class="pill ok">含手动收录</span>` : ""}
+              ${hasManualSkip ? `<span class="pill warn">含手动跳过</span>` : ""}
+            </span>
+          </span>
+        </button>
+        <div class="sub-album-actions">
+          ${tab === "skipped" && !isDupGroup ? `<button class="btn btn-sm btn-primary" data-alb-allow type="button">收录整张</button>` : ""}
+          ${tab === "skipped" && !isDupGroup && hasManualSkip ? `<button class="btn btn-sm" data-alb-reset type="button">恢复默认</button>` : ""}
+          ${tab === "pending" ? `<button class="btn btn-sm" data-alb-skip type="button">跳过整张</button>` : ""}
+          ${tab === "pending" && hasManualAllow ? `<button class="btn btn-sm" data-alb-reset type="button">恢复默认</button>` : ""}
         </div>
-        <div class="row-item-sub">共 ${s.total} 首 · 待下载 ${s.pending} · 已入队 ${s.queued} · 已入库 ${s.imported}${s.skipped ? ` · 已过滤 ${s.skipped}` : ""}${s.last_error ? ` · 上次同步失败：${esc(s.last_error)}` : ""}</div>
-      </div>
-      <div class="row-actions">
-        <button class="btn btn-primary btn-sm" data-enq type="button" ${s.pending ? "" : "disabled"}>后台入队 (${s.pending})</button>
-        <button class="btn btn-sm" data-sync type="button">同步新歌</button>
-        <button class="btn btn-sm btn-danger-ghost" data-del type="button">取消</button>
-      </div>
-    `;
-    row.querySelector("[data-enq]").addEventListener("click", async () => {
-      const r = await apiFetch(`/api/subscriptions/${encodeURIComponent(s.artist_id)}/enqueue`, { method: "POST" });
-      toast(`「${s.name}」后台入队 ${r.queued} 首（跳过已在库 ${r.skipped} 首）`, "ok");
-      pollJobBadge();
-      renderSubscriptions(root);
+      `;
+
+      head.querySelector(".sub-album-toggle").addEventListener("click", () => {
+        if (expandedAlbums.has(albStateKey)) expandedAlbums.delete(albStateKey);
+        else expandedAlbums.add(albStateKey);
+        renderSubList();
+      });
+
+      const allowBtn = head.querySelector("[data-alb-allow]");
+      if (allowBtn) {
+        allowBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          allowBtn.disabled = true;
+          applyOverrides(sub.artist_id, albumTargetPayload("allow"), `已收录整张《${alb.album}》`);
+        });
+      }
+      const skipBtn = head.querySelector("[data-alb-skip]");
+      if (skipBtn) {
+        skipBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          skipBtn.disabled = true;
+          applyOverrides(sub.artist_id, albumTargetPayload("skip"), `已跳过整张《${alb.album}》`);
+        });
+      }
+      const resetBtn = head.querySelector("[data-alb-reset]");
+      if (resetBtn) {
+        resetBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          resetBtn.disabled = true;
+          applyOverrides(sub.artist_id, albumTargetPayload("default"), `已恢复《${alb.album}》跟随规则`);
+        });
+      }
+
+      box.appendChild(head);
+
+      if (isOpen) {
+        const tracksWrap = document.createElement("div");
+        tracksWrap.className = "sub-album-tracks";
+        alb.tracks.forEach((tr) => {
+          const row = document.createElement("div");
+          row.className = "sub-track-row";
+          const trackNoStr = tr.disc_no > 1 ? `${tr.disc_no}-${tr.track_no || "?"}` : String(tr.track_no || "—");
+          const blocking = Array.isArray(tr.blocking_categories) ? tr.blocking_categories : [];
+          const matched = Array.isArray(tr.filter_categories) ? tr.filter_categories : [];
+
+          const reasonPills = [];
+          if (tr.is_duplicate) {
+            reasonPills.push(`<span class="pill neutral">重复收录</span>`);
+            if (tr.duplicate_of_album) {
+              reasonPills.push(`<span class="field-hint">已收录于《${esc(tr.duplicate_of_album)}》</span>`);
+            }
+          } else {
+            if (tr.manual_override === "allow") {
+              reasonPills.push(`<span class="pill ok">手动收录</span>`);
+            } else if (tr.manual_override === "skip") {
+              reasonPills.push(`<span class="pill warn">手动跳过</span>`);
+            }
+            if (tab === "skipped" && tr.manual_override !== "skip" && blocking.length) {
+              blocking.forEach((c) => {
+                reasonPills.push(`<span class="pill danger">${esc(SUB_CATEGORY_LABELS[c] || c)}</span>`);
+              });
+              if (blocking.length > 1) {
+                const names = blocking.map((c) => `「${SUB_CATEGORY_LABELS[c] || c}」`).join("、");
+                reasonPills.push(`<span class="field-hint">同时被 ${esc(names)} 挡住，全部放开才会收录</span>`);
+              } else if (matched.length > blocking.length) {
+                const names = blocking.map((c) => `「${SUB_CATEGORY_LABELS[c] || c}」`).join("、");
+                reasonPills.push(`<span class="field-hint">还被 ${esc(names)} 挡住</span>`);
+              }
+            } else if (matched.length && tab !== "skipped") {
+              matched.forEach((c) => {
+                reasonPills.push(`<span class="pill neutral">${esc(SUB_CATEGORY_LABELS[c] || c)}</span>`);
+              });
+            }
+          }
+
+          const actionBtns = [];
+          if (tab === "skipped" && !tr.is_duplicate) {
+            actionBtns.push(`<button class="btn btn-sm btn-primary" data-tr-allow type="button">收录</button>`);
+            if (tr.manual_override === "skip") {
+              actionBtns.push(`<button class="btn btn-sm" data-tr-reset type="button">恢复默认</button>`);
+            }
+          } else if (tab === "pending") {
+            actionBtns.push(`<button class="btn btn-sm" data-tr-skip type="button">跳过</button>`);
+            if (tr.manual_override === "allow") {
+              actionBtns.push(`<button class="btn btn-sm" data-tr-reset type="button">恢复默认</button>`);
+            }
+          }
+
+          row.innerHTML = `
+            <div class="sub-track-main">
+              <span class="sub-track-no">${esc(trackNoStr)}</span>
+              <div class="sub-track-info">
+                <div class="sub-track-title">${esc(tr.title)}</div>
+                <div class="sub-track-sub"><span>${esc(tr.artist)}</span></div>
+                ${reasonPills.length ? `<div class="sub-track-reasons">${reasonPills.join("")}</div>` : ""}
+              </div>
+            </div>
+            <div class="sub-track-right">
+              <span class="sub-track-dur">${tr.duration_ms ? esc(fmtDurationMs(tr.duration_ms)) : ""}</span>
+              ${actionBtns.join("")}
+            </div>
+          `;
+
+          const trAllow = row.querySelector("[data-tr-allow]");
+          if (trAllow) {
+            trAllow.addEventListener("click", () => {
+              trAllow.disabled = true;
+              applyOverrides(sub.artist_id, [{ ref_id: tr.ref_id, override: "allow" }], `已收录《${tr.title}》`);
+            });
+          }
+          const trSkip = row.querySelector("[data-tr-skip]");
+          if (trSkip) {
+            trSkip.addEventListener("click", () => {
+              trSkip.disabled = true;
+              applyOverrides(sub.artist_id, [{ ref_id: tr.ref_id, override: "skip" }], `已跳过《${tr.title}》`);
+            });
+          }
+          const trReset = row.querySelector("[data-tr-reset]");
+          if (trReset) {
+            trReset.addEventListener("click", () => {
+              trReset.disabled = true;
+              applyOverrides(sub.artist_id, [{ ref_id: tr.ref_id, override: "default" }], `已恢复《${tr.title}》跟随规则`);
+            });
+          }
+          tracksWrap.appendChild(row);
+        });
+        box.appendChild(tracksWrap);
+      }
+
+      list.appendChild(box);
     });
-    row.querySelector("[data-sync]").addEventListener("click", async (e) => {
-      e.target.disabled = true;
-      e.target.textContent = "同步中…";
-      const r = await apiFetch(`/api/subscriptions/${encodeURIComponent(s.artist_id)}/sync`, { method: "POST" });
-      toast(`同步完成：新增 ${r.subscription.new_tracks || 0} 首`, "ok");
-      renderSubscriptions(root);
+
+    return list;
+  };
+
+  const buildFilteredSection = (sub, skippedItems, allArtistItems = []) => {
+    const wrap = document.createElement("div");
+    wrap.style.display = "flex";
+    wrap.style.flexDirection = "column";
+    wrap.style.gap = "10px";
+
+    if (!skippedItems.length) {
+      wrap.innerHTML = `<div class="empty-state" style="padding:18px;">暂无已过滤曲目</div>`;
+      return wrap;
+    }
+
+    const groups = [];
+    SUB_FILTER_CATEGORIES.forEach((c) => {
+      const matched = skippedItems.filter(
+        (it) => !it.is_duplicate && it.manual_override !== "skip" && Array.isArray(it.blocking_categories) && it.blocking_categories.includes(c.key)
+      );
+      if (matched.length) groups.push({ key: c.key, label: c.label, items: matched });
     });
-    row.querySelector("[data-del]").addEventListener("click", async () => {
-      await apiFetch(`/api/subscriptions/${encodeURIComponent(s.artist_id)}`, { method: "DELETE" });
-      toast(`已取消订阅「${s.name}」`, "ok");
-      renderSubscriptions(root);
+    const manualSkipped = skippedItems.filter((it) => !it.is_duplicate && it.manual_override === "skip");
+    if (manualSkipped.length) groups.push({ key: "manual_skip", label: "手动跳过", items: manualSkipped });
+    const duplicates = skippedItems.filter((it) => Boolean(it.is_duplicate));
+    if (duplicates.length) groups.push({ key: "duplicate", label: "重复收录", items: duplicates });
+
+    groups.forEach((g) => {
+      const catStateKey = `${sub.artist_id}|${g.key}`;
+      const isCatOpen = !collapsedCats.has(catStateKey);
+      const sec = document.createElement("div");
+      sec.className = "sub-cat-group";
+      const headBtn = document.createElement("button");
+      headBtn.type = "button";
+      headBtn.className = "sub-cat-head";
+      headBtn.setAttribute("aria-expanded", isCatOpen ? "true" : "false");
+      headBtn.innerHTML = `
+        <span class="sub-chevron" aria-hidden="true">${isCatOpen ? "▾" : "▸"}</span>
+        <span>${esc(g.label)}</span>
+        <span class="sub-cat-count">${g.items.length} 首</span>
+      `;
+      headBtn.addEventListener("click", () => {
+        if (collapsedCats.has(catStateKey)) collapsedCats.delete(catStateKey);
+        else collapsedCats.add(catStateKey);
+        renderSubList();
+      });
+      sec.appendChild(headBtn);
+      if (isCatOpen) {
+        sec.appendChild(buildAlbumListEl(sub, "skipped", g.key, g.items, allArtistItems));
+      }
+      wrap.appendChild(sec);
     });
-    listBox.appendChild(row);
-  });
+
+    return wrap;
+  };
+
+  function renderSubList() {
+    clearSubTimers();
+    const heading = $("subListHeading");
+    if (heading) heading.textContent = `已订阅歌手（${subs.length}）`;
+    const listBox = $("subListBox");
+    if (!listBox) return;
+    listBox.innerHTML = "";
+    if (!subs.length) {
+      listBox.innerHTML = `<div class="empty-state">尚未订阅任何歌手，从上方搜索开始吧。</div>`;
+      return;
+    }
+
+    subs.forEach((s) => {
+      const isExpanded = expandedSubs.has(s.artist_id);
+      const rules = effectiveSubRules(s);
+      const fCounts = s.filtered_counts || {};
+      const cCounts = s.category_counts || {};
+      const card = document.createElement("div");
+      card.className = `sub-card${isExpanded ? " is-expanded" : ""}`;
+      card.dataset.subArtist = s.artist_id;
+
+      const enabledCats = SUB_FILTER_CATEGORIES.filter((c) => rules[c.key] && c.key !== "single").map((c) => c.label);
+      const pills = [];
+      if (s.preferred_storefront) pills.push(`<span class="pill neutral">${esc(s.preferred_storefront)}</span>`);
+      if (!s.enabled) pills.push(`<span class="pill warn">已暂停自动同步</span>`);
+      if (!rules.single) pills.push(`<span class="pill neutral">跳过单曲</span>`);
+      enabledCats.forEach((lbl) => pills.push(`<span class="pill ok">含${esc(lbl)}</span>`));
+
+      const top = document.createElement("div");
+      top.className = "sub-row-top";
+      top.innerHTML = `
+        <div class="row-item-main">
+          <div class="row-item-title">${esc(s.name)} ${pills.join(" ")}</div>
+          <div class="row-item-sub">共 ${s.total} 首 · 待下载 ${s.pending} · 已入队 ${s.queued} · 已入库 ${s.imported}${s.skipped ? ` · 已过滤 ${s.skipped}` : ""}${s.last_error ? ` · 上次同步失败：${esc(s.last_error)}` : ""}</div>
+        </div>
+        <div class="row-actions">
+          <button class="btn btn-primary btn-sm" data-enq type="button" ${s.pending ? "" : "disabled"}>后台入队 (${s.pending})</button>
+          <button class="btn btn-sm" data-sync type="button">同步新歌</button>
+          <button class="btn btn-sm ${isExpanded ? "btn-primary" : ""}" data-edit type="button" aria-expanded="${isExpanded ? "true" : "false"}">${isExpanded ? "收起" : "编辑"}</button>
+          <button class="btn btn-sm btn-danger-ghost" data-del type="button">取消订阅</button>
+        </div>
+      `;
+
+      top.querySelector("[data-enq]").addEventListener("click", async (e) => {
+        e.target.disabled = true;
+        try {
+          const r = await apiFetch(`/api/subscriptions/${encodeURIComponent(s.artist_id)}/enqueue`, { method: "POST" });
+          toast(`「${s.name}」后台入队 ${r.queued} 首（跳过已在库 ${r.skipped} 首）`, "ok");
+          pollJobBadge();
+          const fresh = await apiFetch("/api/subscriptions");
+          subs = fresh.items || [];
+          itemsCache.delete(s.artist_id);
+          if (expandedSubs.has(s.artist_id)) await loadItemsForArtist(s.artist_id, { force: true });
+          else renderSubList();
+        } catch (err) {
+          toast(err.message, "err");
+          e.target.disabled = false;
+        }
+      });
+
+      top.querySelector("[data-sync]").addEventListener("click", async (e) => {
+        e.target.disabled = true;
+        e.target.textContent = "同步中…";
+        try {
+          const r = await apiFetch(`/api/subscriptions/${encodeURIComponent(s.artist_id)}/sync`, { method: "POST" });
+          if (r.subscription) replaceSubInList(r.subscription);
+          toast(`同步完成：新增 ${r.subscription.new_tracks || 0} 首`, "ok");
+          itemsCache.delete(s.artist_id);
+          if (expandedSubs.has(s.artist_id)) await loadItemsForArtist(s.artist_id, { force: true });
+          else renderSubList();
+        } catch (err) {
+          toast(err.message, "err");
+          e.target.disabled = false;
+          e.target.textContent = "同步新歌";
+        }
+      });
+
+      top.querySelector("[data-edit]").addEventListener("click", () => {
+        if (expandedSubs.has(s.artist_id)) {
+          expandedSubs.delete(s.artist_id);
+          drafts.delete(s.artist_id);
+          renderSubList();
+        } else {
+          expandedSubs.add(s.artist_id);
+          drafts.delete(s.artist_id);
+          if (!activeTabs.has(s.artist_id)) {
+            activeTabs.set(s.artist_id, s.skipped > 0 && s.pending === 0 ? "skipped" : "pending");
+          }
+          renderSubList();
+          loadItemsForArtist(s.artist_id);
+        }
+      });
+
+      const dBtn = top.querySelector("[data-del]");
+      let armTimer = null;
+      const disarmDelete = () => {
+        if (armTimer) {
+          clearTimeout(armTimer);
+          armTimer = null;
+        }
+        dBtn.textContent = "取消订阅";
+        dBtn.classList.remove("btn-danger-armed");
+        dBtn.classList.add("btn-danger-ghost");
+      };
+      dBtn.addEventListener("click", async () => {
+        if (!armTimer) {
+          dBtn.textContent = "确认取消？";
+          dBtn.classList.remove("btn-danger-ghost");
+          dBtn.classList.add("btn-danger-armed");
+          armTimer = setTimeout(disarmDelete, 5000);
+          subTimers.push(armTimer);
+          return;
+        }
+        disarmDelete();
+        dBtn.disabled = true;
+        try {
+          await apiFetch(`/api/subscriptions/${encodeURIComponent(s.artist_id)}`, { method: "DELETE" });
+          expandedSubs.delete(s.artist_id);
+          itemsCache.delete(s.artist_id);
+          subs = subs.filter((x) => x.artist_id !== s.artist_id);
+          toast(`已取消订阅「${s.name}」`, "ok");
+          renderSubList();
+        } catch (err) {
+          toast(err.message, "err");
+          dBtn.disabled = false;
+        }
+      });
+
+      card.appendChild(top);
+
+      if (isExpanded) {
+        const editor = document.createElement("div");
+        editor.className = "sub-editor";
+        const fb = saveFeedback.get(s.artist_id);
+        const draft = getDraft(s);
+        const draftSfChanged = draft.preferred_storefront !== (s.preferred_storefront || "");
+
+        editor.innerHTML = `
+          ${s.needs_backfill ? `<div class="callout info">该订阅包含旧版本数据，点击上方「同步新歌」将自动补全被过滤专辑与曲目明细（不影响已入库和已入队歌曲）。</div>` : ""}
+          <div class="sub-editor-section">
+            <span class="sub-section-label">基础设置</span>
+            <div class="sub-editor-grid">
+              <label class="field">
+                <span>偏好区服</span>
+                <select data-ed-sf>${sfOptionsHtml(draft.preferred_storefront)}</select>
+              </label>
+              <label class="switch" style="margin-top:16px;">
+                <input type="checkbox" role="switch" data-ed-enabled ${draft.enabled ? "checked" : ""} />
+                <span class="switch-title">参与定时自动同步</span>
+              </label>
+            </div>
+            <div class="callout warn ${draftSfChanged ? "" : "hidden"}" data-sf-warn>更改区服后，保存时会按新区重新读取完整目录：未下载的旧条目会清空，已入库和已入队的歌曲会保留，手动设置将尽量按 ISRC 或专辑 ID 迁移。</div>
+          </div>
+
+          <div class="sub-editor-section">
+            <span class="sub-section-label">收录种类开关（打开 = 收录；修改后仅更新待下载列表，不会自动开始下载）</span>
+            <div class="sub-rules-grid">
+              ${SUB_FILTER_CATEGORIES.map((c) => {
+                const on = Boolean(draft.filter_rules[c.key]);
+                const savedOn = Boolean(rules[c.key]);
+                const cnt = savedOn ? Number(cCounts[c.key] || 0) : Number(fCounts[c.key] || 0);
+                return `
+                  <label class="sub-rule-chip ${on ? "is-on" : ""}">
+                    <span class="switch"><input type="checkbox" role="switch" data-ed-rule="${esc(c.key)}" ${on ? "checked" : ""} /></span>
+                    <span class="sub-rule-name">${esc(c.label)} <span class="sub-rule-count">· ${cnt} 首</span></span>
+                  </label>
+                `;
+              }).join("")}
+            </div>
+          </div>
+
+          <div class="sub-editor-actions">
+            <button class="btn btn-primary btn-sm" data-ed-save type="button">保存</button>
+            <span class="sub-save-msg ${fb && fb.isErr ? "err" : ""}" data-ed-msg role="status">${fb ? esc(fb.text) : ""}</span>
+          </div>
+        `;
+
+        const sfSel = editor.querySelector("[data-ed-sf]");
+        const sfWarn = editor.querySelector("[data-sf-warn]");
+        const syncSfWarn = () => {
+          draft.preferred_storefront = sfSel.value;
+          sfWarn.classList.toggle("hidden", sfSel.value === (s.preferred_storefront || ""));
+        };
+        sfSel.addEventListener("change", syncSfWarn);
+
+        editor.querySelector("[data-ed-enabled]").addEventListener("change", (ev) => {
+          draft.enabled = Boolean(ev.target.checked);
+        });
+
+        editor.querySelectorAll("input[data-ed-rule]").forEach((cb) => {
+          cb.addEventListener("change", () => {
+            draft.filter_rules[cb.dataset.edRule] = Boolean(cb.checked);
+            cb.closest(".sub-rule-chip").classList.toggle("is-on", cb.checked);
+          });
+        });
+
+        editor.querySelector("[data-ed-save]").addEventListener("click", async (e) => {
+          const btn = e.target;
+          const nextSf = sfSel.value;
+          const nextEnabled = editor.querySelector("[data-ed-enabled]").checked;
+          const nextRules = {};
+          editor.querySelectorAll("input[data-ed-rule]").forEach((cb) => {
+            nextRules[cb.dataset.edRule] = Boolean(cb.checked);
+          });
+
+          const turnedOn = SUB_FILTER_CATEGORIES.filter((c) => nextRules[c.key] && !rules[c.key]).map((c) => c.label);
+          const turnedOff = SUB_FILTER_CATEGORIES.filter((c) => !nextRules[c.key] && rules[c.key]).map((c) => c.label);
+          const sfChanged = nextSf !== (s.preferred_storefront || "");
+          const beforePending = Number(s.pending || 0);
+
+          btn.disabled = true;
+          btn.textContent = sfChanged ? "切换区服并同步中…" : "保存中…";
+          try {
+            const r = await apiFetch(`/api/subscriptions/${encodeURIComponent(s.artist_id)}`, {
+              method: "PATCH",
+              body: {
+                preferred_storefront: nextSf,
+                enabled: nextEnabled,
+                filter_rules: nextRules,
+              },
+            });
+            const updated = r.subscription;
+            replaceSubInList(updated);
+            drafts.delete(s.artist_id);
+            const delta = Number(updated.pending || 0) - beforePending;
+            let msg = "";
+            if (updated.storefront_changed || sfChanged) {
+              msg = `已切换区服为 ${nextSf || "自动区服"} 并重新同步，当前待下载 ${updated.pending} 首，尚未开始下载`;
+            } else if (turnedOn.length && !turnedOff.length) {
+              msg = delta > 0
+                ? `已收录${turnedOn.join("、")}，新增 ${delta} 首待下载，尚未开始下载`
+                : `已收录${turnedOn.join("、")}，待下载数无变化，尚未开始下载`;
+            } else if (turnedOff.length && !turnedOn.length) {
+              msg = delta < 0
+                ? `已跳过${turnedOff.join("、")}，减少 ${Math.abs(delta)} 首待下载`
+                : `已跳过${turnedOff.join("、")}，待下载数无变化`;
+            } else if (delta > 0) {
+              msg = `已保存规则，新增 ${delta} 首待下载，尚未开始下载`;
+            } else if (delta < 0) {
+              msg = `已保存规则，减少 ${Math.abs(delta)} 首待下载`;
+            } else {
+              msg = "已保存订阅设置";
+            }
+            toast(msg, "ok");
+            saveFeedback.set(s.artist_id, { text: msg, isErr: false });
+            await loadItemsForArtist(s.artist_id, { force: true });
+          } catch (err) {
+            toast(err.message, "err");
+            saveFeedback.set(s.artist_id, { text: err.message, isErr: true });
+            btn.disabled = false;
+            btn.textContent = "保存";
+            const msgEl = editor.querySelector("[data-ed-msg]");
+            if (msgEl) {
+              msgEl.textContent = err.message;
+              msgEl.classList.add("err");
+            }
+          }
+        });
+
+        // Items section (lazy loaded)
+        const itemsSec = document.createElement("div");
+        itemsSec.className = "sub-items-section";
+        const curTab = activeTabs.get(s.artist_id) || "pending";
+        const tabDefs = [
+          { key: "pending", label: `待下载 (${s.pending})` },
+          { key: "skipped", label: `已过滤 (${s.skipped})` },
+          { key: "imported", label: `已入库 (${s.imported})` },
+        ];
+        if (s.queued > 0) tabDefs.push({ key: "queued", label: `已入队 (${s.queued})` });
+
+        const tabsBar = document.createElement("div");
+        tabsBar.className = "tabs-bar";
+        tabsBar.setAttribute("role", "tablist");
+        tabDefs.forEach((td) => {
+          const tb = document.createElement("button");
+          tb.type = "button";
+          tb.className = `btn btn-sm ${curTab === td.key ? "btn-primary" : ""}`;
+          tb.setAttribute("role", "tab");
+          tb.setAttribute("aria-selected", curTab === td.key ? "true" : "false");
+          tb.dataset.subTab = td.key;
+          tb.textContent = td.label;
+          tb.addEventListener("click", () => {
+            activeTabs.set(s.artist_id, td.key);
+            renderSubList();
+          });
+          tabsBar.appendChild(tb);
+        });
+        itemsSec.appendChild(tabsBar);
+
+        const cached = itemsCache.get(s.artist_id);
+        if (!cached || cached.loading) {
+          const ld = document.createElement("div");
+          ld.className = "empty-state";
+          ld.style.padding = "20px";
+          ld.textContent = "加载曲目明细中…";
+          itemsSec.appendChild(ld);
+        } else if (cached.error) {
+          const er = document.createElement("div");
+          er.className = "callout";
+          er.textContent = cached.error;
+          itemsSec.appendChild(er);
+        } else {
+          const allItems = cached.items || [];
+          const tabItems = allItems.filter((it) => it.state === curTab);
+          if (curTab === "skipped") {
+            itemsSec.appendChild(buildFilteredSection(s, tabItems, allItems));
+          } else {
+            itemsSec.appendChild(buildAlbumListEl(s, curTab, curTab, tabItems, allItems));
+          }
+        }
+
+        editor.appendChild(itemsSec);
+        card.appendChild(editor);
+      }
+
+      listBox.appendChild(card);
+    });
+  }
+
+  renderSubList();
 }
 
 // ---------------------------------------------------------------------------

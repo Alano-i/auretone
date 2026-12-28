@@ -177,9 +177,10 @@ class AddSubscriptionRequest(BaseModel):
     artist_id: str
     name: str = ""
     preferred_storefront: str = ""
-    include_singles: bool = True
-    skip_soundtracks: bool = True
-    artist_match_only: bool = True
+    include_singles: bool | None = None
+    skip_soundtracks: bool | None = None
+    artist_match_only: bool | None = None
+    filter_rules: dict[str, Any] | None = None
     sync_now: bool = True
 
 
@@ -188,7 +189,18 @@ class UpdateSubscriptionRequest(BaseModel):
     include_singles: bool | None = None
     skip_soundtracks: bool | None = None
     artist_match_only: bool | None = None
+    filter_rules: dict[str, Any] | None = None
     enabled: bool | None = None
+
+
+class SubscriptionOverrideItem(BaseModel):
+    ref_id: str | None = None
+    album_id: str | None = None
+    override: str
+
+
+class SubscriptionOverridesRequest(BaseModel):
+    items: list[SubscriptionOverrideItem]
 
 
 class ParseUrlRequest(BaseModel):
@@ -1391,6 +1403,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             include_singles=req.include_singles,
             skip_soundtracks=req.skip_soundtracks,
             artist_match_only=req.artist_match_only,
+            filter_rules=req.filter_rules,
             sync_now=req.sync_now,
         )
         return {"ok": True, "subscription": res}
@@ -1407,9 +1420,19 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             include_singles=req.include_singles,
             skip_soundtracks=req.skip_soundtracks,
             artist_match_only=req.artist_match_only,
+            filter_rules=req.filter_rules,
             enabled=req.enabled,
         )
         return {"ok": True, "subscription": updated}
+
+    @app.post("/api/subscriptions/{artist_id}/overrides")
+    def set_subscription_overrides(
+        artist_id: str,
+        req: SubscriptionOverridesRequest,
+        _writer: dict[str, Any] = Depends(require_library_writer),
+    ) -> dict[str, Any]:
+        res = rt.subs.set_item_overrides(artist_id, [it.model_dump() for it in req.items])
+        return {"ok": True, **res}
 
     @app.delete("/api/subscriptions/{artist_id}")
     def delete_subscription(artist_id: str, _writer: dict[str, Any] = Depends(require_library_writer)) -> dict[str, Any]:
@@ -1428,10 +1451,12 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     def list_subscription_items(
         artist_id: str,
         state: str | None = Query(default=None),
-        limit: int = Query(default=500, ge=1, le=1000),
+        limit: int = Query(default=1000, ge=1, le=5000),
+        offset: int = Query(default=0, ge=0),
         _obs: dict[str, Any] = Depends(require_observer),
     ) -> dict[str, Any]:
-        return {"ok": True, "items": rt.subs.list_items(artist_id, state=state, limit=limit)}
+        page = rt.subs.list_items(artist_id, state=state, limit=limit, offset=offset)
+        return {"ok": True, **page}
 
     @app.post("/api/subscriptions/{artist_id}/enqueue")
     def enqueue_subscription(artist_id: str, writer: dict[str, Any] = Depends(require_library_writer)) -> dict[str, Any]:

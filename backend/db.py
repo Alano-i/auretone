@@ -170,6 +170,8 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     include_singles INTEGER NOT NULL DEFAULT 1,
     skip_soundtracks INTEGER NOT NULL DEFAULT 1,
     artist_match_only INTEGER NOT NULL DEFAULT 1,
+    filter_rules_json TEXT NOT NULL DEFAULT '',
+    catalog_version INTEGER NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1,
     last_sync_at INTEGER NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT '',
@@ -189,6 +191,11 @@ CREATE TABLE IF NOT EXISTS subscription_items (
     genre TEXT NOT NULL DEFAULT '',
     release_date TEXT NOT NULL DEFAULT '',
     is_single INTEGER NOT NULL DEFAULT 0,
+    is_compilation INTEGER NOT NULL DEFAULT 0,
+    filter_categories_json TEXT NOT NULL DEFAULT '[]',
+    manual_override TEXT NOT NULL DEFAULT '',
+    is_duplicate INTEGER NOT NULL DEFAULT 0,
+    duplicate_of TEXT NOT NULL DEFAULT '',
     duration_ms INTEGER NOT NULL DEFAULT 0,
     track_no INTEGER NOT NULL DEFAULT 0,
     disc_no INTEGER NOT NULL DEFAULT 1,
@@ -205,6 +212,7 @@ CREATE TABLE IF NOT EXISTS synced_albums (
     artist_id TEXT NOT NULL REFERENCES subscriptions(artist_id) ON DELETE CASCADE,
     album_id TEXT NOT NULL,
     synced_at INTEGER NOT NULL,
+    synced_version INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (artist_id, album_id)
 );
 
@@ -291,9 +299,27 @@ class Database:
                     "UPDATE tracks SET has_embedded_lyrics = CASE WHEN has_lrc = 1 THEN ? ELSE 1 END WHERE has_lyrics = 1",
                     (EMBEDDED_LYRICS_UNKNOWN,),
                 )
+            sub_columns = {r["name"] for r in conn.execute("PRAGMA table_info(subscriptions)").fetchall()}
+            if "filter_rules_json" not in sub_columns:
+                conn.execute("ALTER TABLE subscriptions ADD COLUMN filter_rules_json TEXT NOT NULL DEFAULT ''")
+            if "catalog_version" not in sub_columns:
+                conn.execute("ALTER TABLE subscriptions ADD COLUMN catalog_version INTEGER NOT NULL DEFAULT 0")
             item_columns = {r["name"] for r in conn.execute("PRAGMA table_info(subscription_items)").fetchall()}
             if "genre" not in item_columns:
                 conn.execute("ALTER TABLE subscription_items ADD COLUMN genre TEXT NOT NULL DEFAULT ''")
+            if "is_compilation" not in item_columns:
+                conn.execute("ALTER TABLE subscription_items ADD COLUMN is_compilation INTEGER NOT NULL DEFAULT 0")
+            if "filter_categories_json" not in item_columns:
+                conn.execute("ALTER TABLE subscription_items ADD COLUMN filter_categories_json TEXT NOT NULL DEFAULT '[]'")
+            if "manual_override" not in item_columns:
+                conn.execute("ALTER TABLE subscription_items ADD COLUMN manual_override TEXT NOT NULL DEFAULT ''")
+            if "is_duplicate" not in item_columns:
+                conn.execute("ALTER TABLE subscription_items ADD COLUMN is_duplicate INTEGER NOT NULL DEFAULT 0")
+            if "duplicate_of" not in item_columns:
+                conn.execute("ALTER TABLE subscription_items ADD COLUMN duplicate_of TEXT NOT NULL DEFAULT ''")
+            synced_columns = {r["name"] for r in conn.execute("PRAGMA table_info(synced_albums)").fetchall()}
+            if "synced_version" not in synced_columns:
+                conn.execute("ALTER TABLE synced_albums ADD COLUMN synced_version INTEGER NOT NULL DEFAULT 0")
             subsonic_columns = {r["name"] for r in conn.execute("PRAGMA table_info(subsonic_credentials)").fetchall()}
             if "sync_web_password" not in subsonic_columns:
                 conn.execute("ALTER TABLE subsonic_credentials ADD COLUMN sync_web_password INTEGER NOT NULL DEFAULT 0")

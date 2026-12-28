@@ -65,7 +65,7 @@ TOUR_LIVE_RE = re.compile(
     rf"|{_TOUR}{_TOUR_SUFFIX}"
 )
 
-NON_STUDIO_WORDS = (
+INSTRUMENTAL_WORDS = (
     "伴奏",
     "instrumental",
     "karaoke",
@@ -76,9 +76,12 @@ NON_STUDIO_WORDS = (
     "piano version",
     "钢琴版",
     "鋼琴版",
+)
+DEMO_WORDS = (
     "demo",
     "翻唱",
 )
+NON_STUDIO_WORDS = INSTRUMENTAL_WORDS + DEMO_WORDS
 KALA_RE = re.compile(rf"{_LB}kala{_RB}")
 REMIX_WORDS = ("remix", "dj版", "dj 版")
 SOUNDTRACK_WORDS = (
@@ -98,6 +101,27 @@ SOUNDTRACK_WORDS = (
     "motion picture",
 )
 OST_RE = re.compile(r"(?<![a-z])ost(?![a-z])")
+
+FILTER_CATEGORIES: tuple[str, ...] = (
+    "live",
+    "instrumental",
+    "demo",
+    "remix",
+    "ost",
+    "compilation",
+    "single",
+    "other_artist",
+)
+DEFAULT_FILTER_RULES: dict[str, bool] = {
+    "live": False,
+    "instrumental": False,
+    "demo": False,
+    "remix": False,
+    "ost": False,
+    "compilation": False,
+    "single": True,
+    "other_artist": False,
+}
 # Trailing notes that name a guest or where a song was used. Other notes, e.g. "(Live)" or "(粤语版)", mean another recording.
 TITLE_CREDIT_RE = re.compile(
     r"\s*[(\[](?:(?:feat|ft|featuring)\b|with\s|from\s)[^()\[\]]*[)\]]$"
@@ -158,15 +182,27 @@ def _has_live_tour(low: str) -> bool:
     return any(m.start() > first_word.start() for m in TOUR_PREFIX_LIVE_RE.finditer(stripped))
 
 
-def is_non_studio(text: str) -> bool:
+def is_live(text: str) -> bool:
     low = normalize_title(text)
     return (
         any(w in low for w in LIVE_CJK_WORDS)
         or bool(LIVE_WORD_RE.search(low))
         or _has_live_tour(low)
-        or any(w in low for w in NON_STUDIO_WORDS)
-        or bool(KALA_RE.search(low))
     )
+
+
+def is_instrumental(text: str) -> bool:
+    low = normalize_title(text)
+    return any(w in low for w in INSTRUMENTAL_WORDS) or bool(KALA_RE.search(low))
+
+
+def is_demo(text: str) -> bool:
+    low = normalize_title(text)
+    return any(w in low for w in DEMO_WORDS)
+
+
+def is_non_studio(text: str) -> bool:
+    return is_live(text) or is_instrumental(text) or is_demo(text)
 
 
 def is_remix(text: str) -> bool:
@@ -187,6 +223,42 @@ def artist_matches(sub_name: str, track_artist: str) -> bool:
     if not actual:
         return False
     return target in actual or actual in target
+
+
+def classify_filter_categories(
+    *,
+    title: str = "",
+    album: str = "",
+    artist: str = "",
+    sub_artist_name: str = "",
+    is_single: bool = False,
+    is_compilation: bool = False,
+) -> set[str]:
+    """Return the set of filter categories matched by a track/album entry."""
+    cats: set[str] = set()
+    if is_live(title) or is_live(album):
+        cats.add("live")
+    if is_instrumental(title) or is_instrumental(album):
+        cats.add("instrumental")
+    if is_demo(title) or is_demo(album):
+        cats.add("demo")
+    if is_remix(title) or is_remix(album):
+        cats.add("remix")
+    if is_soundtrack(title) or is_soundtrack(album):
+        cats.add("ost")
+    if is_compilation:
+        cats.add("compilation")
+    if is_single:
+        cats.add("single")
+    if sub_artist_name and not artist_matches(sub_artist_name, artist):
+        cats.add("other_artist")
+    return cats
+
+
+def ordered_filter_categories(categories: set[str] | list[str] | tuple[str, ...]) -> list[str]:
+    """Order category codes canonically."""
+    cat_set = set(categories)
+    return [c for c in FILTER_CATEGORIES if c in cat_set]
 
 
 def sanitize_path_segment(raw: object, fallback: str = "Unknown", max_chars: int = 120) -> str:

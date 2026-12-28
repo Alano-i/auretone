@@ -439,10 +439,18 @@ class JobQueueWorker:
             conn.execute("UPDATE jobs SET status = 'running', started_at = ?, updated_at = ? WHERE id = ?", (now, now, job_id))
         return True
 
-    def enqueue_batch(self, items: list[dict[str, Any]], *, user_id: str = "", priority: int = 100) -> dict[str, Any]:
+    def enqueue_batch(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        user_id: str = "",
+        priority: int = 100,
+        exists_fn: Callable[[dict[str, Any]], bool] | None = None,
+    ) -> dict[str, Any]:
         now = int(time.time())
         queued_ids: list[str] = []
         skipped = 0
+        has_existing = exists_fn if exists_fn is not None else (lambda item: self.find_existing_track(item) is not None)
         with self.db.write() as conn:
             active: set[tuple[str, str]] = set()
             automatic: dict[tuple[str, str], str] = {}  # songs waiting in jobs nobody asked for explicitly
@@ -461,7 +469,7 @@ class JobQueueWorker:
                 # An upgrade is only a repeat of the same upgrade: the song it replaces is in the library anyway.
                 upgrade = bool(raw.get("replace_track_id"))
                 repeated = active.intersection(k for k in keys if k[0] == "replace" or not upgrade)
-                if repeated or (not upgrade and self.find_existing_track(raw)):
+                if repeated or (not upgrade and has_existing(raw)):
                     waiting = next((automatic[k] for k in keys if k in automatic), None)
                     if waiting and not upgrade and raw.get("source") not in AUTOMATIC_SOURCES:  # now it is asked for
                         conn.execute(

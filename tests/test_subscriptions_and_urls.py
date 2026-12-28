@@ -257,7 +257,11 @@ def test_reconcile_reverts_imported_items_when_files_disappear(subs_env: TestCli
     songs[0].unlink()
     assert client.post("/api/library/scan").json()["scan"]["removed"] == 1
     [now] = client.get("/api/subscriptions").json()["items"]
-    assert (now["imported"], now["pending"], now["skipped"]) == (1, 1, 1)
+    # 2 originally filtered tracks from 叶惠美 (Kala + other_artist) + reverted '晴天 (Live)' = 3 skipped
+    assert (now["imported"], now["pending"], now["skipped"]) == (1, 1, 3)
+    assert now["filtered_counts"]["live"] == 1
+    assert now["filtered_counts"]["instrumental"] == 1
+    assert now["filtered_counts"]["other_artist"] == 1
 
     assert client.post("/api/subscriptions/enqueue-all").json()["queued"] == 1
     assert [j["payload"]["title"] for j in client.get("/api/jobs").json()["items"]] == ["晴天"]

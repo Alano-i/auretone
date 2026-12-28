@@ -399,7 +399,14 @@ def test_subscription_sync_keeps_alive_and_skips_dome_tour(tmp_path: Path) -> No
                         "SELECT album, title FROM subscription_items WHERE artist_id = '205367461' AND state = 'pending'"
                     ).fetchall()
                 }
-            assert synced == {"2001", "2002"}
+                skipped = {
+                    (r["album"], r["title"])
+                    for r in conn.execute(
+                        "SELECT album, title FROM subscription_items WHERE artist_id = '205367461' AND state = 'skipped'"
+                    ).fetchall()
+                }
+            # All albums are recorded; studio ALIVE & MADE tracks are pending, DOME TOUR tracks are recorded as skipped(live).
+            assert synced == {"2001", "2002", "2003"}
             assert pending == {
                 ("ALIVE", "Intro (Alive)"),
                 ("ALIVE", "BLUE"),
@@ -407,13 +414,17 @@ def test_subscription_sync_keeps_alive_and_skips_dome_tour(tmp_path: Path) -> No
                 ("MADE", "LOSER"),
                 ("MADE", "BAE BAE"),
             }
-            assert "2003" not in amp.album_track_fetches
+            assert skipped == {
+                ("ALIVE", "BLUE -BIGBANG JAPAN DOME TOUR 2013~2014-"),
+                ("BIGBANG JAPAN DOME TOUR 2013~2014", "FANTASTIC BABY"),
+            }
+            assert sub["filtered_counts"]["live"] == 2
     finally:
         amp.close()
 
 
 def test_subscription_resync_without_force_backfills_previously_filtered_alive(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     amp = FakeBigbangCatalogAmp()
     try:
@@ -430,33 +441,36 @@ def test_subscription_resync_without_force_backfills_previously_filtered_alive(
             rt = client.app.state.rt
             assert client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"}).status_code == 200
 
-            # 1) First sync under the old substring rule: ALIVE is wrongly skipped (and never added to synced_albums),
-            #    while DOME TOUR slips through.
-            monkeypatch.setattr("backend.apple.subscriptions.is_non_studio", _old_buggy_is_non_studio)
-            first = client.post(
+            # 1) Simulate a pre-upgrade subscription where ALIVE was skipped under the old substring bug
+            #    while MADE (2002) and DOME TOUR (2003) were already in synced_albums (synced_version=0).
+            client.post(
                 "/api/subscriptions",
-                json={"artist_id": "205367461", "name": "BIGBANG", "preferred_storefront": "US"},
+                json={"artist_id": "205367461", "name": "BIGBANG", "preferred_storefront": "US", "sync_now": False},
             )
-            assert first.status_code == 200, first.text
-            with rt.db.read() as conn:
-                synced_before = {r[0] for r in conn.execute("SELECT album_id FROM synced_albums WHERE artist_id = '205367461'").fetchall()}
-                pending_before = {
-                    r["title"]
-                    for r in conn.execute(
-                        "SELECT title FROM subscription_items WHERE artist_id = '205367461' AND state = 'pending'"
-                    ).fetchall()
-                }
-            assert synced_before == {"2002", "2003"}
-            assert "2001" not in synced_before
-            assert pending_before == {"LOSER", "BAE BAE", "FANTASTIC BABY"}
+            with rt.db.write() as conn:
+                conn.execute("UPDATE subscriptions SET catalog_version = 0 WHERE artist_id = '205367461'")
+                conn.execute(
+                    "INSERT INTO synced_albums (artist_id, album_id, synced_at, synced_version) VALUES "
+                    "('205367461', '2002', 100, 0), ('205367461', '2003', 100, 0)"
+                )
+                conn.execute(
+                    """
+                    INSERT INTO subscription_items (
+                        ref_id, artist_id, apple_song_id, isrc, title, artist, album, album_id,
+                        state, created_at, updated_at
+                    ) VALUES
+                        ('am:US:6011', '205367461', '6011', 'KRA401500001', 'LOSER', 'BIGBANG', 'MADE', '2002', 'pending', 100, 100),
+                        ('am:US:6012', '205367461', '6012', 'KRA401500002', 'BAE BAE', 'BIGBANG', 'MADE', '2002', 'pending', 100, 100),
+                        ('am:US:6021', '205367461', '6021', 'JPB011400001', 'FANTASTIC BABY', 'BIGBANG', 'BIGBANG JAPAN DOME TOUR 2013~2014', '2003', 'pending', 100, 100)
+                    """
+                )
 
-            # 2) Restore fixed filter and run normal sync (force=False): ALIVE is automatically backfilled without
-            #    re-fetching already-synced MADE, and DOME TOUR items are reconciled to skipped.
-            monkeypatch.undo()
+            # 2) Run normal sync (force=False): catalog_version=0 triggers backfill so ALIVE is fetched
+            #    without creating duplicates, and DOME TOUR is reconciled to skipped.
             amp.album_track_fetches.clear()
             res = rt.subs.sync_subscription("205367461", force=False)
             assert res["pending"] == 5
-            assert amp.album_track_fetches == ["2001"]
+            assert set(amp.album_track_fetches) == {"2001", "2002", "2003"}
 
             with rt.db.read() as conn:
                 rows = conn.execute(
@@ -473,7 +487,10 @@ def test_subscription_resync_without_force_backfills_previously_filtered_alive(
                 ("MADE", "LOSER"),
                 ("MADE", "BAE BAE"),
             }
-            assert by_state["skipped"] == {("BIGBANG JAPAN DOME TOUR 2013~2014", "FANTASTIC BABY")}
+            assert by_state["skipped"] == {
+                ("ALIVE", "BLUE -BIGBANG JAPAN DOME TOUR 2013~2014-"),
+                ("BIGBANG JAPAN DOME TOUR 2013~2014", "FANTASTIC BABY"),
+            }
     finally:
         amp.close()
 
