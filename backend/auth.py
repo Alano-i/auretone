@@ -518,41 +518,42 @@ class AuthService:
                 ),
             )
             if not new_active:
+                # Keep subsonic_credentials intact so re-enabling restores player access without re-issuing a password.
+                # Disabled accounts are blocked by is_active checks in login, authenticate_token, authenticate_subsonic,
+                # and matches_retired_subsonic_password.
                 clear_retired = True
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
-                conn.execute("DELETE FROM subsonic_credentials WHERE user_id = ?", (target_user_id,))
-            else:
-                if not new_can_web_login:
-                    # Revoke existing web sessions immediately without touching Subsonic credentials.
-                    conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
-                if validated_reset_pw is not None:
-                    conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
-                    sub_row = conn.execute(
-                        "SELECT subsonic_password, sync_web_password FROM subsonic_credentials WHERE user_id = ?",
-                        (target_user_id,),
-                    ).fetchone()
-                    if new_role == "member":
-                        if sub_row and sub_row["subsonic_password"] != validated_reset_pw:
-                            retired_secret = sub_row["subsonic_password"]
-                        active_secret = validated_reset_pw
-                        conn.execute(
-                            "INSERT INTO subsonic_credentials (user_id, subsonic_password, sync_web_password, created_at, updated_at) "
-                            "VALUES (?, ?, 1, ?, ?) ON CONFLICT(user_id) DO UPDATE SET "
-                            "subsonic_password = excluded.subsonic_password, sync_web_password = 1, updated_at = excluded.updated_at",
-                            (target_user_id, validated_reset_pw, now, now),
-                        )
-                    elif sub_row and sub_row["sync_web_password"]:
-                        if sub_row["subsonic_password"] != validated_reset_pw:
-                            retired_secret = sub_row["subsonic_password"]
-                        active_secret = validated_reset_pw
-                        conn.execute(
-                            "UPDATE subsonic_credentials SET subsonic_password = ?, updated_at = ? WHERE user_id = ?",
-                            (validated_reset_pw, now, target_user_id),
-                        )
-                    else:
-                        if sub_row:
-                            retired_secret = sub_row["subsonic_password"]
-                        conn.execute("DELETE FROM subsonic_credentials WHERE user_id = ?", (target_user_id,))
+            elif not new_can_web_login:
+                # Revoke existing web sessions immediately without touching Subsonic credentials.
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
+            if validated_reset_pw is not None:
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
+                sub_row = conn.execute(
+                    "SELECT subsonic_password, sync_web_password FROM subsonic_credentials WHERE user_id = ?",
+                    (target_user_id,),
+                ).fetchone()
+                if new_role == "member":
+                    if sub_row and sub_row["subsonic_password"] != validated_reset_pw:
+                        retired_secret = sub_row["subsonic_password"]
+                    active_secret = validated_reset_pw
+                    conn.execute(
+                        "INSERT INTO subsonic_credentials (user_id, subsonic_password, sync_web_password, created_at, updated_at) "
+                        "VALUES (?, ?, 1, ?, ?) ON CONFLICT(user_id) DO UPDATE SET "
+                        "subsonic_password = excluded.subsonic_password, sync_web_password = 1, updated_at = excluded.updated_at",
+                        (target_user_id, validated_reset_pw, now, now),
+                    )
+                elif sub_row and sub_row["sync_web_password"]:
+                    if sub_row["subsonic_password"] != validated_reset_pw:
+                        retired_secret = sub_row["subsonic_password"]
+                    active_secret = validated_reset_pw
+                    conn.execute(
+                        "UPDATE subsonic_credentials SET subsonic_password = ?, updated_at = ? WHERE user_id = ?",
+                        (validated_reset_pw, now, target_user_id),
+                    )
+                else:
+                    if sub_row:
+                        retired_secret = sub_row["subsonic_password"]
+                    conn.execute("DELETE FROM subsonic_credentials WHERE user_id = ?", (target_user_id,))
             updated = conn.execute(f"{_USER_WITH_SUBSONIC_SELECT} WHERE u.id = ?", (target_user_id,)).fetchone()
         if clear_retired:
             self.retired_subsonic.clear(target_user_id)
@@ -634,7 +635,13 @@ class AuthService:
 
     def has_subsonic_users(self) -> bool:
         with self.db.read() as conn:
-            return conn.execute("SELECT 1 FROM subsonic_credentials LIMIT 1").fetchone() is not None
+            return (
+                conn.execute(
+                    "SELECT 1 FROM subsonic_credentials c JOIN users u ON u.id = c.user_id "
+                    "WHERE u.is_active = 1 LIMIT 1"
+                ).fetchone()
+                is not None
+            )
 
     def reset_subsonic_credential(self, user_id: str) -> dict[str, Any]:
         return self._write_subsonic_credential(user_id, replace=True)

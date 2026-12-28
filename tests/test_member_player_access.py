@@ -424,6 +424,87 @@ def test_user_list_and_422_never_leak_passwords_and_disable_delete_block_both(tm
         assert _ping_fail_code(anon, "bob", bob_ded) == 40
 
 
+def test_disable_and_reenable_preserves_subsonic_credentials_and_handles_combined_reset(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    rt = app.state.rt
+    with _login(app, ADMIN) as admin, TestClient(app) as anon:
+        # 1) Synced player-only member: disable blocks both web and player; re-enable restores original password immediately.
+        m_sync = admin.post(
+            "/api/users",
+            json={"username": "sync_mem", "password": "sync-pass-1", "role": "member", "can_web_login": False},
+        ).json()["user"]
+        _ping_ok(anon, "sync_mem", "sync-pass-1")
+
+        assert admin.patch(f"/api/users/{m_sync['id']}", json={"is_active": False}).status_code == 200
+        assert _ping_fail_code(anon, "sync_mem", "sync-pass-1") == 40
+        assert anon.post("/api/auth/login", json={"username": "sync_mem", "password": "sync-pass-1"}).status_code == 403
+        assert not rt.auth.matches_retired_subsonic_password("sync_mem", password="sync-pass-1")
+
+        re_sync = admin.patch(f"/api/users/{m_sync['id']}", json={"is_active": True})
+        assert re_sync.status_code == 200
+        assert re_sync.json()["user"]["subsonic_status"] == "synced"
+        _ping_ok(anon, "sync_mem", "sync-pass-1")
+
+        # 2) Dedicated-password member: disable blocks both; re-enable restores the exact dedicated password & sync=0 flag.
+        m_ded = admin.post(
+            "/api/users",
+            json={"username": "ded_mem", "password": "ded-web-pass-1", "role": "member", "can_web_login": True},
+        ).json()["user"]
+        ded_secret = rt.auth.reset_subsonic_credential(m_ded["id"])["password"]
+        assert ded_secret and ded_secret != "ded-web-pass-1"
+        _ping_ok(anon, "ded_mem", ded_secret)
+
+        assert admin.patch(f"/api/users/{m_ded['id']}", json={"is_active": False}).status_code == 200
+        assert _ping_fail_code(anon, "ded_mem", ded_secret) == 40
+        assert anon.post("/api/auth/login", json={"username": "ded_mem", "password": "ded-web-pass-1"}).status_code == 403
+
+        re_ded = admin.patch(f"/api/users/{m_ded['id']}", json={"is_active": True})
+        assert re_ded.status_code == 200
+        assert re_ded.json()["user"]["subsonic_status"] == "dedicated"
+        _ping_ok(anon, "ded_mem", ded_secret)
+        assert _ping_fail_code(anon, "ded_mem", "ded-web-pass-1") == 40
+
+        # 3) Simultaneous is_active=False + reset_password: blocked while disabled; after re-enable ONLY new password works.
+        assert admin.patch(
+            f"/api/users/{m_sync['id']}",
+            json={"is_active": False, "reset_password": "sync-pass-2"},
+        ).status_code == 200
+        assert _ping_fail_code(anon, "sync_mem", "sync-pass-1") == 40
+        assert _ping_fail_code(anon, "sync_mem", "sync-pass-2") == 40
+
+        assert admin.patch(f"/api/users/{m_sync['id']}", json={"is_active": True}).status_code == 200
+        assert _ping_fail_code(anon, "sync_mem", "sync-pass-1") == 40
+        _ping_ok(anon, "sync_mem", "sync-pass-2")
+
+        # Same combined disable + reset for a member who previously had a dedicated password.
+        assert admin.patch(
+            f"/api/users/{m_ded['id']}",
+            json={"is_active": False, "reset_password": "ded-web-pass-2"},
+        ).status_code == 200
+        assert _ping_fail_code(anon, "ded_mem", ded_secret) == 40
+        assert _ping_fail_code(anon, "ded_mem", "ded-web-pass-2") == 40
+
+        re_ded2 = admin.patch(f"/api/users/{m_ded['id']}", json={"is_active": True})
+        assert re_ded2.status_code == 200
+        assert re_ded2.json()["user"]["subsonic_status"] == "synced"
+        assert _ping_fail_code(anon, "ded_mem", ded_secret) == 40
+        _ping_ok(anon, "ded_mem", "ded-web-pass-2")
+
+        # 4) Admin with dedicated password: disable+re-enable restores; disable+reset revokes dedicated without storing plaintext.
+        a2 = admin.post("/api/users", json={"username": "boss2", "password": "boss2-pass-1", "role": "admin"}).json()["user"]
+        a2_ded = rt.auth.get_or_create_subsonic_credential(a2["id"])["password"]
+        assert a2_ded
+        assert admin.patch(f"/api/users/{a2['id']}", json={"is_active": False}).status_code == 200
+        assert _ping_fail_code(anon, "boss2", a2_ded) == 40
+        assert admin.patch(f"/api/users/{a2['id']}", json={"is_active": True}).status_code == 200
+        _ping_ok(anon, "boss2", a2_ded)
+
+        assert admin.patch(f"/api/users/{a2['id']}", json={"is_active": False, "reset_password": "boss2-pass-2"}).status_code == 200
+        assert admin.patch(f"/api/users/{a2['id']}", json={"is_active": True}).status_code == 200
+        assert _ping_fail_code(anon, "boss2", a2_ded) == 40
+        assert _ping_fail_code(anon, "boss2", "boss2-pass-2") == 40
+
+
 def test_api_tokens_cannot_access_user_management_or_public_base_url_mutation(tmp_path: Path) -> None:
     app = _make_app(tmp_path)
     with _login(app, ADMIN) as admin, TestClient(app) as bot:
@@ -479,9 +560,26 @@ def test_public_base_url_validation_warnings_and_permissions(tmp_path: Path) -> 
                 assert ok_lan.status_code == 200, ok_lan.text
                 assert not ok_lan.json().get("warnings")
 
-            # Invalid URLs must be rejected (400) without overwriting the saved value.
+            # Trailing /rest segment (case-insensitive) is stripped once since players append /rest/ automatically.
+            for raw_rest, expected_rest in (
+                ("https://music.example.com/rest", "https://music.example.com"),
+                ("https://music.example.com/REST/", "https://music.example.com"),
+                ("https://music.example.com/music/rest/", "https://music.example.com/music"),
+                ("https://music.example.com/music/rest/rest", "https://music.example.com/music/rest"),
+                ("https://music.example.com/restore", "https://music.example.com/restore"),
+            ):
+                r_rest = admin.patch("/api/settings", json={"public_base_url": raw_rest})
+                assert r_rest.status_code == 200, f"{raw_rest}: {r_rest.text}"
+                assert r_rest.json()["settings"]["public_base_url"] == expected_rest
+
+            # Invalid URLs (including malformed IPv6 brackets) must be rejected with 400 (never 500)
+            # without overwriting the previously saved value.
             prev = admin.get("/api/settings").json()["settings"]["public_base_url"]
             bad_urls = [
+                "http://[",
+                "http://[abc]",
+                "http://[not-ipv6]:8780",
+                "https://[::1",
                 "ftp://music.example.com",
                 "music.example.com",
                 "javascript:alert(1)",
@@ -499,7 +597,8 @@ def test_public_base_url_validation_warnings_and_permissions(tmp_path: Path) -> 
             ]
             for bad in bad_urls:
                 resp = admin.patch("/api/settings", json={"public_base_url": bad})
-                assert resp.status_code == 400, f"Expected 400 for {bad!r}, got {resp.status_code}"
+                assert resp.status_code == 400, f"Expected 400 for {bad!r}, got {resp.status_code}: {resp.text}"
+                assert resp.json().get("detail")
             assert admin.get("/api/settings").json()["settings"]["public_base_url"] == prev
 
             # Clearing to empty string succeeds.

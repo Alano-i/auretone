@@ -288,25 +288,35 @@ def normalize_public_base_url(raw: str) -> tuple[str, bool]:
         raise HTTPException(status_code=400, detail="对外访问地址格式不正确")
     if "?" in cleaned or "#" in cleaned:
         raise HTTPException(status_code=400, detail="对外访问地址不能包含查询参数（?）或片段（#）")
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+        host = parsed.hostname
+    except ValueError:
+        raise HTTPException(status_code=400, detail="对外访问地址格式不正确")
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
         raise HTTPException(status_code=400, detail="对外访问地址必须以 http:// 或 https:// 开头")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise HTTPException(status_code=400, detail="对外访问地址不能包含用户名或密码")
-    try:
-        port = parsed.port
-    except ValueError:
-        raise HTTPException(status_code=400, detail="对外访问地址的端口号无效")
-    host = parsed.hostname
     if not host:
         raise HTTPException(status_code=400, detail="对外访问地址缺少有效的主机名或 IP")
+    if "[" in parsed.netloc or "]" in parsed.netloc:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="对外访问地址中的 IPv6 地址无效")
     if port is not None and not (1 <= port <= 65535):
         raise HTTPException(status_code=400, detail="对外访问地址的端口号无效")
-    # Preserve normalized host/port and optional path prefix, stripping trailing slashes.
+    # Preserve normalized host/port and optional path prefix, stripping trailing slashes
+    # and a single trailing /rest segment (players append /rest/ automatically).
     host_display = f"[{host}]" if ":" in host else host
     netloc = f"{host_display}:{port}" if port is not None else host_display
     path = (parsed.path or "").rstrip("/")
+    if path.lower() == "/rest":
+        path = ""
+    elif path.lower().endswith("/rest"):
+        path = path[:-5].rstrip("/")
     normalized = f"{scheme}://{netloc}{path}"
     warn_plain_http = scheme == "http" and not is_lan_host(host)
     return normalized, warn_plain_http

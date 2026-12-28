@@ -221,11 +221,11 @@ def test_sync_follows_self_change_and_admin_reset_and_keeps_unsynced_behavior(tm
         assert _subsonic_ping(anon, MEMBER[0], password="member-pass-v2").json()["subsonic-response"]["status"] == "failed"
         assert _subsonic_ping(anon, MEMBER[0], token_secret="member-pass-v3").json()["subsonic-response"]["status"] == "ok"
 
-        # 3) Disabling a synced user still clears subsonic_credentials.
+        # 3) Disabling a synced user blocks Subsonic immediately, while preserving the credential so re-enabling restores access.
         assert admin.patch(f"/api/users/{member_id}", json={"is_active": False}).status_code == 200
         assert _subsonic_ping(anon, MEMBER[0], password="member-pass-v3").json()["subsonic-response"]["status"] == "failed"
-        with app.state.rt.db.read() as conn:
-            assert conn.execute("SELECT 1 FROM subsonic_credentials WHERE user_id = ?", (member_id,)).fetchone() is None
+        assert admin.patch(f"/api/users/{member_id}", json={"is_active": True}).status_code == 200
+        assert _subsonic_ping(anon, MEMBER[0], password="member-pass-v3").json()["subsonic-response"]["status"] == "ok"
 
         # 4) Unsynced admin changes own web password -> old dedicated password is revoked as before.
         assert admin.patch("/api/auth/me", json={"current_password": ADMIN[1], "new_password": "admin-pass-v2"}).status_code == 200
