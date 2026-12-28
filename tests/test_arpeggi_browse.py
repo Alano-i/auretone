@@ -182,18 +182,50 @@ def test_search_finds_online_artists_albums_and_songs(env: Env, catalog: Catalog
 
 def test_search_does_not_repeat_what_the_library_has(env: Env, catalog: Catalog) -> None:  # noqa: F811
     result = env.call("search3", query="周杰伦")["searchResult3"]
-    assert [a["name"] for a in result["artist"]] == ["周杰伦"] and result["artist"][0]["id"].startswith("ar-")
-    assert [(a["name"], a["id"].startswith("al-")) for a in result["album"]] == [("七里香", True), ("叶惠美", True), ("范特西", False)]
+    # The local artist comes first; the online one leads to the albums that are not in the library.
+    local_artist = result["artist"][0]["id"]
+    assert local_artist.startswith("ar-")
+    assert [(a["id"], a["name"]) for a in result["artist"]] == [(local_artist, "周杰伦"), ("am-artist-us-502", "周杰伦 (Apple Music)")]
+    # 叶惠美 is complete in the library; of 七里香 it has one song of ten.
+    assert [(a["name"], a["id"][:3], a["songCount"]) for a in result["album"]] == [
+        ("七里香", "al-", 1), ("叶惠美", "al-", 2), ("七里香", "am-", 10), ("范特西", "am-", 10),
+    ]
 
     # Found under another spelling: the catalog hits lead to the local artist, album and song, each listed once.
+    # 周杰倫 is another entry of the same artist.
     catalog.hits["Jay Chou"] = catalog.hits["周杰伦"] | {"artists": [ARTISTS["502"], ARTISTS["503"]]}
     alias = _track("9105", "七里香", "周杰倫", "七里香", "702", "503")
     alias["attributes"]["isrc"] = "TWK970300503"  # 晴天 in the library
     catalog.hits["Jay Chou"]["songs"] = [alias]
     result = env.call("search3", query="Jay Chou")["searchResult3"]
-    assert [a["name"] for a in result["artist"]] == ["周杰伦"] and result["artist"][0]["id"].startswith("ar-")
-    assert [a["name"] for a in result["album"]] == ["叶惠美", "七里香", "范特西"]
+    assert ids(result["artist"]) == [local_artist, "am-artist-us-502"]
+    assert [(a["name"], a["id"][:3]) for a in result["album"]] == [("叶惠美", "al-"), ("七里香", "am-"), ("范特西", "am-")]
     assert ids(result["song"]) == [env.track_id("晴天")]
+
+
+def test_playing_one_song_does_not_hide_the_catalog(env: Env, catalog: Catalog) -> None:  # noqa: F811
+    env.raw("stream", id="am-song-9101")
+    result = env.call("search3", query="王力宏")["searchResult3"]
+    assert [a["name"] for a in result["artist"]] == ["王力宏", "王力宏 (Apple Music)"]
+    assert [(a["name"], a["id"][:3]) for a in result["album"]] == [("盖世英雄", "al-"), ("盖世英雄", "am-"), ("心跳", "am-")]
+    assert ids(result["song"]) == [env.track_id("Kiss Goodbye"), "am-song-9102"]
+    folders = env.call("search2", query="王力宏")["searchResult2"]
+    assert (ids(folders["artist"]), ids(folders["album"])) == (ids(result["artist"]), ids(result["album"]))
+
+    # Through the online entries the whole discography and the whole album remain within reach.
+    artist = env.call("getArtist", id=result["artist"][1]["id"])["artist"]
+    assert artist["name"] == "王力宏" and ids(artist["album"]) == ["am-album-us-602", "am-album-us-601"]
+    assert ids(env.call("getAlbum", id="am-album-us-601")["album"]["song"]) == [env.track_id("Kiss Goodbye"), "am-song-9102"]
+
+    # Browsing the library itself stays local.
+    calls = len(catalog.calls)
+    names = [a["name"] for index in env.call("getArtists")["artists"]["index"] for a in index["artist"]]
+    assert "王力宏" in names and not any("Apple Music" in n for n in names) and len(catalog.calls) == calls
+
+    # With its last song the album is complete and the online copy disappears.
+    env.raw("stream", id="am-song-9102")
+    albums = env.call("search3", query="王力宏")["searchResult3"]["album"]
+    assert [(a["name"], a["id"][:3]) for a in albums] == [("盖世英雄", "al-"), ("心跳", "am-")]
 
 
 def test_search_paging_and_full_sync(env: Env, catalog: Catalog) -> None:  # noqa: F811

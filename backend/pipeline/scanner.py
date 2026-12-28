@@ -129,6 +129,7 @@ class LibraryScanner:
             self._upsert_track_row(conn, info, now)
         info.pop("cover_bytes", None)
         info.pop("embedded_lyrics", None)
+        info.pop("assumed", None)
         return info
 
     def scan(self) -> dict[str, Any]:

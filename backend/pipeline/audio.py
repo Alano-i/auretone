@@ -238,6 +238,12 @@ def detect_image_mime(data: bytes | None, fallback: str = "image/jpeg") -> str:
     return fallback or "image/jpeg"
 
 
+def _mp4_total(audio: MP4, key: str) -> int:
+    """The "of N" part of an M4A track or disc number."""
+    pairs = audio.get(key)
+    return int(pairs[0][1] or 0) if pairs else 0
+
+
 def write_tags_and_cover(
     audio_path: Path,
     *,
@@ -246,13 +252,17 @@ def write_tags_and_cover(
     cover_mime: str = "image/jpeg",
     lyrics_lrc: str = "",
 ) -> None:
-    """Write FN-03/FN-05 compliant localized metadata, cover art, and synced lyrics into FLAC or M4A."""
+    """Write FN-03/FN-05 compliant localized metadata, cover art, and synced lyrics into FLAC or M4A.
+
+    Tags that ``meta`` lacks or leaves empty stay as they are in the file, so a partial ``meta`` fills in single tags.
+    """
     ext = audio_path.suffix.lower()
     effective_cover_mime = detect_image_mime(cover_bytes, cover_mime)
     title = clean_one_line(meta.get("title"), 300)
-    artists = _split_artists(meta.get("artists"), clean_one_line(meta.get("artist"), 200))
+    has_artist = "artists" in meta or "artist" in meta
+    artists = _split_artists(meta.get("artists"), clean_one_line(meta.get("artist"), 200)) if has_artist else []
     album = clean_one_line(meta.get("album"), 300)
-    album_artist = clean_one_line(meta.get("album_artist") or artists[0], 200)
+    album_artist = clean_one_line(meta.get("album_artist") or next(iter(artists), ""), 200)
     genre = clean_one_line(meta.get("genre"), 80)
     release_date = clean_one_line(meta.get("release_date"), 20)
     isrc = clean_one_line(meta.get("isrc"), 32)
@@ -265,7 +275,8 @@ def write_tags_and_cover(
         audio = FLAC(str(audio_path))
         if title:
             audio["title"] = [title]
-        audio["artist"] = artists  # FN-05: multi-value Vorbis Comment frames
+        if artists:
+            audio["artist"] = artists  # FN-05: multi-value Vorbis Comment frames
         if album:
             audio["album"] = [album]
         if album_artist:
@@ -308,7 +319,8 @@ def write_tags_and_cover(
         audio = MP4(str(audio_path))
         if title:
             audio["\xa9nam"] = [title]
-        audio["\xa9ART"] = ["; ".join(artists)]  # FN-05: "; " separator for M4A
+        if artists:
+            audio["\xa9ART"] = ["; ".join(artists)]  # FN-05: "; " separator for M4A
         if album:
             audio["\xa9alb"] = [album]
         if album_artist:
@@ -318,9 +330,9 @@ def write_tags_and_cover(
         if release_date:
             audio["\xa9day"] = [release_date]
         if track_no > 0:
-            audio["trkn"] = [(track_no, 0)]
+            audio["trkn"] = [(track_no, _mp4_total(audio, "trkn"))]
         if disc_no > 0:
-            audio["disk"] = [(disc_no, 0)]
+            audio["disk"] = [(disc_no, _mp4_total(audio, "disk"))]
         if lyrics_lrc:
             audio["\xa9lyr"] = [lyrics_lrc]
         if isrc:
@@ -416,7 +428,7 @@ def probe_audio_file(path: Path, music_root: Path) -> dict[str, Any]:
     genre = ""
     release_date = ""
     track_no = 0
-    disc_no = 1
+    disc_no = 0
     isrc = ""
     apple_song_id = ""
     source_storefront = ""
@@ -456,7 +468,7 @@ def probe_audio_file(path: Path, music_root: Path) -> dict[str, Any]:
         genre = _first_str(mf.get("genre"))
         release_date = _first_str(mf.get("date") or mf.get("year"))[:10]
         track_no = _parse_int_prefix(mf.get("tracknumber"))
-        disc_no = _parse_int_prefix(mf.get("discnumber")) or 1
+        disc_no = _parse_int_prefix(mf.get("discnumber"))
         isrc = _first_str(mf.get("isrc"))
         apple_song_id = _first_str(mf.get("apple_song_id"))
         source_storefront = _first_str(mf.get("source_storefront")).upper()
@@ -478,7 +490,7 @@ def probe_audio_file(path: Path, music_root: Path) -> dict[str, Any]:
             track_no = int(trkn[0][0] or 0)
         disk = tags.get("disk")
         if isinstance(disk, list) and disk and isinstance(disk[0], tuple):
-            disc_no = int(disk[0][0] or 1)
+            disc_no = int(disk[0][0] or 0)
         isrc = _first_str(tags.get("----:com.apple.iTunes:ISRC"))
         apple_song_id = _first_str(tags.get("----:com.auretone:APPLE_SONG_ID"))
         source_storefront = _first_str(tags.get("----:com.auretone:SOURCE_STOREFRONT")).upper()
@@ -497,9 +509,11 @@ def probe_audio_file(path: Path, music_root: Path) -> dict[str, Any]:
             genre = _first_str(easy.get("genre"))
             release_date = _first_str(easy.get("date"))[:10]
             track_no = _parse_int_prefix(easy.get("tracknumber"))
-            disc_no = _parse_int_prefix(easy.get("discnumber")) or 1
+            disc_no = _parse_int_prefix(easy.get("discnumber"))
 
     # Fallbacks from filename when tags are incomplete
+    assumed = {name for name, value in (("album", album), ("disc_no", disc_no)) if not value}
+    disc_no = disc_no or 1
     if not title:
         stem = path.stem
         if " - " in stem:
@@ -568,4 +582,5 @@ def probe_audio_file(path: Path, music_root: Path) -> dict[str, Any]:
         "embedded_lyrics": norm_lyrics,
         "has_lrc": has_lrc,
         "lrc_path": lrc_rel,
+        "assumed": assumed,  # which of album and disc_no are fallbacks rather than tags of the file
     }

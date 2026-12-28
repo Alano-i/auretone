@@ -768,3 +768,109 @@ def test_cover_download_retries_and_falls_back(tmp_path: Path) -> None:
         assert asked == ["/art/3000x3000bb.jpg", "/art/600x600bb.jpg"]  # a 404 is not retried
     finally:
         amp.close()
+
+
+def _catalog_song(sid: str, title: str, **kwargs) -> dict:
+    return {
+        "apple_song_id": sid, "title": title, "artist": "莫文蔚", "album": "爱", "isrc": f"ISRC{sid}", "genre": "国语流行",
+        "release_date": "2002-01-01", "track_no": 2, "disc_no": 1, "duration_ms": 200_000, "audio_traits": [], "has_lyrics": False,
+        "cover_url": "", **kwargs,
+    }
+
+
+def test_title_search_only_accepts_the_same_song(tmp_path: Path) -> None:
+    client = _library(tmp_path)
+    audit = client.app.state.rt.audit
+    local = {"title": "爱", "artist": "莫文蔚", "album_artist": "莫文蔚", "album": "爱", "isrc": "", "apple_song_id": "", "duration_ms": 200_000}
+
+    def match(*found: dict, **tags) -> str | None:
+        audit.amp.search_songs = lambda *_a, **_k: list(found)
+        song = audit._lookup_catalog_for_track({**local, **tags}, "US", "zh")
+        return song and song["apple_song_id"]
+
+    for title in ("简单爱", "爱情", "爱 爱 爱", "爱 (Live)", "爱 (粤语版)", "爱 (Remix)", "爱 (钢琴版)"):
+        assert match(_catalog_song("1", title)) is None, title
+    assert match(_catalog_song("1", "简单爱"), _catalog_song("2", "爱")) == "2"
+    assert match(_catalog_song("1", "爱"), title="简单爱") is None
+
+    # Guests and "theme song of …" notes are not part of the title, on either side.
+    for title in ("爱 (feat. 张洪量)", "爱（Feat. 张洪量）", "爱 feat. 张洪量", "爱 [with 张洪量]", "爱 (电影《爱》主题曲) [feat. 张洪量]"):
+        assert match(_catalog_song("1", title)) == match(_catalog_song("1", "爱"), title=title) == "1", title
+    assert match(_catalog_song("1", "爱 (feat. 张洪量)"), _catalog_song("2", "爱")) == "2"
+
+    # Same title, but clearly another recording. An unknown duration says nothing.
+    assert match(_catalog_song("1", "爱", duration_ms=210_000)) == "1"
+    assert match(_catalog_song("1", "爱", duration_ms=211_000)) is None
+    assert match(_catalog_song("1", "爱", duration_ms=189_000), _catalog_song("2", "爱", duration_ms=201_000)) == "2"
+    assert match(_catalog_song("1", "爱", duration_ms=0)) == match(_catalog_song("1", "爱"), duration_ms=0) == "1"
+
+
+def test_enrichment_never_writes_a_similar_songs_ids(tmp_path: Path) -> None:
+    path = tmp_path / "music" / "a.flac"
+    _make_plain_flac(path)
+    write_tags_and_cover(path, meta={"title": "爱", "artist": "莫文蔚", "album": "爱"})
+    client = _library(tmp_path)
+    tid = _scan(client)["爱"]["id"]
+    before = path.read_bytes()
+    client.app.state.rt.amp.search_songs = lambda *_a, **_k: [_catalog_song("1", "简单爱"), _catalog_song("2", "爱")]  # 200 s, not 0.25 s
+    res = client.post("/api/audit/enrich-metadata", json={"track_ids": [tid], "storefront": "US"}).json()
+    assert (res["updated"], res["unmatched_ids"], res["lyrics_upgrade_candidates"]) == (0, [tid], [])
+    assert path.read_bytes() == before
+
+
+def test_enrichment_only_adds_to_what_is_in_the_file(tmp_path: Path) -> None:
+    music = tmp_path / "music"
+    flac_path, m4a_path = music / "X" / "a.flac", music / "X" / "b.m4a"
+    _make_plain_flac(flac_path)
+    _make_alac_with_embedded_media(m4a_path, lyrics_text="", cover_bytes=b"")
+    for path, title in ((flac_path, "旧标题"), (m4a_path, "旧标题二")):
+        write_tags_and_cover(path, meta={"title": title, "artist": "旧艺人", "album": "旧专辑", "genre": "旧流派", "track_no": 9})
+    client = _library(tmp_path)
+    tracks = _scan(client)
+    ids = [tracks["旧标题"]["id"], tracks["旧标题二"]["id"]]
+
+    # Another program edits the files, and nobody scans the library.
+    flac = FLAC(str(flac_path))
+    flac.update({
+        "title": ["爱"], "artist": ["莫文蔚", "张洪量"], "albumartist": ["莫文蔚"], "album": ["爱"], "genre": ["Mandopop", "Ballad"],
+        "date": ["2002-01-15T00:00:00Z"], "tracknumber": ["2/11"], "discnumber": ["1/2"], "comment": ["mine"],
+    })
+    flac.save()
+    mp4 = MP4(str(m4a_path))
+    mp4.update({
+        "\xa9nam": ["爱"], "\xa9ART": ["莫文蔚"], "aART": ["莫文蔚"], "\xa9alb": ["爱"], "\xa9gen": ["Mandopop", "Ballad"],
+        "\xa9day": ["2002-01-15T00:00:00Z"], "trkn": [(0, 11)], "disk": [(1, 2)],
+    })
+    mp4.save()
+    flac_before, mp4_before = dict(FLAC(str(flac_path)).tags.as_dict()), dict(MP4(str(m4a_path)).tags)
+
+    asked: list[str] = []
+    song = _catalog_song("7", "爱", duration_ms=250)
+    client.app.state.rt.amp.search_songs = lambda query, *_a, **_k: asked.append(query) or [song]
+    res = client.post("/api/audit/enrich-metadata", json={"track_ids": ids, "storefront": "US"}).json()
+    assert (res["updated"], res["tags_filled"], res["errors"]) == (2, 2, [])
+    assert asked == ["爱 莫文蔚"] * 2  # the search goes by the tags in the file as well
+
+    assert FLAC(str(flac_path)).tags.as_dict() == {**flac_before, "isrc": ["ISRC7"], "apple_song_id": ["7"]}
+    after = dict(MP4(str(m4a_path)).tags)
+    assert after.pop("trkn") == [(2, 11)] and mp4_before.pop("trkn") == [(0, 11)]
+    assert {k: after[k] for k in mp4_before} == mp4_before
+    assert [bytes(after[k][0]) for k in sorted(after.keys() - mp4_before.keys())] == [b"ISRC7", b"7"]
+
+    # The library now shows what is in the files, and a second run finds nothing to add.
+    rows = client.get("/api/library/tracks").json()["items"]
+    assert {(r["title"], r["album"], r["track_no"], r["isrc"]) for r in rows} == {("爱", "爱", 2, "ISRC7")}
+    assert client.post("/api/audit/enrich-metadata", json={"track_ids": ids, "storefront": "US"}).json()["updated"] == 0
+
+
+def test_enrichment_fills_track_numbers_only_from_the_same_disc(tmp_path: Path) -> None:
+    for name, meta in (("disc2", {"disc_no": 2}), ("none", {})):
+        _make_plain_flac(tmp_path / "music" / f"{name}.flac")
+        write_tags_and_cover(tmp_path / "music" / f"{name}.flac", meta={"title": name, "artist": "莫文蔚", "album": "爱", **meta})
+    client = _library(tmp_path)
+    ids = [t["id"] for t in _scan(client).values()]
+    client.app.state.rt.amp.search_songs = lambda q, *_a, **_k: [_catalog_song("1", q.split()[0], duration_ms=0, track_no=5, disc_no=1)]
+    client.post("/api/audit/enrich-metadata", json={"track_ids": ids, "storefront": "US"})
+    disc2, none = (FLAC(str(tmp_path / "music" / f"{n}.flac")) for n in ("disc2", "none"))
+    assert "tracknumber" not in disc2 and disc2["discnumber"] == ["2"]
+    assert (none["tracknumber"], none["discnumber"]) == (["5"], ["1"])

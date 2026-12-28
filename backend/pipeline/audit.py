@@ -26,6 +26,7 @@ from backend.pipeline.filters import (
     is_remix,
     normalize_artist_token,
     normalize_title,
+    strip_title_credits,
 )
 from backend.pipeline.lyrics import resolve_music_file
 from backend.pipeline.scanner import LibraryScanner
@@ -35,6 +36,7 @@ from backend.workers.queue import JobQueueWorker
 logger = logging.getLogger(__name__)
 
 TAGGABLE_EXTENSIONS = (".flac", ".m4a", ".mp4")
+MATCH_DURATION_TOLERANCE_MS = 10_000
 ENRICH_BATCH = 50
 LYRICS_PROBE_BUDGET_SECS = 10.0
 
@@ -659,12 +661,12 @@ class LibraryAuditService:
 
     # ---- Module ④: In-place metadata, cover & embedded lyrics enrichment --
 
-    def _lookup_catalog_for_track(self, row: dict[str, Any], sf: str, lang: str) -> dict[str, Any] | None:
-        """The catalog song of a local track: by Apple ID, then ISRC, then title and artist."""
-        song_id = clean_one_line(row["apple_song_id"], 32)
-        isrc = clean_one_line(row["isrc"], 32).upper()
-        title, artist = normalize_title(row["title"]), str(row["album_artist"] or row["artist"])
-        album = normalize_title(row["album"])
+    def _lookup_catalog_for_track(self, tags: dict[str, Any], sf: str, lang: str) -> dict[str, Any] | None:
+        """The catalog song of a local track: by Apple ID, then ISRC, then title, artist and duration."""
+        song_id = clean_one_line(tags["apple_song_id"], 32)
+        isrc = clean_one_line(tags["isrc"], 32).upper()
+        title, artist = normalize_title(tags["title"]), str(tags["album_artist"] or tags["artist"])
+        album = normalize_title(tags["album"])
 
         def rank(cand: dict[str, Any]) -> tuple[bool, ...]:
             return (
@@ -682,15 +684,19 @@ class LibraryAuditService:
             editions = self.amp.lookup_songs_by_isrc(isrc, sf, lang)
             if editions:
                 return min(editions, key=rank)
-        hits = [
-            c
-            for c in self.amp.search_songs(f"{row['title']} {artist}", sf, lang, limit=8)
-            if title in normalize_title(c["title"])
-            and artist_matches(artist, c["artist"])
-            # A live, instrumental or remixed version is another recording, not a longer spelling of the title.
-            and is_non_studio(c["title"]) == is_non_studio(row["title"])
-            and is_remix(c["title"]) == is_remix(row["title"])
-        ]
+
+        # A wrong match would write a wrong ISRC and Apple ID, which later decide what counts as a duplicate or gets replaced.
+        def same_song(cand: dict[str, Any]) -> bool:
+            here, there = int(tags["duration_ms"] or 0), int(cand.get("duration_ms") or 0)
+            return (
+                strip_title_credits(cand["title"]) == strip_title_credits(title)
+                and artist_matches(artist, cand["artist"])
+                and (here <= 0 or there <= 0 or abs(here - there) <= MATCH_DURATION_TOLERANCE_MS)
+                and is_non_studio(cand["title"]) == is_non_studio(title)
+                and is_remix(cand["title"]) == is_remix(title)
+            )
+
+        hits = [c for c in self.amp.search_songs(f"{tags['title']} {artist}", sf, lang, limit=8) if same_song(c)]
         return min(hits, key=rank) if hits else None
 
     def _prepare_enrichment(self, row: dict[str, Any], sf: str, lang: str) -> dict[str, Any] | None:
@@ -705,9 +711,9 @@ class LibraryAuditService:
             sidecar_lyrics = normalize_lyrics_text(sidecar)
         has_lyrics = probed["has_embedded_lyrics"] or bool(sidecar_lyrics)
         song, cover, lookup_failed = None, (b"", ""), False
-        if _missing_fields({**row, "has_cover": probed["has_cover"], "has_embedded_lyrics": has_lyrics}):
+        if _missing_fields({**probed, "has_embedded_lyrics": has_lyrics}):
             try:
-                song = self._lookup_catalog_for_track(row, sf, lang)
+                song = self._lookup_catalog_for_track(probed, sf, lang)
             except Exception as exc:  # Apple unreachable: local work such as absorbing the .lrc still goes ahead
                 logger.warning("Catalog lookup for %s failed: %s", row["file_path"], exc)
                 lookup_failed = True
@@ -726,33 +732,28 @@ class LibraryAuditService:
         }
 
     @staticmethod
-    def _fill_missing_tags(row: dict[str, Any], song: dict[str, Any] | None) -> tuple[dict[str, Any], bool]:
-        """Return (complete tags for the file, whether the catalog song added any). Existing values are kept."""
-        try:
-            artists = json.loads(row["artists_json"]) or [row["artist"]]
-        except ValueError:
-            artists = [row["artist"]]
-        keys = ("title", "artist", "album", "genre", "release_date", "isrc", "apple_song_id", "source_storefront")
-        meta = {k: row[k] for k in keys}
-        meta |= {
-            "artists": artists,
-            "album_artist": row["album_artist"] or artists[0],
-            "track_no": int(row["track_no"] or 0),
-            "disc_no": int(row["disc_no"] or 1),
-        }
+    def _missing_tags(probed: dict[str, Any], song: dict[str, Any] | None) -> dict[str, Any]:
+        """The tags the file lacks and the catalog song has. What is in the file is never touched."""
         if not song:
-            return meta, False
-        before = dict(meta)
-        no_album = meta["album"] in ("", "Singles")
-        same_album = no_album or normalize_title(meta["album"]) == normalize_title(song["album"])
-        for key in ("genre", "release_date", "isrc", "apple_song_id"):
-            meta[key] = meta[key] or song[key]
+            return {}
+        tags = {k: song[k] for k in ("genre", "release_date", "isrc", "apple_song_id") if song[k] and not probed[k]}
+        # Without an album tag a file belongs to the album its folder is named after, unless it lies in the music root.
+        no_album = "album" in probed["assumed"] and probed["album"] == "Singles"
         if no_album and song["album"]:
-            meta["album"] = song["album"]
-        # The same recording has other track numbers on other albums.
-        if meta["track_no"] <= 0 and (same_album or row["apple_song_id"] == song["apple_song_id"]):
-            meta["track_no"], meta["disc_no"] = song["track_no"], song["disc_no"]
-        return meta, meta != before
+            tags["album"] = song["album"]
+        # The same recording has other track numbers on other albums and discs.
+        same_album = no_album or normalize_title(probed["album"]) == normalize_title(song["album"])
+        any_disc = "disc_no" in probed["assumed"]
+        if (
+            probed["track_no"] <= 0
+            and song["track_no"] > 0
+            and (same_album or probed["apple_song_id"] == song["apple_song_id"])
+            and (any_disc or probed["disc_no"] == song["disc_no"])
+        ):
+            tags["track_no"] = song["track_no"]
+            if any_disc:
+                tags["disc_no"] = song["disc_no"]
+        return tags
 
     def enrich_tracks_metadata(self, track_ids: list[str], *, storefront: str = "") -> dict[str, Any]:
         """Fill missing covers and tags and embed sidecar lyrics in place, without downloading the audio again."""
@@ -787,19 +788,19 @@ class LibraryAuditService:
                     errors.append({"track_id": tid, "reason": reason})
                     continue
                 song, probed = plan["song"], plan["probed"]
-                meta, tags_added = self._fill_missing_tags(row, song)
+                tags = self._missing_tags(probed, song)
                 cover_bytes, cover_mime = plan["cover"]
                 has_lyrics = probed["has_embedded_lyrics"]
-                if not (plan["sidecar_lyrics"] or cover_bytes or tags_added):
-                    if (probed["has_cover"], has_lyrics) != (bool(row["has_cover"]), row["has_embedded_lyrics"] == 1):
-                        self.scanner.index_single_file(plan["path"])  # the file is complete, only its row was outdated
+                if not (plan["sidecar_lyrics"] or cover_bytes or tags):
+                    if probed["mtime_ns"] != row["mtime_ns"] or has_lyrics != (row["has_embedded_lyrics"] == 1):
+                        self.scanner.index_single_file(plan["path"])  # nothing to add, only its row was outdated
                 elif plan["path"].suffix.lower() not in TAGGABLE_EXTENSIONS:
                     errors.append({"track_id": tid, "reason": f"暂不支持写入 {plan['path'].suffix} 标签，可改用洗版替换"})
                 else:
                     try:
                         write_tags_and_cover(
                             plan["path"],
-                            meta=meta,
+                            meta=tags,
                             cover_bytes=cover_bytes or None,  # without a new one, the existing cover stays untouched
                             cover_mime=cover_mime,
                             lyrics_lrc=plan["sidecar_lyrics"],
@@ -811,7 +812,7 @@ class LibraryAuditService:
                     updated += 1
                     covers_filled += bool(cover_bytes)
                     lyrics_embedded += bool(plan["sidecar_lyrics"])
-                    tags_filled += tags_added
+                    tags_filled += bool(tags)
                     has_lyrics = has_lyrics or bool(plan["sidecar_lyrics"])
 
                 if plan["lookup_failed"]:
@@ -821,7 +822,7 @@ class LibraryAuditService:
                 elif song is None:
                     unmatched.append(tid)
                 elif song["has_lyrics"]:
-                    upgrades.append({"track_id": tid, "title": row["title"], "artist": row["artist"], "candidate": song})
+                    upgrades.append({"track_id": tid, "title": probed["title"], "artist": probed["artist"], "candidate": song})
                 else:
                     no_lyrics.append(tid)
 

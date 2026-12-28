@@ -40,6 +40,12 @@ SOUNDTRACK_WORDS = (
     "motion picture",
 )
 OST_RE = re.compile(r"(?<![a-z])ost(?![a-z])")
+# Trailing notes that name a guest or where a song was used. Other notes, e.g. "(Live)" or "(粤语版)", mean another recording.
+TITLE_CREDIT_RE = re.compile(
+    r"\s*[(\[](?:(?:feat|ft|featuring)\b|with\s|from\s)[^()\[\]]*[)\]]$"
+    r"|\s+(?:feat\.|ft\.|featuring\s).+$"
+    r"|\s*[(\[][^()\[\]]*(?:主题曲|主題曲|片头曲|片頭曲|片尾曲|插曲|推广曲|推廣曲|宣传曲|宣傳曲)[)\]]$"
+)
 ARTIST_NORM_RE = re.compile(r"[\s·•・\-\u3000()（）\[\]【】'\"`]+")
 FILENAME_STRIP_RE = re.compile(r'[?*"<>|\x00-\x1f]+')
 FILENAME_SPACE_RE = re.compile(r'[\\/:]+')
@@ -67,6 +73,14 @@ def normalize_title(raw: object) -> str:
     text = unicodedata.normalize("NFKC", str(raw or ""))
     text = text.replace("（", "(").replace("）", ")").replace("【", "[").replace("】", "]")
     return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def strip_title_credits(raw: object) -> str:
+    """Normalized title without trailing credits such as "(feat. X)" or "(电影《…》主题曲)"."""
+    title = normalize_title(raw)
+    while (shorter := TITLE_CREDIT_RE.sub("", title)) and shorter != title:
+        title = shorter
+    return title
 
 
 def normalize_artist_token(raw: object) -> str:

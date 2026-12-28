@@ -95,6 +95,11 @@ class Album:
     duration_ms: int
     created_at: int
 
+    def covers(self, catalog_album: dict[str, Any]) -> bool:
+        """Whether this has every song of the catalog album. Playing one song on demand creates an album of one song;
+        then the rest must stay within reach through the catalog album."""
+        return self.song_count >= catalog_album["track_count"] > 0
+
 
 @dataclass(frozen=True)
 class Artist:
@@ -450,8 +455,7 @@ class SubsonicLibrary:
                 continue
             seen.add(key)
             local = snap.albums_by_name.get(key)
-            # Playing one song on demand creates a local album of one song; the rest must stay within reach.
-            albums.append(local if local and local.song_count >= album["track_count"] else album)
+            albums.append(local if local and local.covers(album) else album)
         return {**artist, "albums": albums}
 
     def catalog_album(self, id_: str) -> dict[str, Any]:
@@ -553,9 +557,10 @@ class SubsonicLibrary:
         )
 
     def search_online(self, query: str, *, artists: int, albums: int, songs: int) -> SearchHits:
-        """Catalog hits the local search did not list already; empty if Apple is unreachable.
+        """Catalog hits to list after the local ones; empty if Apple is unreachable.
 
-        A hit that is in the library after all (found by another script or spelling) comes back as its local object.
+        Songs and complete albums the library has are not repeated. If the local search missed them (other script or
+        spelling), they come back as local objects. Artists always lead to their whole catalog as well.
         """
         sf, lang = self.storefront(), self.rt.ondemand.metadata_lang()
         page = self._within_deadline(
@@ -579,15 +584,19 @@ class SubsonicLibrary:
     def _new_artists(self, query: str, found: list[dict[str, Any]], aliases: dict[str, str]) -> list[Artist | dict[str, Any]]:
         local = self.snapshot().artists
         listed = {a.id for a in self.search_artists(query)}
+        linked: set[str] = set()
         out: list[Artist | dict[str, Any]] = []
         for item in found:
             norms = (normalize_artist_token(item["name"]), aliases.get(item["artist_id"]))
             match = next((local[artist_id(n)] for n in norms if n and artist_id(n) in local), None)
             if match is None:
                 out.append(item)
-            elif match.id not in listed:
-                listed.add(match.id)
-                out.append(match)
+            elif match.id not in linked:
+                linked.add(match.id)
+                if match.id not in listed:
+                    out.append(match)
+                # The local artist only has what is in the library; this one, told apart by name, has everything.
+                out.append({**item, "name": f"{item['name']} (Apple Music)"})
         return out
 
     def _new_albums(self, query: str, found: list[dict[str, Any]], aliases: dict[str, str]) -> list[Album | dict[str, Any]]:
@@ -596,10 +605,11 @@ class SubsonicLibrary:
         out: list[Album | dict[str, Any]] = []
         for item in found:
             match = snap.find_album(aliases.get(item["artist_id"]) or item["artist"], item["name"])
-            key = match.id if match else (normalize_artist_token(item["artist"]), normalize_title(item["name"]))
+            local = match if match and match.covers(item) else None
+            key = local.id if local else (normalize_artist_token(item["artist"]), normalize_title(item["name"]))
             if key not in listed:
                 listed.add(key)
-                out.append(match or item)
+                out.append(local or item)
         return out
 
     def _new_songs(self, query: str, merged: list[dict[str, Any]]) -> list[dict[str, Any]]:
