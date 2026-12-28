@@ -344,9 +344,9 @@ class SubscriptionService:
                         """
                         INSERT INTO subscription_items (
                             ref_id, artist_id, apple_song_id, isrc, title, artist, album, album_id,
-                            release_date, is_single, duration_ms, track_no, disc_no,
+                            genre, release_date, is_single, duration_ms, track_no, disc_no,
                             audio_traits_json, cover_url, view_url, state, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             ref_id,
@@ -357,6 +357,7 @@ class SubscriptionService:
                             artist,
                             album_name,
                             cid,
+                            clean_one_line(tr.get("genre"), 80),
                             str(tr.get("release_date") or alb.get("release_date") or ""),
                             1 if alb.get("is_single") else 0,
                             int(tr.get("duration_ms") or 0),
@@ -415,6 +416,7 @@ class SubscriptionService:
                     "title": r["title"],
                     "artist": r["artist"],
                     "album": r["album"],
+                    "genre": r["genre"] or "",
                     "release_date": r["release_date"],
                     "is_single": bool(r["is_single"]),
                     "duration_ms": int(r["duration_ms"]),
@@ -471,6 +473,7 @@ class SubscriptionService:
                     "artists": [r["artist"]],
                     "album": r["album"],
                     "album_artist": r["sub_name"] or r["artist"],
+                    "genre": r["genre"] or "",
                     "release_date": r["release_date"],
                     "track_no": int(r["track_no"]),
                     "disc_no": int(r["disc_no"]),

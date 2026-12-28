@@ -17,7 +17,7 @@ from backend.apple.account_pool import AccountPool
 from backend.apple.amp_client import AmpCatalogClient
 from backend.config import AuretoneConfig
 from backend.db import Database
-from backend.pipeline.audio import probe_audio_file, write_tags_and_cover
+from backend.pipeline.audio import normalize_lyrics_text, prepare_cover_bytes, probe_audio_file, write_tags_and_cover
 from backend.pipeline.filters import (
     artist_matches,
     build_target_relpath,
@@ -196,11 +196,16 @@ class LibraryAuditService:
         groups.sort(key=lambda g: (g["reclaimable_bytes"], g["count"]), reverse=True)
         return groups
 
-    def health_report(self, *, limit: int = 200) -> dict[str, Any]:
+    def health_report(self, *, limit: int = 200, meta_filter: str = "") -> dict[str, Any]:
         tracks = self._load_all_tracks()
+        music_root = self.cfg.music_dir.resolve()
         non_apple: list[dict[str, Any]] = []
+        incomplete_items: list[dict[str, Any]] = []
         missing_cover = 0
         missing_lrc = 0
+        missing_embedded_lyrics = 0
+        missing_tags = 0
+        emb_backfill_ids: list[str] = []
         path_mismatches: list[dict[str, Any]] = []
         source_counts = {"apple_native": 0, "apple_like": 0, "rerouted_suspected": 0, "legacy_other": 0}
         hires_count = 0
@@ -217,6 +222,68 @@ class LibraryAuditService:
                 missing_cover += 1
             if not t["has_lrc"]:
                 missing_lrc += 1
+
+            has_emb_lyr = bool(t.get("has_embedded_lyrics"))
+            if not has_emb_lyr and t["has_lyrics"] and t["has_lrc"]:
+                # Legacy row created before has_embedded_lyrics column existed: probe once to confirm
+                fpath = (music_root / t["file_path"]).resolve()
+                if fpath.is_relative_to(music_root) and fpath.is_file():
+                    try:
+                        pr = probe_audio_file(fpath, music_root)
+                        if pr.get("has_embedded_lyrics"):
+                            has_emb_lyr = True
+                            emb_backfill_ids.append(t["id"])
+                    except Exception:
+                        pass
+
+            if not has_emb_lyr:
+                missing_embedded_lyrics += 1
+
+            missing_fields: list[str] = []
+            if not t["has_cover"]:
+                missing_fields.append("cover")
+            if not has_emb_lyr:
+                missing_fields.append("lyrics")
+            tag_gaps: list[str] = []
+            if not str(t.get("genre") or "").strip():
+                tag_gaps.append("genre")
+            if not str(t.get("release_date") or "").strip():
+                tag_gaps.append("release_date")
+            if int(t.get("track_no") or 0) <= 0:
+                tag_gaps.append("track_no")
+            if not str(t.get("isrc") or "").strip():
+                tag_gaps.append("isrc")
+            if tag_gaps:
+                missing_tags += 1
+                missing_fields.extend(tag_gaps)
+
+            if missing_fields:
+                incomplete_items.append(
+                    {
+                        "id": t["id"],
+                        "title": t["title"],
+                        "artist": t["artist"],
+                        "album": t["album"],
+                        "album_artist": t["album_artist"],
+                        "isrc": t["isrc"],
+                        "apple_song_id": t.get("apple_song_id") or "",
+                        "genre": t["genre"],
+                        "release_date": t["release_date"],
+                        "track_no": int(t["track_no"] or 0),
+                        "quality_tier": t["quality_tier"],
+                        "codec": t["codec"],
+                        "bit_depth": int(t["bit_depth"] or 0),
+                        "sample_rate": int(t["sample_rate"] or 0),
+                        "file_size": int(t["file_size"] or 0),
+                        "file_path": t["file_path"],
+                        "cover_url": t["cover_url"],
+                        "has_cover": bool(t["has_cover"]),
+                        "has_embedded_lyrics": has_emb_lyr,
+                        "has_lrc": bool(t["has_lrc"]),
+                        "sidecar_lrc_available": (not has_emb_lyr) and bool(t["has_lrc"]),
+                        "missing_fields": missing_fields,
+                    }
+                )
 
             if sk in ("rerouted_suspected", "legacy_other"):
                 non_apple.append(
@@ -286,9 +353,35 @@ class LibraryAuditService:
                     }
                 )
 
+        if emb_backfill_ids:
+            with self.db.write() as conn:
+                for bid in emb_backfill_ids:
+                    conn.execute("UPDATE tracks SET has_embedded_lyrics = 1 WHERE id = ?", (bid,))
+
         # Prioritize rerouted_suspected first so user sees easy Hi-Res upgrade wins at the top
         non_apple.sort(key=lambda x: (0 if x["source_kind"] == "rerouted_suspected" else 1, x["album_artist"], x["album"], x["title"]))
+        incomplete_items.sort(
+            key=lambda x: (
+                0 if "cover" in x["missing_fields"] else 1,
+                0 if "lyrics" in x["missing_fields"] else 1,
+                -len(x["missing_fields"]),
+                x["album_artist"],
+                x["album"],
+                x["track_no"],
+                x["title"],
+            )
+        )
         dup_groups = self._build_duplicate_groups(tracks)
+
+        mflt = (meta_filter or "").strip().lower()
+        if mflt == "cover":
+            filtered_incomplete = [it for it in incomplete_items if "cover" in it["missing_fields"]]
+        elif mflt == "lyrics":
+            filtered_incomplete = [it for it in incomplete_items if "lyrics" in it["missing_fields"]]
+        elif mflt == "tags":
+            filtered_incomplete = [it for it in incomplete_items if any(k not in ("cover", "lyrics") for k in it["missing_fields"])]
+        else:
+            filtered_incomplete = incomplete_items
 
         return {
             "summary": {
@@ -301,12 +394,16 @@ class LibraryAuditService:
                 "duplicate_extra_tracks": sum(g["count"] - 1 for g in dup_groups),
                 "duplicate_reclaimable_bytes": sum(g["reclaimable_bytes"] for g in dup_groups),
                 "path_mismatch_count": len(path_mismatches),
+                "missing_metadata_count": len(incomplete_items),
                 "missing_cover_count": missing_cover,
+                "missing_lyrics_count": missing_embedded_lyrics,
+                "missing_tags_count": missing_tags,
                 "missing_lrc_count": missing_lrc,
             },
             "non_apple_items": non_apple[:limit],
             "duplicate_groups": dup_groups[:100],
             "path_mismatches": path_mismatches[:limit],
+            "incomplete_items": filtered_incomplete[:limit],
         }
 
     # ---- Module ①: Match against Apple Music & enqueue in-place upgrade ---
@@ -402,7 +499,7 @@ class LibraryAuditService:
         removed_ids: list[str] = []
         for r in rows:
             fpath = (music_root / r["file_path"]).resolve()
-            if not str(fpath).startswith(str(music_root)):
+            if not fpath.is_relative_to(music_root):
                 continue
             if fpath.is_file():
                 sz = fpath.stat().st_size
@@ -443,7 +540,7 @@ class LibraryAuditService:
 
         music_root = self.cfg.music_dir.resolve()
         cur_path = (music_root / row["file_path"]).resolve()
-        if not str(cur_path).startswith(str(music_root)) or not cur_path.is_file():
+        if not cur_path.is_relative_to(music_root) or not cur_path.is_file():
             raise AuditError("file_missing", "磁盘上找不到对应的音频文件", 404)
 
         probed = probe_audio_file(cur_path, music_root)
@@ -504,12 +601,12 @@ class LibraryAuditService:
                 if old_lrc.is_file():
                     shutil.move(str(old_lrc), str(dst_path.with_suffix(".lrc")))
                 prune_empty_parents(old_parent, music_root)
-                with self.db.write() as conn:
-                    conn.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
                 final_path = dst_path
                 moved = True
 
         indexed = self.scanner.index_single_file(final_path)
+        if moved and indexed["id"] != track_id:
+            self.db.replace_track_preserve_userdata(track_id, indexed["id"])
         return {"track": indexed, "moved": moved}
 
     def batch_normalize_paths(self, track_ids: list[str]) -> dict[str, Any]:
@@ -540,4 +637,204 @@ class LibraryAuditService:
             "unchanged": unchanged,
             "conflicts": conflicts,
             "errors": errors,
+        }
+
+    # ---- Module ④: In-place metadata, cover & embedded lyrics enrichment --
+
+    def _lookup_catalog_for_track(self, row: dict[str, Any], sf: str, lang: str) -> dict[str, Any] | None:
+        song_id = clean_one_line(row.get("apple_song_id"), 32)
+        isrc = clean_one_line(row.get("isrc"), 32).upper()
+        title = str(row.get("title") or "")
+        artist = str(row.get("album_artist") or row.get("artist") or "")
+        try:
+            if song_id:
+                found = self.amp.lookup_song(song_id, sf, lang)
+                if found:
+                    return found
+            if isrc:
+                cands = self.amp.lookup_songs_by_isrc(isrc, sf, lang)
+                if cands:
+                    cands.sort(
+                        key=lambda c: (
+                            0 if c.get("has_lyrics") else 1,
+                            0 if "hi-res-lossless" in (c.get("audio_traits") or []) else 1,
+                        )
+                    )
+                    return cands[0]
+            if title:
+                cands = self.amp.search_songs(f"{title} {artist}".strip(), sf, lang, limit=8)
+                tnorm = normalize_title(title)
+                for c in cands:
+                    if normalize_title(c.get("title")) == tnorm and artist_matches(artist, str(c.get("artist") or "")):
+                        return c
+                for c in cands:
+                    if tnorm in normalize_title(c.get("title")) and artist_matches(artist, str(c.get("artist") or "")):
+                        return c
+        except Exception:
+            return None
+        return None
+
+    def enrich_tracks_metadata(self, track_ids: list[str], *, storefront: str = "") -> dict[str, Any]:
+        """Fill missing covers, tags, and absorb sidecar .lrc into embedded tags in-place without re-downloading audio."""
+        clean_ids = list(dict.fromkeys(str(tid).strip() for tid in track_ids if str(tid).strip()))[:50]
+        if not clean_ids:
+            raise AuditError("empty_selection", "请选择需要补齐元数据的曲目")
+
+        sf = (storefront or self.pool.default_storefront()).upper()
+        lang = str(self.queue.current_settings().get("metadata_lang") or self.cfg.default_metadata_lang)
+        music_root = self.cfg.music_dir.resolve()
+
+        with self.db.read() as conn:
+            placeholders = ",".join("?" for _ in clean_ids)
+            rows = [dict(r) for r in conn.execute(f"SELECT * FROM tracks WHERE id IN ({placeholders})", clean_ids).fetchall()]
+        if not rows:
+            return {
+                "updated": 0,
+                "covers_filled": 0,
+                "lyrics_embedded_from_lrc": 0,
+                "tags_filled": 0,
+                "apple_no_lyrics_ids": [],
+                "lyrics_upgrade_candidates": [],
+                "unmatched_ids": [],
+            }
+
+        def _maybe_lookup(row: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+            needs_net = (
+                not row.get("has_cover")
+                or not str(row.get("genre") or "").strip()
+                or not str(row.get("release_date") or "").strip()
+                or int(row.get("track_no") or 0) <= 0
+                or not str(row.get("isrc") or "").strip()
+                or (not row.get("has_embedded_lyrics") and not row.get("has_lrc"))
+            )
+            if not needs_net:
+                return row["id"], None
+            return row["id"], self._lookup_catalog_for_track(row, sf, lang)
+
+        with ThreadPoolExecutor(max_workers=min(6, len(rows))) as pool:
+            cand_map = dict(pool.map(_maybe_lookup, rows))
+
+        updated = 0
+        covers_filled = 0
+        lyrics_embedded = 0
+        tags_filled = 0
+        apple_no_lyrics_ids: list[str] = []
+        lyrics_upgrade_candidates: list[dict[str, Any]] = []
+        unmatched_ids: list[str] = []
+
+        for row in rows:
+            tid = row["id"]
+            cur_path = (music_root / row["file_path"]).resolve()
+            if not cur_path.is_relative_to(music_root) or not cur_path.is_file():
+                continue
+
+            probed = probe_audio_file(cur_path, music_root)
+            cand = cand_map.get(tid)
+            changed = False
+
+            # 1) Absorb sidecar .lrc into embedded lyrics if embedded lyrics are missing
+            final_lyrics = str(probed.get("embedded_lyrics") or "")
+            if not final_lyrics.strip():
+                sidecar = cur_path.with_suffix(".lrc")
+                if sidecar.is_file() and sidecar.stat().st_size > 0:
+                    absorbed = normalize_lyrics_text(sidecar.read_text(encoding="utf-8", errors="replace"))
+                    if absorbed:
+                        final_lyrics = absorbed
+                        lyrics_embedded += 1
+                        changed = True
+
+            # 2) Fill missing cover art from Apple CDN
+            final_cover: bytes | None = probed.get("cover_bytes") or None
+            final_mime = "image/jpeg"
+            if not final_cover and cand and cand.get("cover_url"):
+                raw_cov = self.amp.fetch_cover(str(cand["cover_url"]))
+                if raw_cov:
+                    try:
+                        prep_bytes, prep_mime = prepare_cover_bytes(raw_cov)
+                        if prep_bytes:
+                            final_cover = prep_bytes
+                            final_mime = prep_mime
+                            covers_filled += 1
+                            changed = True
+                    except Exception:
+                        pass
+
+            # 3) Fill missing tag fields without clobbering existing non-empty values
+            try:
+                existing_artists = json.loads(row.get("artists_json") or "[]")
+                if not isinstance(existing_artists, list) or not existing_artists:
+                    existing_artists = [row["artist"]]
+            except Exception:
+                existing_artists = [row["artist"]]
+
+            meta: dict[str, Any] = {
+                "title": row["title"],
+                "artist": row["artist"],
+                "artists": existing_artists,
+                "album": row["album"],
+                "album_artist": row["album_artist"] or existing_artists[0],
+                "genre": row["genre"],
+                "release_date": row["release_date"],
+                "track_no": int(row["track_no"] or 0),
+                "disc_no": int(row["disc_no"] or 1),
+                "isrc": row["isrc"],
+                "apple_song_id": row.get("apple_song_id") or "",
+                "source_storefront": row.get("source_storefront") or "",
+            }
+            tag_changed = False
+            if cand:
+                for k in ("genre", "release_date", "isrc", "apple_song_id"):
+                    if not clean_one_line(meta.get(k), 120) and cand.get(k):
+                        meta[k] = cand[k]
+                        tag_changed = True
+                if (not meta["album"] or meta["album"] == "Singles") and cand.get("album"):
+                    meta["album"] = cand["album"]
+                    tag_changed = True
+                if int(meta["track_no"] or 0) <= 0 and int(cand.get("track_no") or 0) > 0:
+                    meta["track_no"] = int(cand["track_no"])
+                    tag_changed = True
+                if int(meta["disc_no"] or 0) <= 0 and int(cand.get("disc_no") or 0) > 0:
+                    meta["disc_no"] = int(cand["disc_no"])
+                    tag_changed = True
+            if tag_changed:
+                tags_filled += 1
+                changed = True
+
+            if changed:
+                write_tags_and_cover(
+                    cur_path,
+                    meta=meta,
+                    cover_bytes=final_cover,
+                    cover_mime=final_mime,
+                    lyrics_lrc=final_lyrics,
+                )
+                self.scanner.index_single_file(cur_path)
+                updated += 1
+            elif probed.get("has_embedded_lyrics") and not row.get("has_embedded_lyrics"):
+                self.scanner.index_single_file(cur_path)
+
+            # 4) Diagnose remaining missing embedded lyrics
+            if not final_lyrics.strip():
+                if cand is None:
+                    unmatched_ids.append(tid)
+                elif cand.get("has_lyrics"):
+                    lyrics_upgrade_candidates.append(
+                        {
+                            "track_id": tid,
+                            "title": row["title"],
+                            "artist": row["artist"],
+                            "candidate": cand,
+                        }
+                    )
+                else:
+                    apple_no_lyrics_ids.append(tid)
+
+        return {
+            "updated": updated,
+            "covers_filled": covers_filled,
+            "lyrics_embedded_from_lrc": lyrics_embedded,
+            "tags_filled": tags_filled,
+            "apple_no_lyrics_ids": apple_no_lyrics_ids,
+            "lyrics_upgrade_candidates": lyrics_upgrade_candidates,
+            "unmatched_ids": unmatched_ids,
         }

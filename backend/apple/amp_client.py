@@ -671,13 +671,54 @@ class AmpCatalogClient:
 
         return self._cached(("isrc", code, cc, lang), 600.0, _load)
 
+    def _is_allowed_cover_url(self, url: str) -> bool:
+        try:
+            parsed = urllib.parse.urlsplit(url)
+        except Exception:
+            return False
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        if not host or parsed.username or parsed.password:
+            return False
+        if scheme == "https" and (
+            host == "mzstatic.com"
+            or host.endswith(".mzstatic.com")
+            or host == "apple.com"
+            or host.endswith(".apple.com")
+        ):
+            return True
+        # Allow local mock/custom amp_api_base or amp_web_base origins configured by the server admin
+        for base in (self.cfg.amp_api_base, self.cfg.amp_web_base):
+            bp = urllib.parse.urlsplit(base)
+            if scheme == (bp.scheme or "").lower() and host == (bp.hostname or "").lower() and parsed.port == bp.port:
+                return True
+        return False
+
     def fetch_cover(self, url: str) -> bytes:
         clean = (url or "").strip()
-        if not re.match(r"^https?://", clean, re.IGNORECASE):
+        if not self._is_allowed_cover_url(clean):
             return b""
-        req = urllib.request.Request(clean, headers={"User-Agent": USER_AGENT, "Accept": "image/*"})
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            raw = resp.read(MAX_COVER_BYTES + 1)
-        if len(raw) > MAX_COVER_BYTES:
-            return b""
-        return raw
+        fallback_600 = re.sub(r"/\d{3,4}x\d{3,4}(bb|[a-z]*)\.", r"/600x600\1.", clean)
+        plan: list[tuple[str, float]] = [(clean, 0.0), (clean, 0.35)]
+        if fallback_600 != clean:
+            plan.append((fallback_600, 0.5))
+        skip_exact: set[str] = set()
+        for target, delay in plan:
+            if target in skip_exact:
+                continue
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                req = urllib.request.Request(target, headers={"User-Agent": USER_AGENT, "Accept": "image/*"})
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    raw = resp.read(MAX_COVER_BYTES + 1)
+                if 0 < len(raw) <= MAX_COVER_BYTES:
+                    return raw
+                skip_exact.add(target)
+            except urllib.error.HTTPError as exc:
+                if exc.code in (400, 401, 403, 404, 410):
+                    skip_exact.add(target)
+                continue
+            except Exception:
+                continue
+        return b""

@@ -31,9 +31,14 @@ MAX_EMBEDDED_COVER_BYTES = 1_800_000  # Keep safely under FN-02 2 MiB ceiling
 
 
 def _parse_ttml_time(raw: str) -> float | None:
-    text = (raw or "").strip()
+    text = (raw or "").strip().lower()
     if not text:
         return None
+    if text.endswith("ms"):
+        try:
+            return float(text[:-2]) / 1000.0
+        except ValueError:
+            return None
     if text.endswith("s"):
         try:
             return float(text[:-1])
@@ -41,6 +46,8 @@ def _parse_ttml_time(raw: str) -> float | None:
             return None
     parts = text.split(":")
     try:
+        if len(parts) == 4:
+            return int(parts[0]) * 3600.0 + int(parts[1]) * 60.0 + float(parts[2]) + (float(parts[3]) / 30.0)
         if len(parts) == 3:
             return int(parts[0]) * 3600.0 + int(parts[1]) * 60.0 + float(parts[2])
         if len(parts) == 2:
@@ -58,7 +65,7 @@ def _fmt_lrc_ts(secs: float) -> str:
 
 
 def ttml_to_lrc(ttml_xml: str) -> str:
-    """Convert Apple Music TTML timed lyrics XML into standard `[mm:ss.xx] line` LRC."""
+    """Convert Apple Music TTML lyrics XML into standard `[mm:ss.xx] line` LRC (or plain lyrics when untimed)."""
     text = (ttml_xml or "").strip()
     if not text:
         return ""
@@ -67,6 +74,7 @@ def ttml_to_lrc(ttml_xml: str) -> str:
     except ET.ParseError:
         return ""
     lines: list[tuple[float, str]] = []
+    plain_lines: list[str] = []
     for elem in root.iter():
         tag = elem.tag.rsplit("}", 1)[-1].lower()
         if tag != "p":
@@ -79,10 +87,28 @@ def ttml_to_lrc(ttml_xml: str) -> str:
             continue
         if ts is not None:
             lines.append((ts, content))
-    if not lines:
+        else:
+            plain_lines.append(content)
+    if lines:
+        lines.sort(key=lambda item: item[0])
+        return "\n".join(f"{_fmt_lrc_ts(ts)}{line}" for ts, line in lines) + "\n"
+    if plain_lines:
+        return "\n".join(plain_lines) + "\n"
+    return ""
+
+
+def normalize_lyrics_text(raw: str) -> str:
+    """Normalize raw lyrics string (converting embedded TTML XML to LRC/plain text when needed)."""
+    text = (raw or "").strip()
+    if not text:
         return ""
-    lines.sort(key=lambda item: item[0])
-    return "\n".join(f"{_fmt_lrc_ts(ts)}{line}" for ts, line in lines) + "\n"
+    if text.startswith("<") and "<tt" in text[:300].lower():
+        converted = ttml_to_lrc(text)
+        if converted:
+            return converted
+    cleaned_lines = [line.rstrip() for line in text.splitlines()]
+    joined = "\n".join(cleaned_lines).strip()
+    return (joined + "\n") if joined else ""
 
 
 # ---------------------------------------------------------------------------
@@ -149,7 +175,7 @@ def transcode_or_remux(
             "-compression_level",
             "2",
             "-map_metadata",
-            "0",
+            "-1",
             str(dst),
         ]
     else:
@@ -169,7 +195,7 @@ def transcode_or_remux(
             "-c:a",
             "copy",
             "-map_metadata",
-            "0",
+            "-1",
         ]
         if ext in (".m4a", ".mp4"):
             cmd.extend(["-movflags", "+faststart"])
@@ -190,15 +216,26 @@ def _split_artists(raw_artists: Any, fallback_artist: str) -> list[str]:
     out: list[str] = []
     if isinstance(raw_artists, list):
         for item in raw_artists:
-            name = clean_one_line(item.get("name") if isinstance(item, dict) else item, 200)
-            if name and name not in out:
-                out.append(name)
+            raw_text = clean_one_line(item.get("name") if isinstance(item, dict) else item, 200)
+            for part in re.split(r"\s*[;；]\s*", raw_text):
+                name = clean_one_line(part, 200)
+                if name and name not in out:
+                    out.append(name)
     if not out and fallback_artist:
-        for part in re.split(r"\s*;\s*", fallback_artist):
+        for part in re.split(r"\s*[;；]\s*", fallback_artist):
             name = clean_one_line(part, 200)
             if name and name not in out:
                 out.append(name)
     return out or ["未知艺人"]
+
+
+def detect_image_mime(data: bytes | None, fallback: str = "image/jpeg") -> str:
+    if data:
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            return "image/png"
+        if data[:3] == b"\xff\xd8\xff":
+            return "image/jpeg"
+    return fallback or "image/jpeg"
 
 
 def write_tags_and_cover(
@@ -211,6 +248,7 @@ def write_tags_and_cover(
 ) -> None:
     """Write FN-03/FN-05 compliant localized metadata, cover art, and synced lyrics into FLAC or M4A."""
     ext = audio_path.suffix.lower()
+    effective_cover_mime = detect_image_mime(cover_bytes, cover_mime)
     title = clean_one_line(meta.get("title"), 300)
     artists = _split_artists(meta.get("artists"), clean_one_line(meta.get("artist"), 200))
     album = clean_one_line(meta.get("album"), 300)
@@ -254,7 +292,7 @@ def write_tags_and_cover(
             audio.clear_pictures()
             pic = Picture()
             pic.type = 3  # Front cover
-            pic.mime = cover_mime or "image/jpeg"
+            pic.mime = effective_cover_mime
             pic.desc = "Front Cover"
             pic.data = cover_bytes
             try:
@@ -292,7 +330,7 @@ def write_tags_and_cover(
         if source_storefront:
             audio["----:com.auretone:SOURCE_STOREFRONT"] = [source_storefront.encode("utf-8")]
         if cover_bytes:
-            fmt = MP4Cover.FORMAT_PNG if cover_mime == "image/png" else MP4Cover.FORMAT_JPEG
+            fmt = MP4Cover.FORMAT_PNG if effective_cover_mime == "image/png" else MP4Cover.FORMAT_JPEG
             audio["covr"] = [MP4Cover(cover_bytes, imageformat=fmt)]
         audio.save()
         return
@@ -489,6 +527,9 @@ def probe_audio_file(path: Path, music_root: Path) -> dict[str, Any]:
     has_lrc = sidecar_lrc.is_file() and sidecar_lrc.stat().st_size > 0
     lrc_rel = str(sidecar_lrc.resolve().relative_to(music_root.resolve())) if has_lrc else ""
 
+    norm_lyrics = normalize_lyrics_text(lyrics)
+    has_embedded_lyrics = bool(norm_lyrics.strip())
+
     cover_hash = hashlib.sha256(cover_bytes).hexdigest()[:24] if cover_bytes else ""
     track_id = "trk_" + hashlib.sha256(rel_path.encode("utf-8")).hexdigest()[:20]
 
@@ -522,8 +563,9 @@ def probe_audio_file(path: Path, music_root: Path) -> dict[str, Any]:
         "has_cover": bool(cover_bytes),
         "cover_hash": cover_hash,
         "cover_bytes": cover_bytes,
-        "has_lyrics": bool(lyrics.strip()) or has_lrc,
-        "embedded_lyrics": lyrics,
+        "has_lyrics": has_embedded_lyrics or has_lrc,
+        "has_embedded_lyrics": has_embedded_lyrics,
+        "embedded_lyrics": norm_lyrics,
         "has_lrc": has_lrc,
         "lrc_path": lrc_rel,
     }

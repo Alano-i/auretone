@@ -1132,20 +1132,29 @@ async function renderSubscriptions(root) {
 // ---------------------------------------------------------------------------
 
 async function renderAudit(root) {
-  let activeTab = "upgrade"; // upgrade | duplicates | paths
-  let report = await apiFetch("/api/audit/report?limit=250");
+  let activeTab = "upgrade"; // upgrade | duplicates | paths | metadata
+  let metaFilter = "all"; // all | cover | lyrics | tags
+  const fetchAuditReport = () => {
+    const flt = metaFilter === "all" ? "" : metaFilter;
+    return apiFetch(`/api/audit/report?limit=250&meta_filter=${encodeURIComponent(flt)}`);
+  };
+  let report = await fetchAuditReport();
   let matchMap = new Map();
+  let appleNoLyricsIds = new Set();
+  let lyricsUpgradeMap = new Map();
 
   const draw = () => {
     const sm = report.summary;
     const sc = sm.source_counts || {};
     const appleCnt = (sc.apple_native || 0) + (sc.apple_like || 0);
+    const missLyrics = sm.missing_lyrics_count ?? sm.missing_lrc_count ?? 0;
+    const missMeta = sm.missing_metadata_count ?? 0;
 
     root.innerHTML = `
       <div class="page-head">
         <div>
           <h1 class="page-title">曲库体检中心</h1>
-          <p class="page-sub">老库 Apple 原版洗版 · 同曲去重留高配 · 路径归正与轻改标（所有旧文件均安全移入 /data/trash，绝不硬删）</p>
+          <p class="page-sub">老库 Apple 原版洗版 · 同曲去重留高配 · 路径归正 · 缺失封面/内嵌歌词/标签统计与回填（旧文件均安全移入 /data/trash）</p>
         </div>
         <button class="btn btn-sm" id="auditRefreshBtn" type="button">重新体检</button>
       </div>
@@ -1154,20 +1163,22 @@ async function renderAudit(root) {
         <div class="stat-card"><div class="stat-label">Apple 规范来源</div><div class="stat-value">${appleCnt}</div><div class="stat-delta">共 ${sm.total_tracks} 首 · ${sm.hires_count} 首 Hi-Res</div></div>
         <div class="stat-card"><div class="stat-label">可洗版老库 / 换源</div><div class="stat-value">${sm.upgrade_candidates_count}</div><div class="stat-delta">换源 ${sc.rerouted_suspected || 0} · 老库 ${sc.legacy_other || 0}</div></div>
         <div class="stat-card"><div class="stat-label">重复曲目组</div><div class="stat-value">${sm.duplicate_groups_count}</div><div class="stat-delta">多出 ${sm.duplicate_extra_tracks} 首 · 可省 ${fmtBytes(sm.duplicate_reclaimable_bytes)}</div></div>
-        <div class="stat-card"><div class="stat-label">路径待归正</div><div class="stat-value">${sm.path_mismatch_count}</div><div class="stat-delta">缺封面 ${sm.missing_cover_count} · 缺 .lrc ${sm.missing_lrc_count}</div></div>
+        <div class="stat-card"><div class="stat-label">路径待归正</div><div class="stat-value">${sm.path_mismatch_count}</div><div class="stat-delta">支持一键批量挪正目录</div></div>
+        <div class="stat-card"><div class="stat-label">元数据待补齐</div><div class="stat-value">${missMeta}</div><div class="stat-delta">缺封面 ${sm.missing_cover_count} · 缺内嵌词 ${missLyrics} · 缺标签 ${sm.missing_tags_count || 0}</div></div>
       </div>
 
       <div class="tabs-bar">
         <button class="btn btn-sm ${activeTab === "upgrade" ? "btn-primary" : ""}" data-atab="upgrade" type="button">① 来源体检与 Apple 洗版 (${sm.upgrade_candidates_count})</button>
         <button class="btn btn-sm ${activeTab === "duplicates" ? "btn-primary" : ""}" data-atab="duplicates" type="button">② 同曲去重留高配 (${sm.duplicate_groups_count})</button>
         <button class="btn btn-sm ${activeTab === "paths" ? "btn-primary" : ""}" data-atab="paths" type="button">③ 路径待归正 (${sm.path_mismatch_count})</button>
+        <button class="btn btn-sm ${activeTab === "metadata" ? "btn-primary" : ""}" data-atab="metadata" type="button">④ 元数据缺失 (${missMeta})</button>
       </div>
 
       <div id="auditTabBody"></div>
     `;
 
     $("auditRefreshBtn").addEventListener("click", async () => {
-      report = await apiFetch("/api/audit/report?limit=250");
+      report = await fetchAuditReport();
       toast("曲库体检已刷新", "ok");
       draw();
     });
@@ -1181,7 +1192,8 @@ async function renderAudit(root) {
     const body = $("auditTabBody");
     if (activeTab === "upgrade") renderAuditUpgradeTab(body);
     else if (activeTab === "duplicates") renderAuditDuplicatesTab(body);
-    else renderAuditPathsTab(body);
+    else if (activeTab === "paths") renderAuditPathsTab(body);
+    else renderAuditMetadataTab(body);
   };
 
   function renderAuditUpgradeTab(box) {
@@ -1432,6 +1444,140 @@ async function renderAudit(root) {
     });
   }
 
+  function renderAuditMetadataTab(box) {
+    const sm = report.summary || {};
+    const totalMiss = sm.missing_metadata_count ?? 0;
+    const allItems = report.incomplete_items || [];
+    if (!totalMiss && !allItems.length) {
+      box.innerHTML = `<div class="card"><div class="empty-state">全库曲目的高清封面、内嵌歌词与核心标签均已完整！</div></div>`;
+      return;
+    }
+    const filtered = allItems.filter((it) => {
+      const mf = it.missing_fields || [];
+      if (metaFilter === "cover") return mf.includes("cover");
+      if (metaFilter === "lyrics") return mf.includes("lyrics");
+      if (metaFilter === "tags") return mf.some((k) => k !== "cover" && k !== "lyrics");
+      return true;
+    });
+    const activeLyricsUpg = allItems.filter((it) => lyricsUpgradeMap.has(it.id));
+    const cntAll = sm.missing_metadata_count ?? allItems.length;
+    const cntCov = sm.missing_cover_count ?? 0;
+    const cntLyr = sm.missing_lyrics_count ?? sm.missing_lrc_count ?? 0;
+    const cntTag = sm.missing_tags_count ?? 0;
+
+    box.innerHTML = `
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">缺失封面、内嵌歌词或核心标签曲目（当前展示 ${filtered.length} 首）</h3>
+          <div class="row-actions">
+            <button class="btn btn-sm" id="selectTopMetaBtn" type="button">勾选前 30 首</button>
+            <button class="btn btn-sm btn-primary" id="enrichMetaBtn" type="button">一键在线回填封面与标签（含外置.lrc转内嵌）</button>
+            ${activeLyricsUpg.length ? `<button class="btn btn-sm btn-primary" id="regrabLyricsBtn" type="button">一键后台重抓内嵌歌词 (${activeLyricsUpg.length})</button>` : ""}
+          </div>
+        </div>
+        <div class="tabs-bar">
+          <button class="btn btn-sm ${metaFilter === "all" ? "btn-primary" : ""}" data-mflt="all" type="button">全部缺失 (${cntAll})</button>
+          <button class="btn btn-sm ${metaFilter === "cover" ? "btn-primary" : ""}" data-mflt="cover" type="button">缺封面 (${cntCov})</button>
+          <button class="btn btn-sm ${metaFilter === "lyrics" ? "btn-primary" : ""}" data-mflt="lyrics" type="button">缺内嵌歌词 (${cntLyr})</button>
+          <button class="btn btn-sm ${metaFilter === "tags" ? "btn-primary" : ""}" data-mflt="tags" type="button">缺流派/日期/轨号/ISRC (${cntTag})</button>
+        </div>
+        <div id="auditMetaList" style="display:flex;flex-direction:column;gap:6px;"></div>
+      </div>
+    `;
+
+    box.querySelectorAll("[data-mflt]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        metaFilter = btn.dataset.mflt;
+        report = await fetchAuditReport();
+        draw();
+      });
+    });
+
+    const tagLabelMap = { genre: "缺流派", release_date: "缺日期", track_no: "缺轨号", isrc: "缺ISRC" };
+    const listEl = $("auditMetaList");
+    if (!filtered.length) {
+      listEl.innerHTML = `<div class="empty-state">当前筛选分类下暂无缺失曲目</div>`;
+    }
+    filtered.forEach((it) => {
+      const mf = it.missing_fields || [];
+      const badges = [];
+      if (mf.includes("cover")) badges.push(`<span class="pill danger">缺封面</span>`);
+      if (mf.includes("lyrics")) {
+        if (it.sidecar_lrc_available) badges.push(`<span class="pill ok">有外置.lrc可内嵌</span>`);
+        else if (appleNoLyricsIds.has(it.id)) badges.push(`<span class="pill neutral">Apple官方无歌词</span>`);
+        else if (lyricsUpgradeMap.has(it.id)) badges.push(`<span class="pill hires">Apple有词·可后台重抓</span>`);
+        else badges.push(`<span class="pill warn">缺内嵌歌词</span>`);
+      }
+      mf.forEach((k) => {
+        if (tagLabelMap[k]) badges.push(`<span class="pill neutral">${tagLabelMap[k]}</span>`);
+      });
+
+      const row = document.createElement("div");
+      row.className = "row-item";
+      row.innerHTML = `
+        <label style="display:flex;align-items:center;gap:10px;flex:1;min-width:220px;cursor:pointer;">
+          <input type="checkbox" class="audit-meta-chk" value="${esc(it.id)}" ${lyricsUpgradeMap.has(it.id) ? "checked" : ""} />
+          <div class="row-item-main">
+            <div class="row-item-title">${esc(it.title)} ${qualityPillHtml(it)} ${badges.join(" ")}</div>
+            <div class="row-item-sub">${esc(it.artist)} · ${esc(it.album)} · <span class="code-inline">${esc(it.file_path)}</span></div>
+          </div>
+        </label>
+        <button class="btn btn-sm" data-edit-meta type="button">编辑标签</button>
+      `;
+      row.querySelector("[data-edit-meta]").addEventListener("click", () => openTrackEditModal(it));
+      listEl.appendChild(row);
+    });
+
+    $("selectTopMetaBtn").addEventListener("click", () => {
+      const chks = Array.from(box.querySelectorAll(".audit-meta-chk"));
+      chks.forEach((c, i) => { c.checked = i < 30; });
+    });
+
+    $("enrichMetaBtn").addEventListener("click", async (e) => {
+      const ids = Array.from(box.querySelectorAll(".audit-meta-chk:checked")).map((c) => c.value).slice(0, 50);
+      if (!ids.length) { toast("请先勾选要在线回填的曲目（单次最多 50 首）", "warn"); return; }
+      e.target.disabled = true;
+      e.target.textContent = "在线匹配回填中…";
+      try {
+        const res = await apiFetch("/api/audit/enrich-metadata", { method: "POST", body: { track_ids: ids } });
+        (res.apple_no_lyrics_ids || []).forEach((id) => appleNoLyricsIds.add(id));
+        (res.lyrics_upgrade_candidates || []).forEach((item) => lyricsUpgradeMap.set(item.track_id, item.candidate));
+        const parts = [`更新 ${res.updated} 首`];
+        if (res.covers_filled) parts.push(`补封面 ${res.covers_filled}`);
+        if (res.lyrics_embedded_from_lrc) parts.push(`外置.lrc转内嵌 ${res.lyrics_embedded_from_lrc}`);
+        if (res.tags_filled) parts.push(`补标签 ${res.tags_filled}`);
+        if ((res.lyrics_upgrade_candidates || []).length) parts.push(`发现 ${res.lyrics_upgrade_candidates.length} 首 Apple 官方有歌词可重抓`);
+        if ((res.apple_no_lyrics_ids || []).length) parts.push(`${res.apple_no_lyrics_ids.length} 首官方无歌词`);
+        toast(`回填完成：${parts.join("，")}`, "ok");
+        report = await fetchAuditReport();
+        draw();
+      } catch (err) {
+        toast(err.message, "err");
+        e.target.disabled = false;
+        e.target.textContent = "一键在线回填封面与标签（含外置.lrc转内嵌）";
+      }
+    });
+
+    const regrabBtn = $("regrabLyricsBtn");
+    if (regrabBtn) {
+      regrabBtn.addEventListener("click", async () => {
+        const checkedIds = new Set(Array.from(box.querySelectorAll(".audit-meta-chk:checked")).map((c) => c.value));
+        const payloadItems = [];
+        activeLyricsUpg.forEach((it) => {
+          const cand = lyricsUpgradeMap.get(it.id);
+          if (cand && (!checkedIds.size || checkedIds.has(it.id))) {
+            payloadItems.push({ replace_track_id: it.id, candidate: cand });
+          }
+        });
+        if (!payloadItems.length) { toast("请勾选可重抓内嵌歌词的曲目", "warn"); return; }
+        const r = await apiFetch("/api/audit/upgrade-enqueue", { method: "POST", body: { items: payloadItems } });
+        toast(`已送入后台队列重抓内嵌歌词 ${r.queued} 首（原文件自动备份至 /data/trash）`, "ok");
+        pollJobBadge();
+        navigate("jobs");
+      });
+    }
+  }
+
   draw();
 }
 
@@ -1501,6 +1647,9 @@ async function renderJobs(root) {
         : (r.quality_tier === "LOSSLESS" ? `<span class="pill lossless">${esc((r.codec || "FLAC").toUpperCase())}</span>` : "");
       const sizeTag = r.file_size ? `<span class="pill neutral">${esc(fmtBytes(r.file_size))}</span>` : "";
       const timeTag = r.elapsed_secs ? `<span class="pill neutral">${esc(r.elapsed_secs)}s</span>` : "";
+      const metaGapTags = (j.status === "succeeded" && (r.action === "imported" || r.action === "upgraded"))
+        ? `${r.has_cover === false ? `<span class="pill warn">缺封面</span>` : ""}${r.has_embedded_lyrics === false ? `<span class="pill neutral">无内嵌词</span>` : ""}`
+        : "";
 
       let liveHtml = "";
       if (j.status === "running" && live) {
@@ -1529,6 +1678,7 @@ async function renderJobs(root) {
             ${specTag}
             ${sizeTag}
             ${timeTag}
+            ${metaGapTags}
           </div>
           <div class="row-item-sub">${esc([p.artist, p.album].filter(Boolean).join(" · "))}${j.error ? ` — ${esc(j.error)}` : (r.file_path ? ` · ${esc(r.file_path)}` : "")}</div>
           ${liveHtml}
@@ -1626,7 +1776,7 @@ async function renderSettings(root) {
         </label>
       </div>
       <div class="check-row">
-        <label><input type="checkbox" id="cfgWriteLrc" ${s.write_lrc ? "checked" : ""} /> 同时写出同名外置 .lrc 同步歌词（另自动内嵌歌词与封面）</label>
+        <label><input type="checkbox" id="cfgWriteLrc" ${s.write_lrc ? "checked" : ""} /> 额外写出同名外置 .lrc 文件（默认仅自动内嵌同步歌词与封面，目录更整洁）</label>
       </div>
       <div><button class="btn btn-primary" id="saveSettingsBtn" type="button">保存全局配置</button></div>
     </div>
@@ -1742,15 +1892,21 @@ async function renderSettings(root) {
   });
 
   $("saveSettingsBtn").addEventListener("click", async () => {
+    const numOr = (raw, fb) => {
+      const s = String(raw ?? "").trim();
+      if (!s) return fb;
+      const n = Number(s);
+      return Number.isFinite(n) ? n : fb;
+    };
     await apiFetch("/api/settings", {
       method: "PATCH",
       body: {
         output_format: $("cfgFormat").value,
         metadata_lang: $("cfgLang").value,
         write_lrc: $("cfgWriteLrc").checked,
-        concurrency: Number($("cfgConc").value || 2),
-        throttle_min_secs: Number($("cfgTMin").value || 2),
-        throttle_max_secs: Number($("cfgTMax").value || 5),
+        concurrency: numOr($("cfgConc").value, 3),
+        throttle_min_secs: numOr($("cfgTMin").value, 0),
+        throttle_max_secs: numOr($("cfgTMax").value, 0),
       },
     });
     toast("全局配置已保存", "ok");

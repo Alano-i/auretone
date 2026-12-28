@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     has_cover INTEGER NOT NULL DEFAULT 0,
     cover_hash TEXT NOT NULL DEFAULT '',
     has_lyrics INTEGER NOT NULL DEFAULT 0,
+    has_embedded_lyrics INTEGER NOT NULL DEFAULT 0,
     has_lrc INTEGER NOT NULL DEFAULT 0,
     lrc_path TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
@@ -150,6 +151,7 @@ CREATE TABLE IF NOT EXISTS subscription_items (
     artist TEXT NOT NULL,
     album TEXT NOT NULL DEFAULT '',
     album_id TEXT NOT NULL DEFAULT '',
+    genre TEXT NOT NULL DEFAULT '',
     release_date TEXT NOT NULL DEFAULT '',
     is_single INTEGER NOT NULL DEFAULT 0,
     duration_ms INTEGER NOT NULL DEFAULT 0,
@@ -240,6 +242,20 @@ class Database:
                     CREATE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens(token_hash);
                     """
                 )
+            track_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(tracks)").fetchall()
+            }
+            if track_cols and "has_embedded_lyrics" not in track_cols:
+                conn.execute("ALTER TABLE tracks ADD COLUMN has_embedded_lyrics INTEGER NOT NULL DEFAULT 0")
+                conn.execute("UPDATE tracks SET has_embedded_lyrics = 1 WHERE has_lyrics = 1 AND has_lrc = 0")
+
+            sub_item_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(subscription_items)").fetchall()
+            }
+            if sub_item_cols and "genre" not in sub_item_cols:
+                conn.execute("ALTER TABLE subscription_items ADD COLUMN genre TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:
@@ -291,3 +307,20 @@ class Database:
             except Exception:
                 out[row["key"]] = row["value"]
         return out
+
+    def replace_track_preserve_userdata(self, old_track_id: str, new_track_id: str) -> None:
+        """Migrate per-user favorites and play history to new_track_id before removing old_track_id."""
+        if not old_track_id or old_track_id == new_track_id:
+            return
+        with self.write() as conn:
+            if conn.execute("SELECT 1 FROM tracks WHERE id = ?", (new_track_id,)).fetchone():
+                conn.execute(
+                    "INSERT OR IGNORE INTO user_favorites (user_id, track_id, created_at) "
+                    "SELECT user_id, ?, created_at FROM user_favorites WHERE track_id = ?",
+                    (new_track_id, old_track_id),
+                )
+                conn.execute(
+                    "UPDATE user_play_history SET track_id = ? WHERE track_id = ?",
+                    (new_track_id, old_track_id),
+                )
+            conn.execute("DELETE FROM tracks WHERE id = ?", (old_track_id,))
