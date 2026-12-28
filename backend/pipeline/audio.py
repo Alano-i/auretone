@@ -21,6 +21,7 @@ from opencc import OpenCC
 from PIL import Image
 
 from backend.pipeline.filters import clean_one_line, compute_initial, normalize_artist_token, normalize_title
+from backend.pipeline.pinyin_search import build_track_search_pinyin
 
 AUDIO_EXTENSIONS = {".flac", ".m4a", ".mp4", ".mp3", ".wav", ".ogg", ".opus", ".aac"}
 LOSSLESS_CODECS = {"flac", "alac", "wav", "pcm", "aiff"}
@@ -667,6 +668,7 @@ def probe_audio_file(path: Path, music_root: Path) -> dict[str, Any]:
         "album": album,
         "album_artist": album_artist,
         "album_artist_norm": normalize_artist_token(album_artist),
+        "search_pinyin": build_track_search_pinyin(title, "; ".join(artists), album, album_artist),
         "initial": compute_initial(album_artist),
         "genre": genre,
         "release_date": release_date,

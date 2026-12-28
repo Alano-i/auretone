@@ -417,17 +417,56 @@ function renderAlbumCards(container, albums) {
   });
 }
 
+function bindDebouncedSearch(inputEl, onSearch, { onImmediateInput = null, delayMs = 150 } = {}) {
+  let timer = null;
+  const flush = (val) => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (!inputEl.isConnected) return;
+    onSearch(val);
+  };
+  inputEl.addEventListener("input", (e) => {
+    const val = e.target.value;
+    if (onImmediateInput) onImmediateInput(val);
+    if (timer) clearTimeout(timer);
+    if (!val.trim()) {
+      flush(val);
+      return;
+    }
+    timer = setTimeout(() => flush(val), delayMs);
+  });
+  inputEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      if (onImmediateInput) onImmediateInput(inputEl.value);
+      flush(inputEl.value);
+    }
+  });
+  return () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+}
+
 async function renderArtists(root) {
   root.innerHTML = `
     <div class="page-head">
       <h1 class="page-title">艺人</h1>
-      <div class="toolbar"><input type="text" id="artistSearchInput" placeholder="筛选艺人…" style="width:240px;" /></div>
+      <div class="toolbar"><input type="text" id="artistSearchInput" placeholder="筛选艺人（支持拼音如 zjl）…" style="width:240px;" /></div>
     </div>
     <div id="artistGrid" class="album-grid"></div>
   `;
+  let reqSeq = 0;
   const load = async (q = "") => {
+    const curReq = ++reqSeq;
     const res = await apiFetch(`/api/library/artists?limit=200&q=${encodeURIComponent(q)}`);
+    if (curReq !== reqSeq) return;
     const box = $("artistGrid");
+    if (!box) return;
     box.innerHTML = "";
     if (!res.items.length) {
       box.innerHTML = `<div class="empty-state">未找到匹配艺人</div>`;
@@ -445,7 +484,7 @@ async function renderArtists(root) {
       box.appendChild(card);
     });
   };
-  $("artistSearchInput").addEventListener("input", (e) => load(e.target.value));
+  bindDebouncedSearch($("artistSearchInput"), load);
   await load();
 }
 
@@ -483,15 +522,18 @@ async function renderAlbums(root) {
   root.innerHTML = `
     <div class="page-head">
       <h1 class="page-title">专辑</h1>
-      <div class="toolbar"><input type="text" id="albumSearchInput" placeholder="搜索专辑或艺人…" style="width:240px;" /></div>
+      <div class="toolbar"><input type="text" id="albumSearchInput" placeholder="搜索专辑或艺人（支持拼音）…" style="width:240px;" /></div>
     </div>
     <div id="albumGrid" class="album-grid"></div>
   `;
+  let reqSeq = 0;
   const load = async (q = "") => {
+    const curReq = ++reqSeq;
     const res = await apiFetch(`/api/library/albums?limit=200&q=${encodeURIComponent(q)}`);
+    if (curReq !== reqSeq || !$("albumGrid")) return;
     renderAlbumCards($("albumGrid"), res.items);
   };
-  $("albumSearchInput").addEventListener("input", (e) => load(e.target.value));
+  bindDebouncedSearch($("albumSearchInput"), load);
   await load();
 }
 
@@ -524,7 +566,7 @@ async function renderTracks(root) {
     <div class="page-head">
       <h1 class="page-title">全部歌曲</h1>
       <div class="toolbar">
-        <input type="text" id="trackSearch" placeholder="搜索歌名 / 艺人 / 专辑…" style="width:260px;" />
+        <input type="text" id="trackSearch" placeholder="搜索歌名 / 艺人 / 专辑（支持拼音如 qhc）…" style="width:280px;" />
         <button class="btn btn-sm btn-primary" data-tier="" type="button">全部</button>
         <button class="btn btn-sm" data-tier="HIRES" type="button">24-bit Hi-Res</button>
         <button class="btn btn-sm" data-tier="LOSSLESS" type="button">无损</button>
@@ -539,15 +581,22 @@ async function renderTracks(root) {
     </div>
   `;
   let currentItems = [];
+  let reqSeq = 0;
   const load = async () => {
+    const curReq = ++reqSeq;
     const res = await apiFetch(`/api/library/tracks?limit=200&q=${encodeURIComponent(q)}&quality_tier=${encodeURIComponent(tier)}`);
+    if (curReq !== reqSeq || !$("allTracksList")) return;
     currentItems = res.items;
     $("trackCountLabel").textContent = `共 ${res.total} 首（当前显示 ${res.items.length} 首）`;
     renderTrackList($("allTracksList"), res.items);
   };
-  $("trackSearch").addEventListener("input", (e) => { q = e.target.value; load(); });
+  const cancelTrackDebounce = bindDebouncedSearch($("trackSearch"), () => load(), {
+    onImmediateInput: (val) => { q = val; },
+  });
   root.querySelectorAll("[data-tier]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      cancelTrackDebounce();
+      q = $("trackSearch").value;
       tier = btn.dataset.tier;
       root.querySelectorAll("[data-tier]").forEach((b) => b.classList.toggle("btn-primary", b === btn));
       load();

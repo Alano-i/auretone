@@ -35,7 +35,7 @@ class LibraryScanner:
             """
             INSERT INTO tracks (
                 id, title, title_norm, artist, artists_json, album, album_artist, album_artist_norm,
-                initial, genre, release_date, track_no, disc_no, duration_ms,
+                search_pinyin, initial, genre, release_date, track_no, disc_no, duration_ms,
                 isrc, apple_song_id, source_storefront,
                 codec, bit_depth, sample_rate, bitrate_bps, channels, quality_tier,
                 file_path, file_size, mtime_ns,
@@ -43,7 +43,7 @@ class LibraryScanner:
                 created_at, updated_at
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?,
@@ -58,6 +58,7 @@ class LibraryScanner:
                 album = excluded.album,
                 album_artist = excluded.album_artist,
                 album_artist_norm = excluded.album_artist_norm,
+                search_pinyin = excluded.search_pinyin,
                 initial = excluded.initial,
                 genre = excluded.genre,
                 release_date = excluded.release_date,
@@ -92,6 +93,7 @@ class LibraryScanner:
                 info["album"],
                 info["album_artist"],
                 info["album_artist_norm"],
+                info.get("search_pinyin") or "",
                 info["initial"],
                 info["genre"],
                 info["release_date"],

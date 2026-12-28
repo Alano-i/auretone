@@ -33,6 +33,13 @@ from backend.pipeline.audit import AuditError, LibraryAuditService
 from backend.pipeline.faststream import FastStream
 from backend.pipeline.lyrics import read_track_lyrics, resolve_music_file
 from backend.pipeline.ondemand import FORBIDDEN_MESSAGE, OnDemandError, OnDemandStreamService
+from backend.pipeline.pinyin_search import (
+    ScoreTuple,
+    build_track_sql_filter,
+    parse_search_query,
+    score_entity_search,
+    track_secondary_fields,
+)
 from backend.pipeline.playcontext import CONTEXT_SONGS
 from backend.pipeline.region_upgrade import RegionUpgradeService
 from backend.pipeline.scanner import LibraryScanner
@@ -821,10 +828,10 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         where = ["1=1"]
         args: list[Any] = []
-        if q.strip():
-            like = f"%{q.strip()}%"
-            where.append("(title LIKE ? OR artist LIKE ? OR album LIKE ? OR album_artist LIKE ?)")
-            args.extend([like, like, like, like])
+        q_sql, q_args, parsed_q = build_track_sql_filter(q)
+        if not parsed_q.is_empty:
+            where.append(q_sql)
+            args.extend(q_args)
         if album_artist.strip():
             where.append("album_artist = ?")
             args.append(album_artist.strip())
@@ -835,15 +842,30 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             where.append("quality_tier = ?")
             args.append(quality_tier.strip().upper())
         clause = " AND ".join(where)
+        order_sql = "ORDER BY album_artist ASC, release_date DESC, album ASC, disc_no ASC, track_no ASC, title ASC"
+        if parsed_q.is_empty:
+            with rt.db.read() as conn:
+                total = conn.execute(f"SELECT COUNT(*) FROM tracks WHERE {clause}", args).fetchone()[0]
+                rows = conn.execute(
+                    f"SELECT * FROM tracks WHERE {clause} {order_sql} LIMIT ? OFFSET ?",
+                    [*args, limit, offset],
+                ).fetchall()
+            return {"ok": True, "total": int(total), "offset": offset, "limit": limit, "items": [_format_track_row(r) for r in rows]}
+
         with rt.db.read() as conn:
-            total = conn.execute(f"SELECT COUNT(*) FROM tracks WHERE {clause}", args).fetchone()[0]
-            rows = conn.execute(
-                f"SELECT * FROM tracks WHERE {clause} "
-                "ORDER BY album_artist ASC, release_date DESC, album ASC, disc_no ASC, track_no ASC, title ASC "
-                "LIMIT ? OFFSET ?",
-                [*args, limit, offset],
-            ).fetchall()
-        return {"ok": True, "total": int(total), "offset": offset, "limit": limit, "items": [_format_track_row(r) for r in rows]}
+            candidates = conn.execute(f"SELECT * FROM tracks WHERE {clause} {order_sql}", args).fetchall()
+        scored: list[tuple[ScoreTuple, Any]] = []
+        for r in candidates:
+            rank = score_entity_search(
+                r["title"],
+                track_secondary_fields(r["artist"], r["album"], r["album_artist"]),
+                parsed_q,
+            )
+            if rank is not None:
+                scored.append((rank, r))
+        scored.sort(key=lambda pair: pair[0])
+        page_rows = [r for _, r in scored[offset : offset + limit]]
+        return {"ok": True, "total": len(scored), "offset": offset, "limit": limit, "items": [_format_track_row(r) for r in page_rows]}
 
     @app.get("/api/library/artists")
     def library_artists(
@@ -852,24 +874,29 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         limit: int = Query(default=60, ge=1, le=200),
         _user: dict[str, Any] = Depends(require_user),
     ) -> dict[str, Any]:
-        where = "WHERE album_artist LIKE ?" if q.strip() else ""
-        args: list[Any] = [f"%{q.strip()}%"] if q.strip() else []
+        parsed_q = parse_search_query(q)
+        base_sql = """
+            SELECT album_artist AS name, initial,
+                   COUNT(*) AS track_count,
+                   COUNT(DISTINCT album) AS album_count,
+                   SUM(CASE WHEN quality_tier = 'HIRES' THEN 1 ELSE 0 END) AS hires_count,
+                   MAX(cover_hash) AS cover_hash
+            FROM tracks
+            GROUP BY album_artist
+            ORDER BY track_count DESC, album_artist ASC
+        """
         with rt.db.read() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT album_artist AS name, initial,
-                       COUNT(*) AS track_count,
-                       COUNT(DISTINCT album) AS album_count,
-                       SUM(CASE WHEN quality_tier = 'HIRES' THEN 1 ELSE 0 END) AS hires_count,
-                       MAX(cover_hash) AS cover_hash
-                FROM tracks
-                {where}
-                GROUP BY album_artist
-                ORDER BY track_count DESC, album_artist ASC
-                LIMIT ? OFFSET ?
-                """,
-                [*args, limit, offset],
-            ).fetchall()
+            if parsed_q.is_empty:
+                rows = conn.execute(f"{base_sql} LIMIT ? OFFSET ?", [limit, offset]).fetchall()
+            else:
+                all_rows = conn.execute(base_sql).fetchall()
+                scored = [
+                    (rank, r)
+                    for r in all_rows
+                    if (rank := score_entity_search(r["name"], (), parsed_q)) is not None
+                ]
+                scored.sort(key=lambda pair: pair[0])
+                rows = [r for _, r in scored[offset : offset + limit]]
         return {
             "ok": True,
             "items": [
@@ -898,26 +925,30 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         if album_artist.strip():
             where.append("album_artist = ?")
             args.append(album_artist.strip())
-        if q.strip():
-            like = f"%{q.strip()}%"
-            where.append("(album LIKE ? OR album_artist LIKE ?)")
-            args.extend([like, like])
         clause = " AND ".join(where)
+        parsed_q = parse_search_query(q)
+        base_sql = f"""
+            SELECT album, album_artist, MAX(release_date) AS release_date,
+                   COUNT(*) AS track_count,
+                   SUM(CASE WHEN quality_tier = 'HIRES' THEN 1 ELSE 0 END) AS hires_count,
+                   MAX(cover_hash) AS cover_hash
+            FROM tracks
+            WHERE {clause}
+            GROUP BY album_artist, album
+            ORDER BY release_date DESC, album ASC
+        """
         with rt.db.read() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT album, album_artist, MAX(release_date) AS release_date,
-                       COUNT(*) AS track_count,
-                       SUM(CASE WHEN quality_tier = 'HIRES' THEN 1 ELSE 0 END) AS hires_count,
-                       MAX(cover_hash) AS cover_hash
-                FROM tracks
-                WHERE {clause}
-                GROUP BY album_artist, album
-                ORDER BY release_date DESC, album ASC
-                LIMIT ? OFFSET ?
-                """,
-                [*args, limit, offset],
-            ).fetchall()
+            if parsed_q.is_empty:
+                rows = conn.execute(f"{base_sql} LIMIT ? OFFSET ?", [*args, limit, offset]).fetchall()
+            else:
+                all_rows = conn.execute(base_sql, args).fetchall()
+                scored = [
+                    (rank, r)
+                    for r in all_rows
+                    if (rank := score_entity_search(r["album"], (r["album_artist"],), parsed_q)) is not None
+                ]
+                scored.sort(key=lambda pair: pair[0])
+                rows = [r for _, r in scored[offset : offset + limit]]
         return {
             "ok": True,
             "items": [
