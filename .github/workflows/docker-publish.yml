@@ -60,17 +60,31 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Read application version
+        id: appver
+        run: |
+          version="$(python3 -c 'from backend import __version__; print(__version__)')"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      # Release tags (v*) own :latest and the semver tags; main only moves :edge.
+      # Pre-release tags such as v1.0.0-rc.1 do not move :latest.
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=false
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern=v{{version}}
             type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+            type=edge,branch=main
             type=sha,prefix=sha-
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+          labels: |
+            org.opencontainers.image.title=Auretone
+            org.opencontainers.image.version=${{ steps.appver.outputs.version }}
 
       - name: Build and push multi-arch image
         uses: docker/build-push-action@v6
@@ -78,6 +92,8 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: |
+            AURETONE_VERSION=${{ steps.appver.outputs.version }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
