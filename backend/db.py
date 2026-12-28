@@ -175,6 +175,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     enabled INTEGER NOT NULL DEFAULT 1,
     last_sync_at INTEGER NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT '',
+    sync_warning TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -215,6 +216,15 @@ CREATE TABLE IF NOT EXISTS synced_albums (
     synced_at INTEGER NOT NULL,
     synced_version INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (artist_id, album_id)
+);
+
+CREATE TABLE IF NOT EXISTS synced_region_albums (
+    artist_id TEXT NOT NULL REFERENCES subscriptions(artist_id) ON DELETE CASCADE,
+    storefront TEXT NOT NULL,
+    album_id TEXT NOT NULL,
+    synced_at INTEGER NOT NULL,
+    synced_version INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (artist_id, storefront, album_id)
 );
 
 CREATE TABLE IF NOT EXISTS jobs (
@@ -305,6 +315,8 @@ class Database:
                 conn.execute("ALTER TABLE subscriptions ADD COLUMN filter_rules_json TEXT NOT NULL DEFAULT ''")
             if "catalog_version" not in sub_columns:
                 conn.execute("ALTER TABLE subscriptions ADD COLUMN catalog_version INTEGER NOT NULL DEFAULT 0")
+            if "sync_warning" not in sub_columns:
+                conn.execute("ALTER TABLE subscriptions ADD COLUMN sync_warning TEXT NOT NULL DEFAULT ''")
             item_columns = {r["name"] for r in conn.execute("PRAGMA table_info(subscription_items)").fetchall()}
             if "genre" not in item_columns:
                 conn.execute("ALTER TABLE subscription_items ADD COLUMN genre TEXT NOT NULL DEFAULT ''")

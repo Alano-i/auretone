@@ -1300,7 +1300,26 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         lang = str(rt.queue.current_settings().get("metadata_lang") or rt.cfg.default_metadata_lang)
         wanted = kind or type
         if wanted == "artists":
-            items = rt.amp.search_artists(q.strip(), sf, lang, limit)
+            if storefront.strip():
+                items = rt.amp.search_artists(q.strip(), sf, lang, limit)
+            else:
+                sfs = rt.pool.subscription_storefronts()
+                sf = sfs[0]
+                items = []
+                first_err: Exception | None = None
+                for region_sf in sfs:
+                    try:
+                        found = rt.amp.search_artists(q.strip(), region_sf, lang, limit)
+                    except Exception as exc:
+                        if first_err is None:
+                            first_err = exc
+                        continue
+                    if found:
+                        items = found
+                        sf = region_sf
+                        break
+                if not items and first_err is not None:
+                    raise first_err
         elif wanted == "playlists":
             items = rt.amp.search_playlists(q.strip(), sf, lang, limit)
         else:
@@ -1392,7 +1411,11 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
 
     @app.get("/api/subscriptions")
     def list_subscriptions(_obs: dict[str, Any] = Depends(require_observer)) -> dict[str, Any]:
-        return {"ok": True, "items": rt.subs.list_subscriptions()}
+        return {
+            "ok": True,
+            "items": rt.subs.list_subscriptions(),
+            "auto_storefronts": rt.pool.subscription_storefronts(),
+        }
 
     @app.post("/api/subscriptions")
     def add_subscription(req: AddSubscriptionRequest, _writer: dict[str, Any] = Depends(require_library_writer)) -> dict[str, Any]:

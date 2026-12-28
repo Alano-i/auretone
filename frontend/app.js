@@ -1148,14 +1148,66 @@ const SUB_FILTER_CATEGORIES = [
 ];
 
 const SUB_CATEGORY_LABELS = Object.fromEntries(SUB_FILTER_CATEGORIES.map((c) => [c.key, c.label]));
+const SUB_STOREFRONT_NAMES = {
+  US: "美区",
+  TW: "台区",
+  HK: "港区",
+  CN: "国区",
+  JP: "日区",
+  GB: "英区",
+  KR: "韩区",
+  SG: "新加坡区",
+  CA: "加区",
+  AU: "澳区",
+};
 const SUB_STOREFRONT_OPTIONS = [
-  { value: "", label: "自动区服" },
-  { value: "US", label: "美区 US" },
-  { value: "TW", label: "台区 TW" },
-  { value: "HK", label: "港区 HK" },
-  { value: "CN", label: "国区 CN" },
-  { value: "JP", label: "日区 JP" },
+  { value: "", label: "自动（多区合并）" },
+  { value: "US", label: "只用美区 US" },
+  { value: "TW", label: "只用台区 TW" },
+  { value: "HK", label: "只用港区 HK" },
+  { value: "CN", label: "只用国区 CN" },
+  { value: "JP", label: "只用日区 JP" },
 ];
+
+function subStorefrontName(code) {
+  const sf = String(code || "").trim().toUpperCase();
+  return SUB_STOREFRONT_NAMES[sf] || (sf ? `${sf}区` : "");
+}
+
+function formatAutoStorefrontsSummary(storefronts) {
+  const list = Array.isArray(storefronts) ? storefronts.map((x) => String(x || "").toUpperCase()).filter(Boolean) : [];
+  if (!list.length) return "美区为主";
+  const primary = `${subStorefrontName(list[0])}为主`;
+  if (list.length === 1) return `${primary}（当前仅 1 个已登录区服）`;
+  const sups = list.slice(1).map((c) => `${subStorefrontName(c)}补充`).join("、");
+  return `${primary}，${sups}`;
+}
+
+function formatSupplementStatsText(sub) {
+  if (!sub || sub.preferred_storefront) return "";
+  const supTotal = Number(sub.supplement_total || 0);
+  if (supTotal <= 0) return "";
+  const counts = sub.supplement_counts && typeof sub.supplement_counts === "object" ? sub.supplement_counts : null;
+  if (counts) {
+    const order = Array.isArray(sub.storefronts) ? sub.storefronts.slice(1) : [];
+    const seen = new Set();
+    const parts = [];
+    order.forEach((sf) => {
+      const n = Number(counts[sf] || 0);
+      if (n > 0) {
+        seen.add(sf);
+        parts.push(`${subStorefrontName(sf)}补充 ${n} 首`);
+      }
+    });
+    Object.keys(counts).forEach((sf) => {
+      if (seen.has(sf)) return;
+      const n = Number(counts[sf] || 0);
+      if (n > 0) parts.push(`${subStorefrontName(sf)}补充 ${n} 首`);
+    });
+    if (parts.length) return `含${parts.join("、")}`;
+  }
+  return `含补充区 ${supTotal} 首`;
+}
 
 function safeImgUrl(raw) {
   const s = String(raw || "").trim();
@@ -1196,7 +1248,10 @@ async function fetchAllSubscriptionItems(artistId) {
 function groupItemsByAlbum(items) {
   const map = new Map();
   items.forEach((it) => {
-    const key = it.album_id ? `id:${it.album_id}` : `name:${it.album || "未知专辑"}`;
+    const sf = String(it.storefront || "").toUpperCase();
+    const isSup = Boolean(it.is_supplement);
+    const supSuffix = isSup ? `|sup:${sf}` : "";
+    const key = (it.album_id ? `id:${it.album_id}` : `name:${it.album || "未知专辑"}`) + supSuffix;
     if (!map.has(key)) {
       map.set(key, {
         key,
@@ -1206,6 +1261,8 @@ function groupItemsByAlbum(items) {
         cover_url: it.cover_url || "",
         is_single: Boolean(it.is_single),
         is_compilation: Boolean(it.is_compilation),
+        storefront: sf,
+        is_supplement: isSup,
         tracks: [],
       });
     }
@@ -1220,6 +1277,7 @@ function groupItemsByAlbum(items) {
 async function renderSubscriptions(root) {
   const res = await apiFetch("/api/subscriptions");
   let subs = Array.isArray(res.items) ? res.items : [];
+  let autoStorefronts = Array.isArray(res.auto_storefronts) && res.auto_storefronts.length ? res.auto_storefronts : ["US"];
   const subTimers = [];
   const clearSubTimers = () => {
     while (subTimers.length) clearTimeout(subTimers.pop());
@@ -1246,16 +1304,22 @@ async function renderSubscriptions(root) {
     return drafts.get(sub.artist_id);
   };
 
-  const sfOptionsHtml = (selected) =>
-    SUB_STOREFRONT_OPTIONS.map(
-      (opt) => `<option value="${esc(opt.value)}" ${opt.value === (selected || "") ? "selected" : ""}>${esc(opt.label)}</option>`
-    ).join("");
+  const sfOptionsHtml = (selected) => {
+    const sel = String(selected || "").toUpperCase();
+    const opts = SUB_STOREFRONT_OPTIONS.slice();
+    if (sel && !opts.some((o) => o.value === sel)) {
+      opts.push({ value: sel, label: `只用${subStorefrontName(sel)} ${sel}` });
+    }
+    return opts
+      .map((opt) => `<option value="${esc(opt.value)}" ${opt.value === sel ? "selected" : ""}>${esc(opt.label)}</option>`)
+      .join("");
+  };
 
   root.innerHTML = `
     <div class="page-head">
       <div>
         <h1 class="page-title">歌手订阅</h1>
-        <p class="page-sub">按歌手自定义收录规则（支持现场、伴奏、Demo、Remix、原声带、合辑、单曲与非本歌手），可查看已过滤明细并单独放行或跳过</p>
+        <p class="page-sub">默认自动合并所有已登录区服目录（主区为主、其他区自动补缺），按歌手自定义收录规则并可单独放行或跳过</p>
       </div>
       <button class="btn btn-primary" id="enqAllSubsBtn" type="button">全部待下载后台入队</button>
     </div>
@@ -1264,9 +1328,6 @@ async function renderSubscriptions(root) {
       <div class="card-head"><h3 class="card-title">新增歌手订阅</h3></div>
       <div class="toolbar">
         <input type="text" id="subArtistQuery" class="grow" placeholder="搜索歌手，例如 周杰伦 / 林俊杰 / 陈奕迅" />
-        <select id="subPreferredSf" style="width:120px;" aria-label="新增订阅区服">
-          ${sfOptionsHtml("")}
-        </select>
         <button class="btn btn-primary" id="subArtistSearchBtn" type="button">搜索歌手</button>
       </div>
       <div class="sub-editor-section">
@@ -1280,6 +1341,18 @@ async function renderSubscriptions(root) {
           `).join("")}
         </div>
       </div>
+      <details class="sub-advanced" id="subCreateAdvanced">
+        <summary class="sub-advanced-toggle">高级选项</summary>
+        <div class="sub-advanced-body">
+          <label class="field">
+            <span>区服设置</span>
+            <select id="subPreferredSf" aria-label="新增订阅区服">
+              ${sfOptionsHtml("")}
+            </select>
+          </label>
+          <span class="field-hint">默认自动合并所有已登录账号所在区，一般不用改（当前：${esc(formatAutoStorefrontsSummary(autoStorefronts))}）</span>
+        </div>
+      </details>
       <div id="subSearchResults" style="display:flex;flex-direction:column;gap:6px;"></div>
     </div>
 
@@ -1350,9 +1423,12 @@ async function renderSubscriptions(root) {
                 filter_rules: readCreateRules(),
               },
             });
-            toast(`已订阅「${ar.name}」：共 ${added.subscription.total} 首（待下载 ${added.subscription.pending}，已过滤 ${added.subscription.skipped || 0}）`, "ok");
+            const subAdded = added.subscription || {};
+            const warnSuffix = subAdded.sync_warning ? `（${subAdded.sync_warning}）` : "";
+            toast(`已订阅「${ar.name}」：共 ${subAdded.total} 首（待下载 ${subAdded.pending}，已过滤 ${subAdded.skipped || 0}）${warnSuffix}`, "ok");
             const fresh = await apiFetch("/api/subscriptions");
             subs = fresh.items || [];
+            if (Array.isArray(fresh.auto_storefronts) && fresh.auto_storefronts.length) autoStorefronts = fresh.auto_storefronts;
             itemsCache.delete(ar.artist_id);
             renderSubList();
             e.target.textContent = "已订阅";
@@ -1460,6 +1536,7 @@ async function renderSubscriptions(root) {
             <span class="sub-album-sub">
               ${year ? `<span>${esc(year)}</span><span>·</span>` : ""}
               <span>${alb.tracks.length} 首</span>
+              ${alb.is_supplement ? `<span class="pill sub-sup-pill">${esc(subStorefrontName(alb.storefront))}补充</span>` : ""}
               ${alb.is_compilation ? `<span class="pill neutral">合辑</span>` : ""}
               ${alb.is_single ? `<span class="pill neutral">单曲</span>` : ""}
               ${hasManualAllow ? `<span class="pill ok">含手动收录</span>` : ""}
@@ -1566,7 +1643,10 @@ async function renderSubscriptions(root) {
               <span class="sub-track-no">${esc(trackNoStr)}</span>
               <div class="sub-track-info">
                 <div class="sub-track-title">${esc(tr.title)}</div>
-                <div class="sub-track-sub"><span>${esc(tr.artist)}</span></div>
+                <div class="sub-track-sub">
+                  <span>${esc(tr.artist)}</span>
+                  ${tr.is_supplement ? `<span class="pill sub-sup-pill">${esc(subStorefrontName(tr.storefront))}补充</span>` : ""}
+                </div>
                 ${reasonPills.length ? `<div class="sub-track-reasons">${reasonPills.join("")}</div>` : ""}
               </div>
             </div>
@@ -1687,13 +1767,15 @@ async function renderSubscriptions(root) {
       if (!s.enabled) pills.push(`<span class="pill warn">已暂停自动同步</span>`);
       if (!rules.single) pills.push(`<span class="pill neutral">跳过单曲</span>`);
       enabledCats.forEach((lbl) => pills.push(`<span class="pill ok">含${esc(lbl)}</span>`));
+      const supSummary = formatSupplementStatsText(s);
 
       const top = document.createElement("div");
       top.className = "sub-row-top";
       top.innerHTML = `
         <div class="row-item-main">
           <div class="row-item-title">${esc(s.name)} ${pills.join(" ")}</div>
-          <div class="row-item-sub">共 ${s.total} 首 · 待下载 ${s.pending} · 已入队 ${s.queued} · 已入库 ${s.imported}${s.skipped ? ` · 已过滤 ${s.skipped}` : ""}${s.last_error ? ` · 上次同步失败：${esc(s.last_error)}` : ""}</div>
+          <div class="row-item-sub">共 ${s.total} 首${supSummary ? ` · ${esc(supSummary)}` : ""} · 待下载 ${s.pending} · 已入队 ${s.queued} · 已入库 ${s.imported}${s.skipped ? ` · 已过滤 ${s.skipped}` : ""}${s.last_error ? ` · 上次同步失败：${esc(s.last_error)}` : ""}</div>
+          ${s.sync_warning ? `<div class="sub-sync-warning">补充区提示：${esc(s.sync_warning)}</div>` : ""}
         </div>
         <div class="row-actions">
           <button class="btn btn-primary btn-sm" data-enq type="button" ${s.pending ? "" : "disabled"}>后台入队 (${s.pending})</button>
@@ -1726,7 +1808,8 @@ async function renderSubscriptions(root) {
         try {
           const r = await apiFetch(`/api/subscriptions/${encodeURIComponent(s.artist_id)}/sync`, { method: "POST" });
           if (r.subscription) replaceSubInList(r.subscription);
-          toast(`同步完成：新增 ${r.subscription.new_tracks || 0} 首`, "ok");
+          const syncWarn = r.subscription && r.subscription.sync_warning ? `（${r.subscription.sync_warning}）` : "";
+          toast(`同步完成：新增 ${r.subscription.new_tracks || 0} 首${syncWarn}`, "ok");
           itemsCache.delete(s.artist_id);
           if (expandedSubs.has(s.artist_id)) await loadItemsForArtist(s.artist_id, { force: true });
           else renderSubList();
@@ -1796,22 +1879,29 @@ async function renderSubscriptions(root) {
         const fb = saveFeedback.get(s.artist_id);
         const draft = getDraft(s);
         const draftSfChanged = draft.preferred_storefront !== (s.preferred_storefront || "");
+        const effectiveAutoSfs = (!s.preferred_storefront && Array.isArray(s.storefronts) && s.storefronts.length)
+          ? s.storefronts
+          : autoStorefronts;
+        const sfHintText = (val) =>
+          val ? `仅同步${subStorefrontName(val)}目录` : formatAutoStorefrontsSummary(effectiveAutoSfs);
 
         editor.innerHTML = `
           ${s.needs_backfill ? `<div class="callout info">该订阅包含旧版本数据，点击上方「同步新歌」将自动补全被过滤专辑与曲目明细（不影响已入库和已入队歌曲）。</div>` : ""}
+          ${s.sync_warning ? `<div class="callout warn">${esc(s.sync_warning)}</div>` : ""}
           <div class="sub-editor-section">
             <span class="sub-section-label">基础设置</span>
             <div class="sub-editor-grid">
               <label class="field">
                 <span>偏好区服</span>
                 <select data-ed-sf>${sfOptionsHtml(draft.preferred_storefront)}</select>
+                <span class="field-hint" data-ed-sf-hint>${esc(sfHintText(draft.preferred_storefront))}</span>
               </label>
               <label class="switch" style="margin-top:16px;">
                 <input type="checkbox" role="switch" data-ed-enabled ${draft.enabled ? "checked" : ""} />
                 <span class="switch-title">参与定时自动同步</span>
               </label>
             </div>
-            <div class="callout warn ${draftSfChanged ? "" : "hidden"}" data-sf-warn>更改区服后，保存时会按新区重新读取完整目录：未下载的旧条目会清空，已入库和已入队的歌曲会保留，手动设置将尽量按 ISRC 或专辑 ID 迁移。</div>
+            <div class="callout warn ${draftSfChanged ? "" : "hidden"}" data-sf-warn>更改区服后，保存时会按新设置重新读取完整目录：未下载的旧条目会更新，已入库和已入队的歌曲会保留，手动设置将尽量按 ISRC 或专辑迁移。</div>
           </div>
 
           <div class="sub-editor-section">
@@ -1839,9 +1929,11 @@ async function renderSubscriptions(root) {
 
         const sfSel = editor.querySelector("[data-ed-sf]");
         const sfWarn = editor.querySelector("[data-sf-warn]");
+        const sfHint = editor.querySelector("[data-ed-sf-hint]");
         const syncSfWarn = () => {
           draft.preferred_storefront = sfSel.value;
           sfWarn.classList.toggle("hidden", sfSel.value === (s.preferred_storefront || ""));
+          if (sfHint) sfHint.textContent = sfHintText(sfSel.value);
         };
         sfSel.addEventListener("change", syncSfWarn);
 
@@ -1887,7 +1979,9 @@ async function renderSubscriptions(root) {
             const delta = Number(updated.pending || 0) - beforePending;
             let msg = "";
             if (updated.storefront_changed || sfChanged) {
-              msg = `已切换区服为 ${nextSf || "自动区服"} 并重新同步，当前待下载 ${updated.pending} 首，尚未开始下载`;
+              const sfLabel = nextSf ? `只用${subStorefrontName(nextSf)} ${nextSf}` : "自动（多区合并）";
+              msg = `已切换区服为 ${sfLabel} 并重新同步，当前待下载 ${updated.pending} 首，尚未开始下载`;
+              if (updated.sync_warning) msg += `（${updated.sync_warning}）`;
             } else if (turnedOn.length && !turnedOff.length) {
               msg = delta > 0
                 ? `已收录${turnedOn.join("、")}，新增 ${delta} 首待下载，尚未开始下载`

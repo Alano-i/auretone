@@ -319,6 +319,27 @@ class AccountPool:
                 return acc["storefront"]
         return "US"
 
+    def subscription_storefronts(self) -> list[str]:
+        """Return deduplicated storefronts of enabled, ready accounts ordered by (priority, id).
+
+        Unaffected by daily quota or cooldowns so automatic multi-region subscription syncing stays stable.
+        Falls back to ['US'] when no enabled, logged-in account has a storefront.
+        """
+        accounts = [
+            a
+            for a in self.list_accounts()
+            if a["enabled"] and a["state_ready"] and a["storefront"]
+        ]
+        accounts.sort(key=lambda a: (a["priority"], a["id"]))
+        seen: set[str] = set()
+        out: list[str] = []
+        for a in accounts:
+            sf = normalize_storefront(a["storefront"])
+            if sf and sf not in seen:
+                seen.add(sf)
+                out.append(sf)
+        return out or ["US"]
+
     def record_success(self, account_id: str) -> None:
         now = int(time.time())
         today = _today_str()
