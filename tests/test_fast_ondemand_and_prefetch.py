@@ -663,3 +663,67 @@ def test_play_context_requires_login_and_valid_ids(fast: Env) -> None:
     web = fast.web(ADMIN)
     assert web.post("/api/me/play-context", json={**body, "songs": [{"id": "../x"}]}).status_code == 422
     assert web.post("/api/me/play-context", json={**body, "kind": "search"}).status_code == 422
+
+
+# ---- 5. R1 review P2 hardening ----------------------------------------------
+
+
+def test_failed_archive_is_downloaded_again_only_after_a_pause(
+    fast: Env, gate: Gate, audio_sources: dict[str, Path], monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    original = audio_sources["alac"].read_bytes()
+    gate.error = RuntimeError("磁盘已满")
+    gate.open.set()
+    web = fast.web(ADMIN)
+    assert web.post("/api/apple/ondemand/60101").json()["archiving"] is True
+    settled(fast)
+    assert web.get("/api/apple/ondemand/60101").json()["state"] == "failed"
+
+    # While the disk is still full, playing on works and costs no further download, whoever asks.
+    for headers in ({}, {"Range": "bytes=0-"}, {**IPHONE, "Range": "bytes=0-1"}):
+        assert original.startswith(play(fast, "60101", headers=headers).content)
+    assert web.post("/api/apple/ondemand/60101").json()["stream_url"] == "/api/apple/stream/60101"
+    assert len(fast.downloads) == 1
+
+    # Later a new play tries again, although the failed stream was in use all the time.
+    gate.error = None
+    monkeypatch.setattr(faststream, "RETRY_SECS", 0.0)
+    assert web.post("/api/apple/ondemand/60101").json()["ok"] is True
+    settled(fast)
+    assert web.get("/api/apple/ondemand/60101").json()["state"] == "ready"
+    assert len(fast.downloads) == 2
+
+
+def test_prefetch_takes_over_a_song_queued_by_album_completion(fast: Env) -> None:
+    configure(fast, ondemand_prefetch_count=1, auto_complete_album_mode="album_only")
+    open_album(fast)
+    second = fast.rt.ondemand.lookup_song("60102")
+    fast.rt.queue.enqueue_batch([{**second, "source": "album_autocomplete"}], user_id=fast.user("admin")["id"], priority=200)
+    queued = next(j for j in jobs(fast) if j["payload"]["apple_song_id"] == "60102")
+
+    play(fast, "60101")  # the queue itself does not run here, so only prefetching can download the next song
+    settled(fast)
+    assert fast.rt.ondemand.find_local({"apple_song_id": "60102"})
+    assert [(j["id"], j["status"]) for j in jobs(fast) if j["payload"]["apple_song_id"] == "60102"] == [(queued["id"], "succeeded")]
+    assert len(fast.downloads) == 2
+
+
+def test_status_of_another_apple_id_that_waited_for_the_same_download(fast: Env, gate: Gate) -> None:  # noqa: F811
+    twin = _song("77001", "别的版本", "王力宏", isrc="TW0000060101")
+    fast.catalog.albums["601"]["relationships"]["tracks"]["data"].append(twin)  # type: ignore[attr-defined]
+    downloading = threading.Event()
+    fast.before_download = lambda: downloading.wait(20)  # type: ignore[method-assign]
+    web = fast.web(ADMIN)
+    fast.rt.queue.enqueue_batch([fast.rt.ondemand.lookup_song("60101")])
+    with ThreadPoolExecutor(2) as pool:
+        job = pool.submit(fast.rt.queue.process_job, jobs(fast)[0]["id"])
+        until(lambda: fast.downloads)
+        asked = pool.submit(web.post, "/api/apple/ondemand/77001")
+        until(lambda: fast.rt.ondemand._wanted)  # nothing can be played yet, so the stream is not found by its ISRC
+        downloading.set()
+        assert asked.result(20).json()["archiving"] is True
+        assert web.get("/api/apple/ondemand/77001").json()["state"] == "archiving"
+        gate.open.set()
+        assert job.result(20)["ok"]
+    until(lambda: web.get("/api/apple/ondemand/77001").json()["state"] == "ready")
+    assert len(fast.downloads) == 1

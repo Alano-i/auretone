@@ -372,9 +372,12 @@ class JobQueueWorker:
         ).fetchall()
         return [{"id": r["id"], "status": r["status"], "payload": json.loads(r["payload_json"])} for r in rows]
 
-    def has_active_job(self, payload: dict[str, Any]) -> bool:
+    def has_active_job(self, payload: dict[str, Any], *, running_only: bool = False) -> bool:
         with self.db.read() as conn:
-            return bool(self._active_jobs_of(conn, payload))
+            active = self._active_jobs_of(conn, payload)
+        if running_only:
+            return any(j["status"] == "running" for j in active)
+        return bool(active)
 
     def is_running(self, job_id: str) -> bool:
         with self.db.read() as conn:

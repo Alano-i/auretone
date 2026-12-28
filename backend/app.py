@@ -912,7 +912,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     @app.get("/api/apple/ondemand/{adam_id}")
     def apple_ondemand_status(adam_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
         """Whether a song played on demand has reached the library. Never downloads anything."""
-        stream = rt.ondemand.streams.find([("id", adam_id)])
+        stream = rt.ondemand.streams.find([("id", adam_id)], include_failed=True)
         if stream and stream.archiving:
             return {"ok": True, "state": "archiving", "track": None}
         track = rt.ondemand.find_local({"apple_song_id": adam_id})

@@ -228,7 +228,7 @@ class OnDemandStreamService:
             return ready
         call = self._executor.submit(self._fetch_remote, clean_id, storefront=storefront, user=user, meta_hint=song)
         playback = await asyncio.wrap_future(call)
-        if playback.stream and not self.streams.attach(playback.stream, viewer):  # archived and gone in the meantime
+        if playback.stream and not self.streams.attach(playback.stream, viewer, [("id", clean_id)]):  # archived and gone in the meantime
             return Playback(track=await asyncio.to_thread(self._archived_row, playback.stream), fetched=True)
         return playback
 
@@ -512,8 +512,8 @@ class OnDemandStreamService:
             song = self.lookup_song(song_id.removeprefix("am-song-"), ctx.storefront)
             if self.find_local(song):
                 continue
-            # A song that is on its way already counts: otherwise every play would reach further ahead.
-            if not self.streams.find(recording_keys(song)) and not self.queue.has_active_job(song):
+            # Only a job actively downloading counts as on its way; queued auto-completion jobs are claimed by prefetch.
+            if not self.streams.find(recording_keys(song)) and not self.queue.has_active_job(song, running_only=True):
                 self._prefetcher.submit(self._prefetch, song, user)
             count -= 1
             if not count:

@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 RETAIN_SECS = 600.0  # after the last request, plus the song's length: players seek without further notice
 UNPLAYED_SECS = 60.0
 SWEEP_SECS = 30.0
+RETRY_SECS = 60.0  # after a failed archive: every new download costs daily quota, and the original still plays
 MAX_STREAMS = 64
 Key = tuple[str, str]
 
@@ -41,6 +42,7 @@ class FastStream:
     archive: Future[dict[str, Any]] = field(default_factory=Future)  # the library row, or why there is none
     viewers: set[str] = field(default_factory=set)
     last_used: float = field(default_factory=time.monotonic)
+    settled_at: float = 0.0
 
     @property
     def etag(self) -> str:
@@ -57,6 +59,11 @@ class FastStream:
     @property
     def failed(self) -> bool:
         return self.archive.done() and self.archive.exception() is not None
+
+    @property
+    def pending(self) -> bool:
+        """Whether this file is the one to play, as opposed to the library's or that of a new download."""
+        return self.archiving or (self.failed and time.monotonic() - self.settled_at < RETRY_SECS)
 
     def expires_at(self) -> float:
         idle = RETAIN_SECS + self.info["duration_ms"] / 1000 if self.viewers else UNPLAYED_SECS
@@ -119,10 +126,14 @@ class FastStreams:
                 self._janitor.start()
         return stream
 
-    def find(self, keys: list[Key]) -> FastStream | None:
-        """The stream of a recording that has no library file (yet)."""
+    def find(self, keys: list[Key], *, include_failed: bool = False) -> FastStream | None:
+        """The stream of a recording that has no library file (yet).
+
+        One whose archive failed is left out after ``RETRY_SECS``, so that the song is downloaded again, unless
+        ``include_failed`` is set (to report the failure).
+        """
         with self._lock:
-            return self._find(keys, archived=False)
+            return self._find_pending(keys, include_failed=include_failed)
 
     def select(self, keys: list[Key], viewer: str, *, partial: bool) -> FastStream | None:
         """The stream to answer a request of ``viewer`` with, or None if the library is the place to look.
@@ -130,25 +141,25 @@ class FastStreams:
         ``partial``: the client asks for a byte range, possibly of the original it already has other parts of.
         """
         with self._lock:
-            stream = self._find(keys, archived=False)
+            stream = self._find_pending(keys, include_failed=False)
             if not stream:
-                stream = self._find(keys, archived=True, viewer=viewer)
-                if stream and not partial:  # starts over, and will continue with the library file from now on
+                stream = self._find_settled(keys, viewer=viewer)
+                if stream and not partial:  # starts over, and will continue with the library file or a fresh retry
                     stream.viewers.discard(viewer)
                     stream = None
             if stream:
                 self._attach(stream, viewer, keys)
             return stream
 
-    def attach(self, stream: FastStream, viewer: str) -> bool:
+    def attach(self, stream: FastStream, viewer: str, keys: list[Key] = ()) -> bool:
         with self._lock:
             if stream not in self._streams:
                 return False
-            self._attach(stream, viewer, [])
+            self._attach(stream, viewer, list(keys))
             return True
 
     def settle(self, stream: FastStream, row: dict[str, Any] | None, error: Exception | None = None) -> None:
-        stream.last_used = time.monotonic()
+        stream.last_used = stream.settled_at = time.monotonic()
         if row:
             stream.archive.set_result(row)
         else:
@@ -161,10 +172,17 @@ class FastStreams:
 
     # ---- internals; the caller holds the lock ------------------------------
 
-    def _find(self, keys: list[Key], *, archived: bool, viewer: str = "") -> FastStream | None:
+    def _find_pending(self, keys: list[Key], *, include_failed: bool) -> FastStream | None:
         for key in keys:
             for stream in reversed(self._streams):
-                if key in stream.keys and stream.archived is archived and (not archived or viewer in stream.viewers):
+                if key in stream.keys and (stream.pending or (include_failed and stream.failed)):
+                    return stream
+        return None
+
+    def _find_settled(self, keys: list[Key], *, viewer: str) -> FastStream | None:
+        for key in keys:
+            for stream in reversed(self._streams):
+                if key in stream.keys and not stream.pending and viewer in stream.viewers:
                     return stream
         return None
 
