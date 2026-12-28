@@ -1,8 +1,10 @@
 """Maps the local library and the Apple Music catalog onto OpenSubsonic objects.
 
 IDs: ``trk_…`` local track, ``al-…`` album, ``ar-…`` artist, ``pl-…`` a user's playlist. Virtual ones are
-``am-song-<adamId>`` (a catalog song that is not in the library), ``am-chart-top-<storefront>`` and
-``am-pl-<storefront>-<playlistId>`` (read-only playlists), plus ``am-art-…`` / ``am-plart-…`` for their artwork.
+``am-song-<adamId>`` (a catalog song that is not in the library), ``am-artist-<storefront>-<artistId>`` and
+``am-album-<storefront>-<albumId>`` (browsable catalog artists and albums), ``am-chart-top-<storefront>`` and
+``am-pl-<storefront>-<playlistId>`` (read-only playlists), plus ``am-art-…``, ``am-artist-art-…``, ``am-album-art-…`` and
+``am-plart-…`` for their artwork.
 """
 
 from __future__ import annotations
@@ -15,19 +17,21 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict, defaultdict
-from concurrent.futures import Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, TypeVar
 
 from PIL import Image
 
 from backend.apple.amp_client import DISCOVER_TTL_SECS, resize_artwork
+from backend.apple.storefronts import STOREFRONT_COUNTRY_CODES
 from backend.pipeline.filters import normalize_artist_token, normalize_title
 from backend.pipeline.matcher import match_library_tracks, song_keys
 from backend.pipeline.ondemand import OnDemandError, SingleFlight
 from backend.streaming import audio_mime
-from backend.subsonic.protocol import ERR_NOT_FOUND, SubsonicError, iso_time
+from backend.subsonic.featured import CHART_SIZE, Slot
+from backend.subsonic.protocol import ERR_GENERIC, ERR_NOT_FOUND, SubsonicError, iso_time
 
 if TYPE_CHECKING:
     from backend.app import AuretoneRuntime
@@ -37,14 +41,19 @@ T = TypeVar("T")
 
 SUBSONIC_STOREFRONTS = ("TW", "US", "HK", "CN", "JP")
 APPLE_DEADLINE_SECS = 8.0  # mobile clients give up on slow answers; local results must still get through
-CURATED_PLAYLISTS = 6
-CHART_SIZE = 25
+CATALOG_SEARCH_LIMIT = 25  # Apple returns no more per kind
 COVER_SIZES = (160, 300, 600, 1200)
 COVER_CACHE_BYTES = 48 * 1024 * 1024
+ARTWORK_URLS = 5000
 ALBUM_LIMIT = 500
-SONG_ID_RE = re.compile(r"^am-song-([0-9]{1,20})$")
-CHART_ID_RE = re.compile(r"^am-chart-top-([a-z]{2})$")
-CURATED_ID_RE = re.compile(r"^am-pl-([a-z]{2})-(pl\.[A-Za-z0-9._-]+)$")
+SF_PATTERN = "|".join(sorted({cc.lower() for cc in STOREFRONT_COUNTRY_CODES.values()}))
+SONG_ID_RE = re.compile(r"^am-song-([0-9]{1,20})\Z")
+ARTIST_ID_RE = re.compile(rf"^am-artist-({SF_PATTERN})-([0-9]{{1,20}})\Z")
+ALBUM_ID_RE = re.compile(rf"^am-album-({SF_PATTERN})-([0-9]{{1,20}})\Z")
+# Some clients request covers by the ID of the artist or album itself.
+CATALOG_ART_ID_RE = re.compile(rf"^am-(artist|album)(?:-art)?-({SF_PATTERN})-([0-9]{{1,20}})\Z")
+CHART_ID_RE = re.compile(rf"^am-chart-top-({SF_PATTERN})\Z")
+CURATED_ID_RE = re.compile(rf"^am-pl-({SF_PATTERN})-(pl\.[A-Za-z0-9._-]+)\Z")
 
 
 def _digest(*parts: str) -> str:
@@ -57,6 +66,14 @@ def album_id(artist_norm: str, album: str) -> str:
 
 def artist_id(artist_norm: str) -> str:
     return "ar-" + _digest(artist_norm)
+
+
+def catalog_artist_id(sf: str, apple_id: str) -> str | None:
+    return f"am-artist-{sf.lower()}-{apple_id}" if apple_id else None
+
+
+def catalog_album_id(sf: str, apple_id: str) -> str | None:
+    return f"am-album-{sf.lower()}-{apple_id}" if apple_id else None
 
 
 def _year(date: str) -> int | None:
@@ -101,6 +118,19 @@ class Snapshot:
     generation: int
     albums: dict[str, Album]
     artists: dict[str, Artist]
+    albums_by_name: dict[tuple[str, str], Album]  # keyed by normalized artist and title
+
+    def find_album(self, artist: str, name: str) -> Album | None:
+        return self.albums_by_name.get((normalize_artist_token(artist), normalize_title(name)))
+
+
+@dataclass(frozen=True)
+class SearchHits:
+    """Catalog search results. Entries are local objects where the library has them, else catalog metadata."""
+
+    artists: list[Artist | dict[str, Any]] = field(default_factory=list)
+    albums: list[Album | dict[str, Any]] = field(default_factory=list)
+    songs: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -123,6 +153,8 @@ class SubsonicLibrary:
         self._covers: OrderedDict[tuple[str, int], bytes] = OrderedDict()
         self._covers_lock = threading.Lock()
         self._cover_flights = SingleFlight()
+        self._artwork: OrderedDict[str, str] = OrderedDict()  # cover ID -> URL of artists and albums shown to clients
+        self._artwork_lock = threading.Lock()
 
     # ---- local albums, artists and per-user marks -------------------------
 
@@ -165,7 +197,8 @@ class SubsonicLibrary:
         for norm, items in by_artist.items():
             items.sort(key=lambda a: (a.year or 0, a.name), reverse=True)
             artists[artist_id(norm)] = Artist(artist_id(norm), norm, items[0].artist, items[0].initial, tuple(items))
-        self._snapshot = Snapshot(generation, albums, artists)
+        by_name = {(a.artist_norm, normalize_title(a.name)): a for a in albums.values()}
+        self._snapshot = Snapshot(generation, albums, artists, by_name)
         return self._snapshot
 
     def album(self, id_: str) -> Album:
@@ -269,9 +302,11 @@ class SubsonicLibrary:
     def virtual_song_object(self, song: dict[str, Any]) -> dict[str, Any]:
         """A catalog song that is not in the library; streaming it fetches it."""
         suffix = "m4a" if self.rt.queue.current_settings().get("output_format") == "alac" else "flac"
-        sid = song["apple_song_id"]
+        sid, sf = song["apple_song_id"], song["storefront"]
+        alb_id, art_id = catalog_album_id(sf, song["album_id"]), catalog_artist_id(sf, song["artist_id"])
         return {
             "id": f"am-song-{sid}",
+            "parent": alb_id,
             "isDir": False,
             "title": song["title"],
             "album": song["album"],
@@ -285,10 +320,13 @@ class SubsonicLibrary:
             "suffix": suffix,
             "duration": round(song["duration_ms"] / 1000),
             "isVideo": False,
+            "albumId": alb_id,
+            "artistId": art_id,
             "type": "music",
             "mediaType": "song",
             "isrc": [song["isrc"]] if song["isrc"] else [],
             "genres": [{"name": song["genre"]}] if song["genre"] else [],
+            "artists": [{"id": art_id, "name": song["artist"]}] if art_id else [],
             "displayArtist": song["artist"],
             "displayAlbumArtist": song["album_artist"],
         }
@@ -328,6 +366,110 @@ class SubsonicLibrary:
             "albumCount": len(artist.albums),
             "starred": iso_time(starred) if starred else None,
         }
+
+    # ---- catalog artists and albums ---------------------------------------
+
+    def _remember_artwork(self, cover_id: str, url: str) -> str | None:
+        """Note the image behind a cover ID a client is about to request, so that this takes no further lookup."""
+        if not url:
+            return None
+        with self._artwork_lock:
+            self._artwork[cover_id] = url
+            self._artwork.move_to_end(cover_id)
+            while len(self._artwork) > ARTWORK_URLS:
+                self._artwork.popitem(last=False)
+        return cover_id
+
+    def catalog_artist_object(self, artist: dict[str, Any]) -> dict[str, Any]:
+        key = f"{artist['storefront'].lower()}-{artist['artist_id']}"
+        return {
+            "id": f"am-artist-{key}",
+            "name": artist["name"],
+            "coverArt": self._remember_artwork(f"am-artist-art-{key}", artist["cover_url"]),
+            "albumCount": len(artist["albums"]) if "albums" in artist else artist["album_count"],
+        }
+
+    def catalog_album_object(self, album: dict[str, Any], *, artist_apple_id: str = "") -> dict[str, Any]:
+        key = f"{album['storefront'].lower()}-{album['album_id']}"
+        art_id = catalog_artist_id(album["storefront"], album["artist_id"] or artist_apple_id)
+        tracks = album.get("tracks") or []
+        released = album["release_date"]
+        return {
+            "id": f"am-album-{key}",
+            "name": album["name"],
+            "artist": album["artist"],
+            "artistId": art_id,
+            "coverArt": self._remember_artwork(f"am-album-art-{key}", album["cover_url"]),
+            "songCount": len(tracks) or album["track_count"],
+            "duration": round(sum(t["duration_ms"] for t in tracks) / 1000),
+            # Mandatory, and clients sort by it: an album that is not in the library dates from its release.
+            "created": f"{released}T00:00:00Z" if re.fullmatch(r"\d{4}-\d\d-\d\d", released) else iso_time(0),
+            "year": _year(released),
+            "genre": album["genre"] or None,
+            "genres": [{"name": album["genre"]}] if album["genre"] else [],
+            "artists": [{"id": art_id, "name": album["artist"]}] if art_id else [],
+            "displayArtist": album["artist"],
+        }
+
+    def any_artist_object(self, artist: Artist | dict[str, Any], marks: UserMarks) -> dict[str, Any]:
+        return self.artist_object(artist, marks) if isinstance(artist, Artist) else self.catalog_artist_object(artist)
+
+    def any_album_object(
+        self, album: Album | dict[str, Any], marks: UserMarks, *, folder: bool = False, artist_apple_id: str = ""
+    ) -> dict[str, Any]:
+        if isinstance(album, Album):
+            return self.album_directory(album, marks) if folder else self.album_object(album, marks)
+        item = self.catalog_album_object(album, artist_apple_id=artist_apple_id)
+        if folder:
+            item |= {"parent": item["artistId"], "isDir": True, "title": album["name"], "album": album["name"]}
+        return item
+
+    def _catalog(self, load: Callable[[], T | None], missing: str) -> T:
+        """Run a catalog request a client is waiting for: "not found" and "Apple is unreachable" are different errors."""
+        failed = object()
+        result = self._within_deadline(load, failed)
+        if result is failed:
+            raise SubsonicError(ERR_GENERIC, "Apple Music 目录暂时不可用，请稍后再试")
+        if result is None:
+            raise SubsonicError(ERR_NOT_FOUND, missing)
+        return result  # type: ignore[return-value]
+
+    def catalog_artist(self, id_: str) -> dict[str, Any]:
+        """Catalog artist with ``albums``, each of which is a local ``Album`` once the library has all its songs."""
+        match = ARTIST_ID_RE.match(id_)
+        if not match:
+            raise SubsonicError(ERR_NOT_FOUND, "艺人不存在")
+        sf, lang = match.group(1).upper(), self.rt.ondemand.metadata_lang()
+        artist = self._catalog(lambda: self.rt.amp.cached_artist(match.group(2), sf, lang), "艺人不存在")
+        snap = self.snapshot()
+        albums: list[Album | dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for album in artist["albums"]:
+            key = (normalize_artist_token(album["artist"]), normalize_title(album["name"]))
+            if key in seen:  # e.g. the explicit and the clean edition
+                continue
+            seen.add(key)
+            local = snap.albums_by_name.get(key)
+            # Playing one song on demand creates a local album of one song; the rest must stay within reach.
+            albums.append(local if local and local.song_count >= album["track_count"] else album)
+        return {**artist, "albums": albums}
+
+    def catalog_album(self, id_: str) -> dict[str, Any]:
+        """Catalog album with its ``tracks``."""
+        match = ALBUM_ID_RE.match(id_)
+        if not match:
+            raise SubsonicError(ERR_NOT_FOUND, "专辑不存在")
+        sf, lang = match.group(1).upper(), self.rt.ondemand.metadata_lang()
+        return self._catalog(lambda: self.rt.amp.cached_album(match.group(2), sf, lang), "专辑不存在")
+
+    def catalog_album_songs(self, album: dict[str, Any], marks: UserMarks) -> list[dict[str, Any]]:
+        return [self.any_song_object(item, marks) for item in self.merge_library(album["tracks"])]
+
+    @staticmethod
+    def artwork_urls(url: str) -> dict[str, str]:
+        """Links of artistInfo and albumInfo. Clients load them from Apple's public CDN directly."""
+        sizes = {"smallImageUrl": 160, "mediumImageUrl": 300, "largeImageUrl": 1200}
+        return {name: resize_artwork(url, px) for name, px in sizes.items()} if url.startswith("https://") else {}
 
     # ---- tracks -----------------------------------------------------------
 
@@ -410,13 +552,58 @@ class SubsonicLibrary:
             key=lambda a: a.name,
         )
 
-    def search_online(self, query: str, limit: int) -> list[dict[str, Any]]:
-        """Catalog hits as song objects' sources: a local row if the song is in the library but the local search
-        missed it (e.g. other script or spelling), otherwise catalog metadata. Empty if Apple is unreachable."""
+    def search_online(self, query: str, *, artists: int, albums: int, songs: int) -> SearchHits:
+        """Catalog hits the local search did not list already; empty if Apple is unreachable.
+
+        A hit that is in the library after all (found by another script or spelling) comes back as its local object.
+        """
         sf, lang = self.storefront(), self.rt.ondemand.metadata_lang()
-        songs = self._within_deadline(lambda: self.rt.amp.search_songs(query, sf, lang, limit), [])
+        page = self._within_deadline(
+            lambda: self.rt.amp.search_catalog(query, sf, lang, artist_limit=artists, album_limit=albums, song_limit=songs), None
+        )
+        if not page:
+            return SearchHits()
+        merged = self.merge_library(page["songs"])
+        # Apple may spell an artist differently (周杰倫 / 周杰伦); songs that are in the library tell who it is.
+        aliases = {
+            song["artist_id"]: row["album_artist_norm"]
+            for song, row in zip(page["songs"], merged)
+            if "file_path" in row and song["artist_id"] and song["artist"] == song["album_artist"]
+        }
+        return SearchHits(
+            self._new_artists(query, page["artists"], aliases),
+            self._new_albums(query, page["albums"], aliases),
+            self._new_songs(query, merged),
+        )
+
+    def _new_artists(self, query: str, found: list[dict[str, Any]], aliases: dict[str, str]) -> list[Artist | dict[str, Any]]:
+        local = self.snapshot().artists
+        listed = {a.id for a in self.search_artists(query)}
+        out: list[Artist | dict[str, Any]] = []
+        for item in found:
+            norms = (normalize_artist_token(item["name"]), aliases.get(item["artist_id"]))
+            match = next((local[artist_id(n)] for n in norms if n and artist_id(n) in local), None)
+            if match is None:
+                out.append(item)
+            elif match.id not in listed:
+                listed.add(match.id)
+                out.append(match)
+        return out
+
+    def _new_albums(self, query: str, found: list[dict[str, Any]], aliases: dict[str, str]) -> list[Album | dict[str, Any]]:
+        snap = self.snapshot()
+        listed: set[Any] = {a.id for a in self.search_albums(query)}
+        out: list[Album | dict[str, Any]] = []
+        for item in found:
+            match = snap.find_album(aliases.get(item["artist_id"]) or item["artist"], item["name"])
+            key = match.id if match else (normalize_artist_token(item["artist"]), normalize_title(item["name"]))
+            if key not in listed:
+                listed.add(key)
+                out.append(match or item)
+        return out
+
+    def _new_songs(self, query: str, merged: list[dict[str, Any]]) -> list[dict[str, Any]]:
         clause, args = self._track_filter(query)
-        merged = self.merge_library(songs)
         matched = [m["id"] for m in merged if "file_path" in m]
         with self.db.read() as conn:
             already_listed = {
@@ -458,8 +645,21 @@ class SubsonicLibrary:
         """Song object for an item of ``merge_library``."""
         return self.song_object(item, marks) if "file_path" in item else self.virtual_song_object(item)
 
-    def _virtual_playlist(self, id_: str, name: str, comment: str, cover: str | None, songs: list[dict[str, Any]]) -> dict[str, Any]:
+    def chart_storefronts(self) -> list[str]:
+        """Storefronts whose top songs charts clients see: the admin's selection, else the one everything else uses."""
+        chosen = self.rt.queue.current_settings().get("subsonic_chart_storefronts")
+        valid = [sf for sf in chosen if sf in SUBSONIC_STOREFRONTS] if isinstance(chosen, list) else []
+        return valid or [self.storefront()]
+
+    def warm_playlists(self) -> None:
+        self.rt.featured.warm(self.chart_storefronts(), self.storefront(), self.rt.ondemand.metadata_lang())
+
+    def _virtual_playlist(
+        self, id_: str, name: str, comment: str, cover: str | None, songs: list[dict[str, Any]], slot: Slot
+    ) -> dict[str, Any]:
+        """``songs`` may be empty while they are still loading; `changed` then moves on once they are there."""
         now = int(time.time())
+        changed = iso_time(int(slot.changed_at) if slot.changed_at else now - now % 86400)
         return {
             "id": id_,
             "name": name,
@@ -469,71 +669,64 @@ class SubsonicLibrary:
             "readonly": True,
             "songCount": len(songs),
             "duration": round(sum(s["duration_ms"] for s in songs) / 1000),
-            "created": iso_time(now - now % 86400),
-            "changed": iso_time(now - now % 86400),
+            "created": changed,
+            "changed": changed,
             "validUntil": iso_time(now + int(DISCOVER_TTL_SECS)),
             "coverArt": cover,
         }
 
-    def _chart_playlist(self, sf: str, songs: list[dict[str, Any]]) -> dict[str, Any]:
+    def _chart_playlist(self, sf: str, slot: Slot) -> dict[str, Any]:
         low = sf.lower()
         return self._virtual_playlist(
             f"am-chart-top-{low}",
             f"[榜单] 热门单曲 Top {CHART_SIZE} ({sf})",
             f"Apple Music {sf} 官方热门单曲榜",
             f"am-plart-chart-{low}",
-            songs,
+            slot.value or [],
+            slot,
         )
 
-    def _curated_playlist(self, sf: str, playlist: dict[str, Any], detail: dict[str, Any] | None) -> dict[str, Any]:
+    def _curated_playlist(self, sf: str, playlist: dict[str, Any], slot: Slot) -> dict[str, Any]:
         low, pid = sf.lower(), playlist["playlist_id"]
         return self._virtual_playlist(
             f"am-pl-{low}-{pid}",
             f"[精选] {playlist.get('name') or playlist['title']}",
             playlist.get("description") or playlist.get("curator_name") or playlist.get("curator") or "",
             f"am-plart-{low}-{pid}" if playlist["cover_url"] else None,
-            detail["tracks"] if detail else [],
+            slot.value["tracks"] if slot.value else [],
+            slot,
         )
 
     def virtual_playlists(self) -> list[dict[str, Any]]:
-        """The storefront's top songs chart and its hottest curated playlists; empty if Apple is unreachable."""
-        started = time.monotonic()
-        sf, lang = self.storefront(), self.rt.ondemand.metadata_lang()
-        page = self._within_deadline(lambda: self.rt.amp.discover_catalog("featured", sf, lang), None)
-        if not page:
-            return []
-        out = [self._chart_playlist(sf, page["songs"][:CHART_SIZE])] if page["songs"] else []
-        curated = page["playlists"][:CURATED_PLAYLISTS]
-        # Song counts are mandatory but only known from the details, which also makes opening a playlist instant.
-        loads: list[Future[Any]] = [
-            self._apple_pool.submit(self.rt.amp.cached_playlist_detail, p["playlist_id"], sf, lang) for p in curated
-        ]
-        wait(loads, timeout=max(0.5, APPLE_DEADLINE_SECS - (time.monotonic() - started)))
-        for playlist, load in zip(curated, loads):
-            detail = load.result() if load.done() and not load.exception() else None
-            out.append(self._curated_playlist(sf, playlist, detail))
-        return out
+        """Top songs charts and official curated playlists; empty if Apple is unreachable."""
+        sf, deadline = self.storefront(), time.monotonic() + APPLE_DEADLINE_SECS
+        charts, curated = self.rt.featured.overview(self.chart_storefronts(), sf, self.rt.ondemand.metadata_lang(), deadline)
+        reachable = bool(curated) or any(slot.value for _, slot in charts)
+        # A chart that is late, as opposed to failed or empty, is listed without songs: it will be there when opened.
+        out = [self._chart_playlist(csf, slot) for csf, slot in charts if slot.value or (reachable and slot.pending)]
+        return out + [self._curated_playlist(sf, playlist, slot) for playlist, slot in curated]
 
     @staticmethod
     def is_virtual_playlist(id_: str) -> bool:
         return id_.startswith(("am-chart-", "am-pl-"))
 
     def virtual_playlist(self, id_: str, marks: UserMarks) -> dict[str, Any]:
-        lang = self.rt.ondemand.metadata_lang()
+        lang, deadline = self.rt.ondemand.metadata_lang(), time.monotonic() + APPLE_DEADLINE_SECS
         chart, curated = CHART_ID_RE.match(id_), CURATED_ID_RE.match(id_)
         if chart:
             sf = chart.group(1).upper()
-            songs = self.rt.amp.charts(sf, lang)["songs"][:CHART_SIZE]
-            head = self._chart_playlist(sf, songs)
+            slot = self.rt.featured.chart(sf, lang, deadline)
         elif curated:
             sf = curated.group(1).upper()
-            detail = self.rt.amp.cached_playlist_detail(curated.group(2), sf, lang)
-            if not detail:
-                raise SubsonicError(ERR_NOT_FOUND, "歌单不存在")
-            songs = detail["tracks"]
-            head = self._curated_playlist(sf, detail, detail)
+            slot = self.rt.featured.detail(sf, curated.group(2), lang, deadline)
         else:
             raise SubsonicError(ERR_NOT_FOUND, "歌单不存在")
+        if slot.missing:
+            raise SubsonicError(ERR_NOT_FOUND, "歌单不存在")
+        if slot.value is None:
+            raise SubsonicError(ERR_GENERIC, "Apple Music 目录暂时不可用，请稍后再试")
+        head = self._chart_playlist(sf, slot) if chart else self._curated_playlist(sf, slot.value, slot)
+        songs = slot.value if chart else slot.value["tracks"]
         return {**head, "entry": [self.any_song_object(item, marks) for item in self.merge_library(songs)]}
 
     # ---- cover art --------------------------------------------------------
@@ -541,7 +734,8 @@ class SubsonicLibrary:
     def cover(self, id_: str, size: int) -> tuple[bytes, str]:
         """Return (image bytes, MIME type) of any cover ID, scaled to the nearest useful size."""
         px = next((s for s in COVER_SIZES if s >= size), COVER_SIZES[-1]) if size else COVER_SIZES[-1]
-        source = self._catalog_cover_url(id_) if id_.startswith(("am-art-", "am-plart-")) else self._local_cover_hash(id_)
+        catalog = id_.startswith(("am-art-", "am-plart-", "am-artist-", "am-album-"))
+        source = self._catalog_cover_url(id_) if catalog else self._local_cover_hash(id_)
         if not source:
             raise SubsonicError(ERR_NOT_FOUND, "封面不存在")
         key = (source, px)
@@ -598,17 +792,25 @@ class SubsonicLibrary:
         return self.require_track(id_)["cover_hash"]
 
     def _catalog_cover_url(self, id_: str) -> str:
-        lang = self.rt.ondemand.metadata_lang()
+        lang, deadline = self.rt.ondemand.metadata_lang(), time.monotonic() + APPLE_DEADLINE_SECS
         song = re.fullmatch(r"am-art-([0-9]{1,20})", id_)
-        chart = re.fullmatch(r"am-plart-chart-([a-z]{2})", id_)
+        entity = CATALOG_ART_ID_RE.match(id_)
+        chart = CHART_ID_RE.match(id_.replace("am-plart-chart-", "am-chart-top-", 1))
         curated = CURATED_ID_RE.match(id_.replace("am-plart-", "am-pl-", 1))
         try:
             if song:
                 return self.rt.ondemand.lookup_song(song.group(1))["cover_url"]
+            if entity:
+                kind, sf, apple_id = entity.groups()
+                with self._artwork_lock:
+                    known = self._artwork.get(f"am-{kind}-art-{sf}-{apple_id}")
+                load = self.rt.amp.artist_detail if kind == "artist" else self.rt.amp.cached_album
+                return known or (load(apple_id, sf.upper(), lang) or {}).get("cover_url", "")
             if chart:
-                return next((s["cover_url"] for s in self.rt.amp.charts(chart.group(1), lang)["songs"] if s["cover_url"]), "")
+                songs = self.rt.featured.chart(chart.group(1).upper(), lang, deadline).value or []
+                return next((s["cover_url"] for s in songs if s["cover_url"]), "")
             if curated:
-                detail = self.rt.amp.cached_playlist_detail(curated.group(2), curated.group(1).upper(), lang)
+                detail = self.rt.featured.detail(curated.group(1).upper(), curated.group(2), lang, deadline).value
                 return detail["cover_url"] if detail else ""
         except Exception as exc:
             logger.warning("Resolving Apple artwork %s failed: %s", id_, exc)

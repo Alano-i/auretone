@@ -210,6 +210,7 @@ class JobQueueWorker:
             "last_auto_sync_at": 0,
             "theme": "auto",
             "subsonic_storefront": "",  # charts and searches in OpenSubsonic clients; "" follows the preferred account
+            "subsonic_chart_storefronts": [],  # top songs charts to list there; empty means just the one of subsonic_storefront
         }
 
     def current_settings(self) -> dict[str, Any]:

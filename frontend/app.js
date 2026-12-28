@@ -2153,6 +2153,8 @@ function bindAccountModals() {
   });
 }
 
+const SUBSONIC_SFS = ["TW", "US", "HK", "CN", "JP"]; // storefronts offered for OpenSubsonic clients
+
 async function renderSettings(root) {
   const [accRes, setRes, usrRes, tokRes] = await Promise.all([
     apiFetch("/api/accounts"),
@@ -2236,10 +2238,17 @@ async function renderSettings(root) {
           <span>OpenSubsonic 客户端榜单映射区服</span>
           <select id="cfgSubsonicSf">
             <option value="">跟随首选账号区服</option>
-            ${["TW", "US", "HK", "CN", "JP"].map((id) => `<option value="${id}" ${s.subsonic_storefront === id ? "selected" : ""}>${esc(SF_LABELS.get(id))}</option>`).join("")}
+            ${SUBSONIC_SFS.map((id) => `<option value="${id}" ${s.subsonic_storefront === id ? "selected" : ""}>${esc(SF_LABELS.get(id))}</option>`).join("")}
           </select>
-          <span class="field-hint">决定 Arpeggi 等客户端歌单页里的 [榜单] / [精选] 与在线搜索来自哪个地区。</span>
+          <span class="field-hint">决定 Arpeggi 等客户端歌单页里的 [精选] 歌单、在线搜索与默认 [榜单] 来自哪个地区。</span>
         </label>
+        <fieldset class="field" style="flex:1;min-width:260px;">
+          <legend>客户端展示的 Top 50 热门单曲榜（可多选）</legend>
+          <div class="check-row" id="cfgChartSfs">
+            ${SUBSONIC_SFS.map((id) => `<label><input type="checkbox" value="${id}" ${s.subsonic_chart_storefronts.includes(id) ? "checked" : ""} /> ${esc(SF_LABELS.get(id))}</label>`).join("")}
+          </div>
+          <span class="field-hint">勾选后，客户端歌单页顶部依次展示这些地区的榜单；全部不选则只展示「榜单映射区服」的一张。</span>
+        </fieldset>
       </div>
       <div class="check-row">
         <label><input type="checkbox" id="cfgAutoSync" ${s.auto_sync_subscriptions ? "checked" : ""} /> 定时自动同步已启用的订阅歌手，发现新歌与缺口</label>
@@ -2351,6 +2360,7 @@ async function renderSettings(root) {
         auto_sync_interval_hours: numOr($("cfgAutoSyncHours").value, 24),
         auto_enqueue_synced: $("cfgAutoEnqueue").checked,
         subsonic_storefront: $("cfgSubsonicSf").value,
+        subsonic_chart_storefronts: Array.from($("cfgChartSfs").querySelectorAll("input:checked"), (c) => c.value),
       },
     });
     $("cfgAutoSyncHours").value = saved.settings.auto_sync_interval_hours; // the server clamps it to 6–168

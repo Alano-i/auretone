@@ -171,6 +171,32 @@ def normalize_amp_playlist(item: dict[str, Any], storefront: str) -> dict[str, A
     }
 
 
+def _id_from_url(url: object, kind: str) -> str:
+    """The numeric ID in an Apple Music link such as …/album/<name>/<id>?i=… or …/artist/<name>/<id>."""
+    match = re.search(rf"/{kind}/(?:[^/?#]+/)?(?:id)?([0-9]{{1,20}})(?:[?#]|$)", str(url or ""))
+    return match.group(1) if match else ""
+
+
+def normalize_amp_artist(item: dict[str, Any], storefront: str, size: int = 400) -> dict[str, Any] | None:
+    attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
+    aid = str(item.get("id") or "").strip()
+    name = clean_one_line(attrs.get("name"), 200)
+    if not aid.isdigit() or not name:
+        return None
+    genres = attrs.get("genreNames") if isinstance(attrs.get("genreNames"), list) else []
+    rels = item.get("relationships") if isinstance(item.get("relationships"), dict) else {}
+    albums = rels["albums"].get("data") if isinstance(rels.get("albums"), dict) else None
+    return {
+        "artist_id": aid,
+        "name": name,
+        "genre": clean_one_line(genres[0] if genres else "", 80),
+        "cover_url": _artwork_url(attrs, size),
+        "storefront": storefront.upper(),
+        "album_count": len(albums) if isinstance(albums, list) else 0,  # Apple lists no more than the first 25
+        "bio": _plain_text(attrs.get("artistBio"), 2000),
+    }
+
+
 def normalize_amp_album_card(item: dict[str, Any], storefront: str) -> dict[str, Any] | None:
     attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
     cid = str(item.get("id") or "").strip()
@@ -188,6 +214,22 @@ def normalize_amp_album_card(item: dict[str, Any], storefront: str) -> dict[str,
         "cover_url": _artwork_url(attrs, 500),
         "url": _strip_lang_query(attrs.get("url")) or f"https://music.apple.com/{storefront.lower()}/album/{cid}",
         "storefront": storefront.upper(),
+    }
+
+
+def normalize_amp_album(item: dict[str, Any], storefront: str) -> dict[str, Any] | None:
+    """An album card with the details needed to browse it. ``artist_id`` is empty for collaborations."""
+    card = normalize_amp_album_card(item, storefront)
+    if not card:
+        return None
+    attrs = item["attributes"]
+    genres = attrs.get("genreNames") if isinstance(attrs.get("genreNames"), list) else []
+    return {
+        **card,
+        "artist": card["artist_name"],
+        "artist_id": _id_from_url(attrs.get("artistUrl"), "artist"),
+        "genre": clean_one_line(genres[0] if genres else "", 80),
+        "cover_url": _artwork_url(attrs, 600),
     }
 
 
@@ -242,7 +284,9 @@ def normalize_amp_song(song: dict[str, Any], storefront: str, lang: str) -> dict
         "title": title,
         "artist": artist,
         "artists": [artist],
+        "artist_id": _id_from_url(attrs.get("artistUrl"), "artist"),
         "album": clean_one_line(attrs.get("albumName"), 300),
+        "album_id": _id_from_url(view_url, "album"),
         "album_artist": clean_one_line(attrs.get("albumArtistName") or artist, 200),
         "isrc": clean_one_line(attrs.get("isrc"), 32),
         "release_date": str(attrs.get("releaseDate") or "")[:10],
@@ -348,11 +392,40 @@ class AmpCatalogClient:
             return hit[1]
         with self._cache_lock:
             self._cache[key] = (now, val)
-            if len(self._cache) > 512:
+            if len(self._cache) > 1024:
                 oldest = sorted(self._cache.items(), key=lambda kv: kv[1][0])[:128]
                 for k, _ in oldest:
                     self._cache.pop(k, None)
         return val
+
+    def search_catalog(
+        self, query: str, storefront: str, lang: str, *, artist_limit: int = 10, album_limit: int = 10, song_limit: int = 10
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Artists, albums and songs matching a query, fetched with a single request. A limit of 0 leaves a kind out."""
+        cc = (storefront or "US").lower()
+        limits = {"artists": min(25, artist_limit), "albums": min(25, album_limit), "songs": min(25, song_limit)}
+        types = [kind for kind, limit in limits.items() if limit > 0]
+        normalize: dict[str, Callable[[dict[str, Any]], dict[str, Any] | None]] = {
+            "artists": lambda item: normalize_amp_artist(item, cc),
+            "albums": lambda item: normalize_amp_album(item, cc),
+            "songs": lambda item: normalize_amp_song(item, cc, lang),
+        }
+        found: dict[str, list[dict[str, Any]]] = {kind: [] for kind in limits}
+        if not types:
+            return found
+
+        def _load() -> dict[str, Any]:
+            params = {"term": query, "types": ",".join(types), "limit": "25", "extend": "artistUrl", "l": lang}
+            results = self._get_json(f"/v1/catalog/{cc}/search", params).get("results")
+            out: dict[str, Any] = {}
+            for kind in types:
+                group = results.get(kind) if isinstance(results, dict) else None
+                data = group.get("data") if isinstance(group, dict) else None
+                out[kind] = [x for x in (normalize[kind](d) for d in data or [] if isinstance(d, dict)) if x]
+            return out
+
+        page = self._cached(("search_catalog", query, cc, lang, *types), 300.0, _load, stale_on_error=True)
+        return found | {kind: items[: limits[kind]] for kind, items in page.items()}
 
     def search_songs(self, query: str, storefront: str, lang: str, limit: int = 20) -> list[dict[str, Any]]:
         cc = (storefront or "US").lower()
@@ -384,7 +457,7 @@ class AmpCatalogClient:
         lim = max(1, min(50, int(limit)))
 
         def _fetch(types: str) -> dict[str, Any]:
-            parsed = self._get_json(f"/v1/catalog/{cc}/charts", {"types": types, "limit": str(lim), "l": lang})
+            parsed = self._get_json(f"/v1/catalog/{cc}/charts", {"types": types, "limit": str(lim), "extend": "artistUrl", "l": lang})
             return parsed.get("results") if isinstance(parsed.get("results"), dict) else {}
 
         def _load() -> dict[str, Any]:
@@ -481,28 +554,7 @@ class AmpCatalogClient:
         lim = max(1, min(25, int(limit)))
         parsed = self._get_json(f"/v1/catalog/{cc}/search", {"term": query, "types": "artists", "limit": str(lim), "l": lang})
         raw = (((parsed.get("results") or {}).get("artists") or {}).get("data")) or []
-        items: list[dict[str, Any]] = []
-        for item in raw:
-            if not isinstance(item, dict):
-                continue
-            aid = str(item.get("id") or "").strip()
-            attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
-            name = clean_one_line(attrs.get("name"), 200)
-            if not aid or not name:
-                continue
-            genres = attrs.get("genreNames") if isinstance(attrs.get("genreNames"), list) else []
-            art = attrs.get("artwork") if isinstance(attrs.get("artwork"), dict) else {}
-            cover = str(art.get("url") or "").replace("{w}", "400").replace("{h}", "400")
-            items.append(
-                {
-                    "artist_id": aid,
-                    "name": name,
-                    "genre": clean_one_line(genres[0] if genres else "", 80),
-                    "cover_url": cover,
-                    "storefront": storefront.upper(),
-                }
-            )
-        return items
+        return [x for x in (normalize_amp_artist(a, cc) for a in raw if isinstance(a, dict)) if x]
 
     def artist_albums(self, artist_id: str, storefront: str, lang: str, limit: int = 200) -> list[dict[str, Any]]:
         cc = (storefront or "US").lower()
@@ -515,31 +567,21 @@ class AmpCatalogClient:
             page = min(100, limit - offset)
             parsed = self._get_json(
                 f"/v1/catalog/{cc}/artists/{aid}/albums",
-                {"limit": str(page), "offset": str(offset), "l": lang},
+                {"limit": str(page), "offset": str(offset), "extend": "artistUrl", "l": lang},
             )
             data = parsed.get("data") if isinstance(parsed.get("data"), list) else []
             if not data:
                 break
             for item in data:
-                if not isinstance(item, dict):
+                album = normalize_amp_album(item, cc) if isinstance(item, dict) else None
+                if not album:
                     continue
-                cid = str(item.get("id") or "").strip()
-                attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
-                name = clean_one_line(attrs.get("name"), 300)
-                if not cid or not name:
-                    continue
-                art = attrs.get("artwork") if isinstance(attrs.get("artwork"), dict) else {}
-                cover = str(art.get("url") or "").replace("{w}", "600").replace("{h}", "600")
+                attrs = item["attributes"]
                 albums.append(
                     {
-                        "album_id": cid,
-                        "name": name,
-                        "artist": clean_one_line(attrs.get("artistName"), 200),
-                        "track_count": int(attrs.get("trackCount") or 0),
-                        "release_date": str(attrs.get("releaseDate") or "")[:10],
+                        **album,
                         "is_single": bool(attrs.get("isSingle")),
                         "is_compilation": bool(attrs.get("isCompilation")),
-                        "cover_url": cover,
                         "view_url": str(attrs.get("url") or ""),
                     }
                 )
@@ -578,7 +620,7 @@ class AmpCatalogClient:
         sid = re.sub(r"\D", "", str(song_id or ""))
         if not sid:
             return None
-        parsed = self._get_json(f"/v1/catalog/{cc}/songs/{sid}", {"l": lang})
+        parsed = self._get_json(f"/v1/catalog/{cc}/songs/{sid}", {"extend": "artistUrl", "l": lang})
         data = parsed.get("data") if isinstance(parsed.get("data"), list) else []
         if data and isinstance(data[0], dict):
             return normalize_amp_song(data[0], storefront.upper(), lang)
@@ -589,47 +631,55 @@ class AmpCatalogClient:
         aid = re.sub(r"\D", "", str(artist_id or ""))
         if not aid:
             return None
-        parsed = self._get_json(f"/v1/catalog/{cc}/artists/{aid}", {"l": lang})
+        parsed = self._get_json(f"/v1/catalog/{cc}/artists/{aid}", {"extend": "artistBio", "l": lang})
         data = parsed.get("data") if isinstance(parsed.get("data"), list) else []
-        if not data or not isinstance(data[0], dict):
-            return None
-        attrs = data[0].get("attributes") if isinstance(data[0].get("attributes"), dict) else {}
-        art = attrs.get("artwork") if isinstance(attrs.get("artwork"), dict) else {}
-        genres = attrs.get("genreNames") if isinstance(attrs.get("genreNames"), list) else []
-        return {
-            "artist_id": aid,
-            "name": clean_one_line(attrs.get("name"), 200) or aid,
-            "genre": clean_one_line(genres[0] if genres else "", 80),
-            "cover_url": str(art.get("url") or "").replace("{w}", "600").replace("{h}", "600"),
-            "storefront": storefront.upper(),
-        }
+        return normalize_amp_artist(data[0], cc, 600) if data and isinstance(data[0], dict) else None
 
     def album_detail(self, album_id: str, storefront: str, lang: str) -> dict[str, Any] | None:
         cc = (storefront or "US").lower()
         cid = re.sub(r"\D", "", str(album_id or ""))
         if not cid:
             return None
-        parsed = self._get_json(f"/v1/catalog/{cc}/albums/{cid}", {"l": lang})
+        parsed = self._get_json(f"/v1/catalog/{cc}/albums/{cid}", {"extend": "artistUrl", "l": lang})
         data = parsed.get("data") if isinstance(parsed.get("data"), list) else []
-        if not data or not isinstance(data[0], dict):
+        album = normalize_amp_album(data[0], cc) if data and isinstance(data[0], dict) else None
+        if not album:
             return None
-        attrs = data[0].get("attributes") if isinstance(data[0].get("attributes"), dict) else {}
-        art = attrs.get("artwork") if isinstance(attrs.get("artwork"), dict) else {}
+        attrs = data[0]["attributes"]
         rels = data[0].get("relationships") if isinstance(data[0].get("relationships"), dict) else {}
         rel_tracks = ((rels.get("tracks") or {}).get("data")) if isinstance(rels.get("tracks"), dict) else None
         if isinstance(rel_tracks, list) and rel_tracks:
             tracks = [x for x in (normalize_amp_song(s, storefront.upper(), lang) for s in rel_tracks if isinstance(s, dict)) if x]
         else:
             tracks = self.album_tracks(cid, storefront, lang)
+        notes = attrs.get("editorialNotes") if isinstance(attrs.get("editorialNotes"), dict) else {}
         return {
-            "album_id": cid,
-            "title": clean_one_line(attrs.get("name"), 300),
-            "artist": clean_one_line(attrs.get("artistName"), 200),
-            "release_date": str(attrs.get("releaseDate") or "")[:10],
-            "cover_url": str(art.get("url") or "").replace("{w}", "600").replace("{h}", "600"),
-            "storefront": storefront.upper(),
+            **album,
+            "title": album["name"],
+            "notes": _plain_text(notes.get("standard") or notes.get("short"), 2000),
             "tracks": tracks,
         }
+
+    def cached_artist(self, artist_id: str, storefront: str, lang: str) -> dict[str, Any] | None:
+        """``artist_detail`` with all ``albums``, newest first, for clients that browse back and forth."""
+
+        def _load() -> dict[str, Any] | None:
+            artist = self.artist_detail(artist_id, storefront, lang)
+            if not artist:
+                return None
+            albums = self.artist_albums(artist_id, storefront, lang)
+            return {**artist, "albums": sorted(albums, key=lambda a: a["release_date"], reverse=True)}
+
+        return self._cached(("artist", artist_id, storefront.lower(), lang), DISCOVER_TTL_SECS, _load, stale_on_error=True)
+
+    def cached_album(self, album_id: str, storefront: str, lang: str) -> dict[str, Any] | None:
+        """``album_detail`` for clients that browse back and forth."""
+        return self._cached(
+            ("album", album_id, storefront.lower(), lang),
+            DISCOVER_TTL_SECS,
+            lambda: self.album_detail(album_id, storefront, lang),
+            stale_on_error=True,
+        )
 
     def playlist_detail(self, playlist_id: str, storefront: str, lang: str, max_tracks: int = 300) -> dict[str, Any] | None:
         cc = (storefront or "US").lower()
@@ -647,7 +697,7 @@ class AmpCatalogClient:
             page = min(100, max_tracks - offset)
             t_resp = self._get_json(
                 f"/v1/catalog/{cc}/playlists/{urllib.parse.quote(pid)}/tracks",
-                {"limit": str(page), "offset": str(offset), "l": lang},
+                {"limit": str(page), "offset": str(offset), "extend": "artistUrl", "l": lang},
             )
             tdata = t_resp.get("data") if isinstance(t_resp.get("data"), list) else []
             if not tdata:
@@ -668,15 +718,6 @@ class AmpCatalogClient:
             "storefront": storefront.upper(),
             "tracks": tracks,
         }
-
-    def cached_playlist_detail(self, playlist_id: str, storefront: str, lang: str) -> dict[str, Any] | None:
-        """``playlist_detail`` for clients that list and reopen the same playlists over and over."""
-        return self._cached(
-            ("playlist_detail", playlist_id, storefront.lower(), lang),
-            DISCOVER_TTL_SECS,
-            lambda: self.playlist_detail(playlist_id, storefront, lang),
-            stale_on_error=True,
-        )
 
     def lookup_songs_by_isrc(self, isrc: str, storefront: str, lang: str) -> list[dict[str, Any]]:
         """Cross-region ISRC lookup: locate the exact equivalent track in another Apple Music storefront."""

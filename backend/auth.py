@@ -383,6 +383,10 @@ class AuthService:
             ).fetchone()
         return self._public_subsonic_credential(row) if row else self._write_subsonic_credential(user_id, replace=False)
 
+    def has_subsonic_users(self) -> bool:
+        with self.db.read() as conn:
+            return conn.execute("SELECT 1 FROM subsonic_credentials LIMIT 1").fetchone() is not None
+
     def reset_subsonic_credential(self, user_id: str) -> dict[str, Any]:
         return self._write_subsonic_credential(user_id, replace=True)
 

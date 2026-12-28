@@ -18,7 +18,7 @@ from backend.pipeline.filters import clean_one_line, normalize_artist_token, nor
 from backend.pipeline.lyrics import parse_lrc, read_track_lyrics, resolve_music_file
 from backend.pipeline.ondemand import OnDemandError
 from backend.streaming import file_response, transcode_response
-from backend.subsonic.library import ALBUM_LIMIT, SONG_ID_RE, Album, SubsonicLibrary
+from backend.subsonic.library import ALBUM_LIMIT, CATALOG_SEARCH_LIMIT, SONG_ID_RE, Album
 from backend.subsonic.protocol import (
     ERR_AUTH_UNSUPPORTED,
     ERR_BAD_CREDENTIALS,
@@ -49,7 +49,7 @@ class SubsonicApi:
     def __init__(self, rt: AuretoneRuntime) -> None:
         self.rt = rt
         self.db = rt.db
-        self.lib = SubsonicLibrary(rt)
+        self.lib = rt.subsonic
         self.handlers: dict[str, Handler] = {
             "ping": lambda _p, _u: {},
             "getLicense": lambda _p, _u: {"license": {"valid": True}},
@@ -192,6 +192,16 @@ class SubsonicApi:
     def get_music_directory(self, params: Params, user: User) -> dict[str, Any]:
         id_ = params.require("id")
         marks = self.lib.marks(user["id"])
+        if id_.startswith("am-artist-"):
+            online = self.lib.catalog_artist(id_)
+            children = [
+                self.lib.any_album_object(a, marks, folder=True, artist_apple_id=online["artist_id"]) for a in online["albums"]
+            ]
+            return {"directory": {"id": id_, "name": online["name"], "child": children}}
+        if id_.startswith("am-album-"):
+            online = self.lib.catalog_album(id_)
+            parent = self.lib.catalog_album_object(online)["artistId"]
+            return {"directory": {"id": id_, "parent": parent, "name": online["name"], "child": self.lib.catalog_album_songs(online, marks)}}
         if id_.startswith("ar-"):
             artist = self.lib.artist(id_)
             children = [self.lib.album_directory(a, marks) for a in artist.albums]
@@ -201,28 +211,45 @@ class SubsonicApi:
         return {"directory": {"id": id_, "parent": album.artist_id, "name": album.name, "child": songs}}
 
     def get_artist(self, params: Params, user: User) -> dict[str, Any]:
-        artist = self.lib.artist(params.require("id"))
+        id_ = params.require("id")
         marks = self.lib.marks(user["id"])
+        if id_.startswith("am-artist-"):
+            online = self.lib.catalog_artist(id_)
+            albums = [self.lib.any_album_object(a, marks, artist_apple_id=online["artist_id"]) for a in online["albums"]]
+            return {"artist": {**self.lib.catalog_artist_object(online), "album": albums}}
+        artist = self.lib.artist(id_)
         albums = [self.lib.album_object(a, marks) for a in artist.albums]
         return {"artist": {**self.lib.artist_object(artist, marks), "album": albums}}
 
     def artist_info(self, params: Params) -> dict[str, Any]:
-        """No biographies are stored; the artist must merely exist."""
+        """Portrait and biography of a catalog artist. Nothing of the kind is stored for local ones, which must merely exist."""
         id_ = params.require("id")
+        if id_.startswith("am-artist-"):
+            artist = self.lib.catalog_artist(id_)
+            return {"biography": artist["bio"] or None, **self.lib.artwork_urls(artist["cover_url"]), "similarArtist": []}
         if id_.startswith("ar-"):
             self.lib.artist(id_)
+        elif id_.startswith("am-album-"):
+            self.lib.catalog_album(id_)
         else:
             self.lib.album(id_) if id_.startswith("al-") else self.lib.require_track(id_)
         return {"similarArtist": []}
 
     def get_album(self, params: Params, user: User) -> dict[str, Any]:
-        album = self.lib.album(params.require("id"))
+        id_ = params.require("id")
         marks = self.lib.marks(user["id"])
+        if id_.startswith("am-album-"):
+            online = self.lib.catalog_album(id_)
+            return {"album": {**self.lib.catalog_album_object(online), "song": self.lib.catalog_album_songs(online, marks)}}
+        album = self.lib.album(id_)
         songs = [self.lib.song_object(t, marks) for t in self.lib.album_tracks(album)]
         return {"album": {**self.lib.album_object(album, marks), "song": songs}}
 
     def get_album_info(self, params: Params, _user: User) -> dict[str, Any]:
         id_ = params.require("id")
+        if id_.startswith("am-album-"):
+            album = self.lib.catalog_album(id_)
+            return {"albumInfo": {"notes": album["notes"] or None, **self.lib.artwork_urls(album["cover_url"])}}
         self.lib.album(id_) if id_.startswith("al-") else self.lib.require_track(id_)
         return {"albumInfo": {}}
 
@@ -399,9 +426,9 @@ class SubsonicApi:
     # ---- search -----------------------------------------------------------
 
     def _search(self, params: Params, user: User, *, folders: bool) -> dict[str, Any]:
-        """Local results, then catalog songs that are not in the library.
+        """Local results, then catalog artists, albums and songs that are not in the library.
 
-        The offsets page through local results only. Catalog songs come on top of the first page, because a client
+        The offsets page through local results only. Catalog hits come on top of the first page, because a client
         that fills its page with local hits would otherwise never show them.
         """
         query = params.get("query")
@@ -410,15 +437,21 @@ class SubsonicApi:
         album_count, album_offset = params.integer("albumCount", 20, hi=500), params.integer("albumOffset", 0)
         song_count, song_offset = params.integer("songCount", 20, hi=500), params.integer("songOffset", 0)
 
-        artists = self.lib.search_artists(query)[artist_offset : artist_offset + artist_count] if artist_count else []
-        albums = self.lib.search_albums(query)[album_offset : album_offset + album_count] if album_count else []
+        artists: list[Any] = self.lib.search_artists(query)[artist_offset : artist_offset + artist_count] if artist_count else []
+        albums: list[Any] = self.lib.search_albums(query)[album_offset : album_offset + album_count] if album_count else []
         songs = self.lib.search_tracks(query, song_count, song_offset) if song_count else []
-        if song_count and not song_offset and query.strip(' "'):
-            songs += self.lib.search_online(query.strip(), min(25, song_count))
-        album_form = self.lib.album_directory if folders else self.lib.album_object
+        # Clients list everything with an empty query; that must stay local.
+        wanted = {
+            "artists": 0 if artist_offset else min(CATALOG_SEARCH_LIMIT, artist_count),
+            "albums": 0 if album_offset else min(CATALOG_SEARCH_LIMIT, album_count),
+            "songs": 0 if song_offset else min(CATALOG_SEARCH_LIMIT, song_count),
+        }
+        if query.strip(' "') and any(wanted.values()):
+            online = self.lib.search_online(query.strip(), **wanted)
+            artists, albums, songs = artists + online.artists, albums + online.albums, songs + online.songs
         return {
-            "artist": [self.lib.artist_object(a, marks) for a in artists],
-            "album": [album_form(a, marks) for a in albums],
+            "artist": [self.lib.any_artist_object(a, marks) for a in artists],
+            "album": [self.lib.any_album_object(a, marks, folder=folders) for a in albums],
             "song": [self.lib.any_song_object(s, marks) for s in songs],
         }
 

@@ -30,7 +30,8 @@ from backend.pipeline.lyrics import read_track_lyrics, resolve_music_file
 from backend.pipeline.ondemand import FORBIDDEN_MESSAGE, OnDemandError, OnDemandStreamService
 from backend.pipeline.scanner import LibraryScanner
 from backend.streaming import file_response
-from backend.subsonic.library import SUBSONIC_STOREFRONTS
+from backend.subsonic.featured import OfficialPlaylists
+from backend.subsonic.library import SUBSONIC_STOREFRONTS, SubsonicLibrary
 from backend.subsonic.router import create_subsonic_router
 from backend.workers.queue import JobQueueWorker
 
@@ -124,6 +125,7 @@ class UpdateSettingsRequest(BaseModel):
     auto_enqueue_synced: bool | None = None
     theme: str | None = None
     subsonic_storefront: str | None = None
+    subsonic_chart_storefronts: list[str] | None = Field(default=None, max_length=50)
 
 
 class EnqueueDownloadRequest(BaseModel):
@@ -206,6 +208,13 @@ class AuretoneRuntime:
         self.queue.auto_sync = self.subs.run_auto_sync
         self.ondemand = OnDemandStreamService(self.db, cfg, self.pool, self.amp, self.queue)
         self.audit = LibraryAuditService(self.db, cfg, self.pool, self.amp, self.scanner, self.queue)
+        self.featured = OfficialPlaylists(self.amp)
+        self.subsonic = SubsonicLibrary(self)
+
+    def warm_subsonic_playlists(self) -> None:
+        """Load the official playlists ahead of time, provided anybody uses a Subsonic client."""
+        if self.cfg.start_worker and self.auth.has_subsonic_users():
+            self.subsonic.warm_playlists()
 
 
 def _set_session_cookie(response: Response, token: str, cfg: AuretoneConfig) -> None:
@@ -264,11 +273,14 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        rt.featured.stopped = False
         if rt.cfg.start_worker:
             rt.queue.start()
+        rt.warm_subsonic_playlists()
         try:
             yield
         finally:
+            rt.featured.stopped = True
             rt.logins.shutdown()
             rt.queue.stop()
 
@@ -445,7 +457,9 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
 
     @app.get("/api/me/subsonic")
     def get_my_subsonic(user: dict[str, Any] = Depends(require_human)) -> dict[str, Any]:
-        return {"ok": True, "credential": rt.auth.get_or_create_subsonic_credential(user["id"])}
+        credential = rt.auth.get_or_create_subsonic_credential(user["id"])
+        rt.warm_subsonic_playlists()  # a client is about to be connected
+        return {"ok": True, "credential": credential}
 
     @app.post("/api/me/subsonic/reset")
     def reset_my_subsonic(user: dict[str, Any] = Depends(require_human)) -> dict[str, Any]:
@@ -919,6 +933,14 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             if sf and sf not in SUBSONIC_STOREFRONTS:
                 raise HTTPException(status_code=400, detail=f"客户端榜单区服仅支持 {' / '.join(SUBSONIC_STOREFRONTS)} 或留空")
             rt.db.set_setting("subsonic_storefront", sf)
+        if req.subsonic_chart_storefronts is not None:
+            chart_sfs = list(dict.fromkeys(c.strip().upper() for c in req.subsonic_chart_storefronts))
+            unknown = [c for c in chart_sfs if c not in SUBSONIC_STOREFRONTS]
+            if unknown:
+                raise HTTPException(status_code=400, detail=f"多区榜单仅支持 {' / '.join(SUBSONIC_STOREFRONTS)}")
+            rt.db.set_setting("subsonic_chart_storefronts", chart_sfs)
+        if req.subsonic_storefront is not None or req.subsonic_chart_storefronts is not None or req.metadata_lang is not None:
+            rt.warm_subsonic_playlists()
         return {"ok": True, "settings": rt.queue.current_settings()}
 
     # ---- Apple Catalog Search & Persistent Download Jobs -----------------

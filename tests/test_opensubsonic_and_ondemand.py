@@ -594,7 +594,7 @@ def test_catalog_outage_degrades_to_local_results(env: Env, monkeypatch: pytest.
 def test_virtual_playlists(env: Env) -> None:
     playlists = {p["id"]: p for p in env.call("getPlaylists", "family")["playlists"]["playlist"]}
     assert {k: v["name"] for k, v in playlists.items()} == {
-        "am-chart-top-us": "[榜单] 热门单曲 Top 25 (US)", "am-pl-us-pl.hot-1": "[精选] 今日热门",
+        "am-chart-top-us": "[榜单] 热门单曲 Top 50 (US)", "am-pl-us-pl.hot-1": "[精选] 今日热门",
     }
     assert all(p["songCount"] == 2 and p["readonly"] and p["duration"] == 446 for p in playlists.values())
     chart = env.call("getPlaylist", "family", id="am-chart-top-us")["playlist"]
