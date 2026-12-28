@@ -348,7 +348,8 @@ def test_subsonic_rate_limit_isolated_from_web_and_returns_valid_envelope(tmp_pa
         assert web_ok.status_code == 200
 
         # Conversely, locking out web login for "family" must NOT lock out "family" on Subsonic!
-        family_pw = _login(app, MEMBER).get("/api/me/subsonic").json()["credential"]["password"]
+        family_cred = _login(app, MEMBER).get("/api/me/subsonic").json()["credential"]
+        family_pw = MEMBER[1] if family_cred["sync_web_password"] else family_cred["password"]
         for i in range(WEB_MAX_FAILURES):
             assert client.post("/api/auth/login", json={"username": MEMBER[0], "password": f"bad-{i}"}).status_code == 401
         assert client.post("/api/auth/login", json={"username": MEMBER[0], "password": MEMBER[1]}).status_code == 429
@@ -469,7 +470,7 @@ def test_retired_subsonic_passwords_exempt_stale_players_across_all_rotation_pat
         member_id = member.get("/api/auth/me").json()["user"]["id"]
 
         # Scenario 1: Enable sync (replaces dedicated password with web password).
-        dedicated_0 = member.get("/api/me/subsonic").json()["credential"]["password"]
+        dedicated_0 = member.post("/api/me/subsonic/reset").json()["credential"]["password"]
         assert member.patch("/api/me/subsonic", json={"sync_web_password": True, "current_password": MEMBER[1]}).status_code == 200
         assert_retired_never_locks(client, MEMBER[0], dedicated_0, MEMBER[1])
 
@@ -516,9 +517,8 @@ def test_retired_subsonic_passwords_exempt_stale_players_across_all_rotation_pat
         assert admin_old in rt.auth.retired_subsonic.get(admin.get("/api/auth/me").json()["user"]["id"])
 
         created = admin.post("/api/users", json={"username": "tempuser", "password": "temp-password"}).json()["user"]
-        temp_old = rt.auth.get_or_create_subsonic_credential(created["id"])["password"]
         rt.auth.reset_subsonic_credential(created["id"])
-        assert temp_old in rt.auth.retired_subsonic.get(created["id"])
+        assert "temp-password" in rt.auth.retired_subsonic.get(created["id"])
         assert admin.patch(f"/api/users/{created['id']}", json={"is_active": False}).status_code == 200
         assert rt.auth.retired_subsonic.get(created["id"]) == []
 

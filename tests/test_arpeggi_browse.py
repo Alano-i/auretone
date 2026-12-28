@@ -471,6 +471,9 @@ def test_expired_playlists_are_served_while_they_are_renewed(monkeypatch: pytest
 
 
 def test_playlists_are_loaded_ahead_only_for_client_users(env: Env, catalog: Catalog) -> None:  # noqa: F811
+    # Newly created members now receive Subsonic credentials automatically; clear the fixture member's row to test an instance with no client users yet.
+    with env.rt.db.write() as conn:
+        conn.execute("DELETE FROM subsonic_credentials")
     env.rt.cfg.start_worker = True
     env.rt.warm_subsonic_playlists()
     assert not env.rt.auth.has_subsonic_users() and env.rt.featured._slots == {}

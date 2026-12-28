@@ -215,9 +215,14 @@
         <h4 id="clientAccessTitle">OpenSubsonic / Arpeggi 客户端接入</h4>
         <dl class="info-list">
           <div class="info-row">
-            <dt>服务器地址</dt>
+            <dt id="subServerDt">服务器地址</dt>
             <dd id="subServer"></dd>
             <button class="btn btn-sm" id="subServerCopy" type="button" aria-label="复制服务器地址">复制</button>
+          </div>
+          <div class="info-row hidden" id="subServerLocalRow">
+            <dt id="subServerLocalDt">服务器地址 <span class="addr-tag">当前</span></dt>
+            <dd id="subServerLocal"></dd>
+            <button class="btn btn-sm" id="subServerLocalCopy" type="button" aria-label="复制当前访问地址">复制</button>
           </div>
           <div class="info-row">
             <dt>用户名</dt>
@@ -231,6 +236,7 @@
             <button class="btn btn-sm" id="subPassCopy" type="button" aria-label="复制专用口令">复制</button>
           </div>
         </dl>
+        <p class="field-hint addr-note hidden" id="subServerNote"></p>
         <div class="client-sync-box">
           <label class="switch client-sync-switch" for="subSyncToggle">
             <input type="checkbox" id="subSyncToggle" role="switch" aria-describedby="subSyncCost" />

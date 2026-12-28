@@ -94,8 +94,22 @@ def validate_password(password: str) -> str:
     return pw
 
 
+_USER_WITH_SUBSONIC_SELECT = (
+    "SELECT u.*, (c.user_id IS NOT NULL) AS _has_sub, COALESCE(c.sync_web_password, 0) AS _sub_sync "
+    "FROM users u LEFT JOIN subsonic_credentials c ON c.user_id = u.id"
+)
+
+
+def _subsonic_status_from_row(row: Any) -> str:
+    keys = row.keys()
+    if "_has_sub" not in keys or not row["_has_sub"]:
+        return "unset"
+    return "synced" if row["_sub_sync"] else "dedicated"
+
+
 def _public_user(row: Any) -> dict[str, Any]:
-    return {
+    can_web_login = bool(row["can_web_login"])
+    data: dict[str, Any] = {
         "id": row["id"],
         "username": row["username"],
         "display_name": row["display_name"] or row["username"],
@@ -103,9 +117,14 @@ def _public_user(row: Any) -> dict[str, Any]:
         "is_active": bool(row["is_active"]),
         "can_ondemand_download": bool(row["can_ondemand_download"]),
         "effective_can_ondemand_download": row["role"] == "admin" or bool(row["can_ondemand_download"]),
+        "can_web_login": can_web_login,
+        "effective_can_web_login": row["role"] == "admin" or can_web_login,
         "created_at": int(row["created_at"]),
         "updated_at": int(row["updated_at"]),
     }
+    if "_has_sub" in row.keys():
+        data["subsonic_status"] = _subsonic_status_from_row(row)
+    return data
 
 
 def _new_subsonic_password() -> str:
@@ -233,11 +252,11 @@ class AuthService:
             if int(count) > 0:
                 raise AuthError("already_initialized", "系统已初始化管理员账号，请直接登录", 409)
             conn.execute(
-                "INSERT INTO users (id, username, display_name, password_hash, role, is_active, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, 'admin', 1, ?, ?)",
+                "INSERT INTO users (id, username, display_name, password_hash, role, is_active, can_web_login, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, 'admin', 1, 1, ?, ?)",
                 (uid, uname, dname, hash_password(pw), now, now),
             )
-            row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+            row = conn.execute(f"{_USER_WITH_SUBSONIC_SELECT} WHERE u.id = ?", (uid,)).fetchone()
         return _public_user(row)
 
     def create_session(self, user_id: str, user_agent: str = "") -> str:
@@ -260,12 +279,14 @@ class AuthService:
         if not uname or not pw:
             raise AuthError("invalid_credentials", "请输入用户名和密码", 401)
         with self.db.read() as conn:
-            row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
+            row = conn.execute(f"{_USER_WITH_SUBSONIC_SELECT} WHERE u.username = ?", (uname,)).fetchone()
         verified = verify_password(pw, row["password_hash"] if row else _DUMMY_PASSWORD_HASH)
         if not row or not verified:
             raise AuthError("invalid_credentials", "用户名或密码错误", 401)
         if not row["is_active"]:
             raise AuthError("account_disabled", "该账号已被停用，请联系管理员", 403)
+        if row["role"] != "admin" and not row["can_web_login"]:
+            raise AuthError("web_login_disabled", "该账号仅限播放器使用，暂不允许登录网页；如需登录请联系管理员", 403)
         token = self.create_session(row["id"], user_agent)
         return _public_user(row), token
 
@@ -276,11 +297,15 @@ class AuthService:
         now = int(time.time())
         with self.db.read() as conn:
             row = conn.execute(
-                "SELECT u.*, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id "
+                "SELECT u.*, (c.user_id IS NOT NULL) AS _has_sub, COALESCE(c.sync_web_password, 0) AS _sub_sync, "
+                "s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id "
+                "LEFT JOIN subsonic_credentials c ON c.user_id = u.id "
                 "WHERE s.token_hash = ?",
                 (tok_hash,),
             ).fetchone()
         if not row or int(row["expires_at"]) <= now or not row["is_active"]:
+            return None
+        if row["role"] != "admin" and not row["can_web_login"]:
             return None
         return _public_user(row)
 
@@ -364,7 +389,7 @@ class AuthService:
                     if sub_row:
                         retired_secret = sub_row["subsonic_password"]
                     conn.execute("DELETE FROM subsonic_credentials WHERE user_id = ?", (user_id,))
-            updated = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            updated = conn.execute(f"{_USER_WITH_SUBSONIC_SELECT} WHERE u.id = ?", (user_id,)).fetchone()
         if retired_secret:
             self.retired_subsonic.add(user_id, retired_secret)
         if active_secret:
@@ -375,7 +400,7 @@ class AuthService:
 
     def list_users(self) -> list[dict[str, Any]]:
         with self.db.read() as conn:
-            rows = conn.execute("SELECT * FROM users ORDER BY created_at ASC").fetchall()
+            rows = conn.execute(f"{_USER_WITH_SUBSONIC_SELECT} ORDER BY u.created_at ASC").fetchall()
         return [_public_user(r) for r in rows]
 
     def create_user(
@@ -386,11 +411,15 @@ class AuthService:
         display_name: str = "",
         role: str = "member",
         can_ondemand_download: bool = False,
+        can_web_login: bool = True,
     ) -> dict[str, Any]:
         uname = validate_username(username)
         pw = validate_password(password)
         if role not in ("admin", "member"):
             raise AuthError("invalid_role", "角色仅支持 admin 或 member", 400)
+        if role == "admin" and not can_web_login:
+            raise AuthError("admin_web_login_required", "管理员账号必须允许登录网页", 400)
+        effective_web_login = True if role == "admin" else bool(can_web_login)
         dname = (display_name or uname).strip()[:64] or uname
         now = int(time.time())
         uid = f"usr_{uuid.uuid4().hex[:16]}"
@@ -400,10 +429,28 @@ class AuthService:
                 raise AuthError("username_taken", "该用户名已存在", 409)
             conn.execute(
                 "INSERT INTO users (id, username, display_name, password_hash, role, is_active, can_ondemand_download, "
-                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)",
-                (uid, uname, dname, hash_password(pw), role, 1 if can_ondemand_download else 0, now, now),
+                "can_web_login, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
+                (
+                    uid,
+                    uname,
+                    dname,
+                    hash_password(pw),
+                    role,
+                    1 if can_ondemand_download else 0,
+                    1 if effective_web_login else 0,
+                    now,
+                    now,
+                ),
             )
-            row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+            # Newly created member accounts can sign into Subsonic players immediately with the initial password.
+            # Admins keep v0.7.1 behavior: do not store their web password in plaintext automatically.
+            if role == "member":
+                conn.execute(
+                    "INSERT INTO subsonic_credentials (user_id, subsonic_password, sync_web_password, created_at, updated_at) "
+                    "VALUES (?, ?, 1, ?, ?)",
+                    (uid, pw, now, now),
+                )
+            row = conn.execute(f"{_USER_WITH_SUBSONIC_SELECT} WHERE u.id = ?", (uid,)).fetchone()
         return _public_user(row)
 
     def update_user_admin(
@@ -415,6 +462,7 @@ class AuthService:
         is_active: bool | None = None,
         reset_password: str | None = None,
         can_ondemand_download: bool | None = None,
+        can_web_login: bool | None = None,
     ) -> dict[str, Any]:
         now = int(time.time())
         retired_secret: str | None = None
@@ -439,6 +487,14 @@ class AuthService:
                 if int(other_admins) == 0:
                     raise AuthError("last_admin", "系统至少需要保留一位启用中的管理员", 400)
 
+            if new_role == "admin":
+                if can_web_login is False:
+                    raise AuthError("admin_web_login_required", "管理员账号必须允许登录网页，不能关闭", 400)
+                # Promoting a member to admin automatically restores web login.
+                new_can_web_login = True
+            else:
+                new_can_web_login = bool(row["can_web_login"]) if can_web_login is None else bool(can_web_login)
+
             new_display = row["display_name"] if display_name is None else (display_name.strip()[:64] or row["username"])
             new_ondemand = bool(row["can_ondemand_download"]) if can_ondemand_download is None else can_ondemand_download
             new_hash = row["password_hash"]
@@ -448,33 +504,56 @@ class AuthService:
                 new_hash = hash_password(validated_reset_pw)
 
             conn.execute(
-                "UPDATE users SET display_name = ?, role = ?, is_active = ?, can_ondemand_download = ?, password_hash = ?, "
-                "updated_at = ? WHERE id = ?",
-                (new_display, new_role, 1 if new_active else 0, 1 if new_ondemand else 0, new_hash, now, target_user_id),
+                "UPDATE users SET display_name = ?, role = ?, is_active = ?, can_ondemand_download = ?, "
+                "can_web_login = ?, password_hash = ?, updated_at = ? WHERE id = ?",
+                (
+                    new_display,
+                    new_role,
+                    1 if new_active else 0,
+                    1 if new_ondemand else 0,
+                    1 if new_can_web_login else 0,
+                    new_hash,
+                    now,
+                    target_user_id,
+                ),
             )
             if not new_active:
                 clear_retired = True
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
                 conn.execute("DELETE FROM subsonic_credentials WHERE user_id = ?", (target_user_id,))
-            elif validated_reset_pw is not None:
-                conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
-                sub_row = conn.execute(
-                    "SELECT subsonic_password, sync_web_password FROM subsonic_credentials WHERE user_id = ?",
-                    (target_user_id,),
-                ).fetchone()
-                if sub_row and sub_row["sync_web_password"]:
-                    if sub_row["subsonic_password"] != validated_reset_pw:
-                        retired_secret = sub_row["subsonic_password"]
-                    active_secret = validated_reset_pw
-                    conn.execute(
-                        "UPDATE subsonic_credentials SET subsonic_password = ?, updated_at = ? WHERE user_id = ?",
-                        (validated_reset_pw, now, target_user_id),
-                    )
-                else:
-                    if sub_row:
-                        retired_secret = sub_row["subsonic_password"]
-                    conn.execute("DELETE FROM subsonic_credentials WHERE user_id = ?", (target_user_id,))
-            updated = conn.execute("SELECT * FROM users WHERE id = ?", (target_user_id,)).fetchone()
+            else:
+                if not new_can_web_login:
+                    # Revoke existing web sessions immediately without touching Subsonic credentials.
+                    conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
+                if validated_reset_pw is not None:
+                    conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_user_id,))
+                    sub_row = conn.execute(
+                        "SELECT subsonic_password, sync_web_password FROM subsonic_credentials WHERE user_id = ?",
+                        (target_user_id,),
+                    ).fetchone()
+                    if new_role == "member":
+                        if sub_row and sub_row["subsonic_password"] != validated_reset_pw:
+                            retired_secret = sub_row["subsonic_password"]
+                        active_secret = validated_reset_pw
+                        conn.execute(
+                            "INSERT INTO subsonic_credentials (user_id, subsonic_password, sync_web_password, created_at, updated_at) "
+                            "VALUES (?, ?, 1, ?, ?) ON CONFLICT(user_id) DO UPDATE SET "
+                            "subsonic_password = excluded.subsonic_password, sync_web_password = 1, updated_at = excluded.updated_at",
+                            (target_user_id, validated_reset_pw, now, now),
+                        )
+                    elif sub_row and sub_row["sync_web_password"]:
+                        if sub_row["subsonic_password"] != validated_reset_pw:
+                            retired_secret = sub_row["subsonic_password"]
+                        active_secret = validated_reset_pw
+                        conn.execute(
+                            "UPDATE subsonic_credentials SET subsonic_password = ?, updated_at = ? WHERE user_id = ?",
+                            (validated_reset_pw, now, target_user_id),
+                        )
+                    else:
+                        if sub_row:
+                            retired_secret = sub_row["subsonic_password"]
+                        conn.execute("DELETE FROM subsonic_credentials WHERE user_id = ?", (target_user_id,))
+            updated = conn.execute(f"{_USER_WITH_SUBSONIC_SELECT} WHERE u.id = ?", (target_user_id,)).fetchone()
         if clear_retired:
             self.retired_subsonic.clear(target_user_id)
         else:

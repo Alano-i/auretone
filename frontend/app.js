@@ -2215,6 +2215,39 @@ function bindAccountModals() {
 
 const SUBSONIC_SFS = ["TW", "US", "HK", "CN", "JP"]; // storefronts offered for OpenSubsonic clients
 
+function isLanHostname(host) {
+  const h = String(host || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (!h) return false;
+  if (h === "localhost" || h === "::1" || h.endsWith(".local") || h.endsWith(".lan") || h.endsWith(".internal") || h.endsWith(".home.arpa")) {
+    return true;
+  }
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (h.includes(":")) {
+    return h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80:");
+  }
+  return false;
+}
+
+function isPlainHttpNonLanUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return false;
+  try {
+    const u = new URL(s);
+    return u.protocol === "http:" && !isLanHostname(u.hostname);
+  } catch (_) {
+    return false;
+  }
+}
+
 async function renderSettings(root) {
   const [accRes, setRes, usrRes, tokRes] = await Promise.all([
     apiFetch("/api/accounts"),
@@ -2223,6 +2256,7 @@ async function renderSettings(root) {
     apiFetch("/api/api-tokens"),
   ]);
   const s = setRes.settings;
+  state.settings = s;
 
   root.innerHTML = `
     <div class="page-head"><h1 class="page-title">设置、多区账号池与用户管理</h1></div>
@@ -2351,19 +2385,59 @@ async function renderSettings(root) {
       <div><button class="btn btn-primary" id="saveFastPlayBtn" type="button">保存点播配置</button></div>
     </div>
 
-    <div class="card">
-      <div class="card-head"><h3 class="card-title">多用户管理（${usrRes.users.length}）</h3></div>
-      <div class="toolbar">
-        <input type="text" id="newUsrName" placeholder="用户名" style="width:150px;" />
-        <input type="text" id="newUsrDisp" placeholder="显示名" style="width:140px;" />
-        <input type="password" id="newUsrPass" placeholder="初始密码（≥6位）" style="width:160px;" />
-        <select id="newUsrRole" style="width:120px;">
-          <option value="member">普通成员</option>
-          <option value="admin">管理员</option>
-        </select>
-        <button class="btn btn-primary" id="createUserBtn" type="button">+ 新增用户</button>
-      </div>
-      <div id="userListBox" style="display:flex;flex-direction:column;gap:8px;"></div>
+    <div class="card" id="publicUrlCard">
+      <div class="card-head"><h3 class="card-title">对外访问地址</h3></div>
+      <form id="publicUrlForm" class="auth-form" autocomplete="off">
+        <label class="field">
+          <span>外网访问地址（可留空，如反向代理域名）</span>
+          <div class="public-url-row">
+            <input type="text" id="cfgPublicBaseUrl" inputmode="url" value="${esc(s.public_base_url || "")}" placeholder="例如 https://music.example.com（可留空）" />
+            <button class="btn btn-primary" id="savePublicUrlBtn" type="submit">保存地址</button>
+          </div>
+          <span class="field-hint">填写后，「发给对方」和账号弹窗里的服务器地址都会优先显示此地址；留空时默认使用当前访问地址（局域网地址在外面打不开）。仅支持 http:// 或 https://，会自动去掉末尾斜杠。</span>
+        </label>
+        <div class="callout warn hidden" id="publicUrlWarn" role="status"></div>
+        <div class="form-msg" id="publicUrlMsg" role="alert"></div>
+      </form>
+    </div>
+
+    <div class="card" id="usersManageCard">
+      <div class="card-head"><h3 class="card-title">多用户管理（<span id="userCount">${usrRes.users.length}</span>）</h3></div>
+      <form id="createUserForm" class="user-create-form" autocomplete="off">
+        <div class="user-create-grid">
+          <label class="field">
+            <span>用户名</span>
+            <input type="text" id="newUsrName" placeholder="例如 alice" required />
+          </label>
+          <label class="field">
+            <span>显示名（可选）</span>
+            <input type="text" id="newUsrDisp" placeholder="例如 朋友小王" />
+          </label>
+          <label class="field">
+            <span>初始密码（≥6位）</span>
+            <input type="password" id="newUsrPass" autocomplete="new-password" minlength="6" placeholder="至少 6 位" required />
+          </label>
+          <label class="field">
+            <span>角色</span>
+            <select id="newUsrRole">
+              <option value="member">普通成员</option>
+              <option value="admin">管理员</option>
+            </select>
+          </label>
+          <label class="field" id="newUsrAccessWrap">
+            <span>访问范围</span>
+            <select id="newUsrAccess">
+              <option value="player_only" selected>仅播放器（默认）</option>
+              <option value="web_and_player">播放器和网页</option>
+            </select>
+          </label>
+          <button class="btn btn-primary" id="createUserBtn" type="submit">+ 新增用户</button>
+        </div>
+        <p class="field-hint" id="newUsrHint"></p>
+        <div class="form-msg" id="createUserMsg" role="alert"></div>
+      </form>
+      <div id="shareCredBox" class="hidden" aria-live="polite"></div>
+      <div id="userListBox" class="user-list"></div>
     </div>
 
     <div class="card">
@@ -2494,65 +2568,434 @@ async function renderSettings(root) {
     }
   });
 
-  $("createUserBtn").addEventListener("click", async () => {
+  // ---- Public Base URL setting ----
+  let activeShare = null;
+
+  function syncPublicUrlWarn(raw, serverWarnings = null) {
+    const warnEl = $("publicUrlWarn");
+    if (!warnEl) return;
+    if (serverWarnings && serverWarnings.length) {
+      warnEl.textContent = serverWarnings.join(" ");
+      warnEl.classList.remove("hidden");
+      return;
+    }
+    if (isPlainHttpNonLanUrl(raw)) {
+      warnEl.textContent = "当前使用 HTTP 明文协议，外网访问时密码会明文传输，建议改用 HTTPS（不影响保存）。";
+      warnEl.classList.remove("hidden");
+    } else {
+      warnEl.textContent = "";
+      warnEl.classList.add("hidden");
+    }
+  }
+  syncPublicUrlWarn(s.public_base_url || "");
+  $("cfgPublicBaseUrl").addEventListener("input", () => {
+    $("publicUrlMsg").textContent = "";
+    syncPublicUrlWarn($("cfgPublicBaseUrl").value);
+  });
+  $("publicUrlForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msg = $("publicUrlMsg");
+    msg.textContent = "";
+    const btn = $("savePublicUrlBtn");
+    btn.disabled = true;
     try {
-      await apiFetch("/api/users", {
-        method: "POST",
-        body: {
-          username: $("newUsrName").value.trim(),
-          display_name: $("newUsrDisp").value.trim(),
-          password: $("newUsrPass").value,
-          role: $("newUsrRole").value,
-        },
+      const res = await apiFetch("/api/settings", {
+        method: "PATCH",
+        body: { public_base_url: $("cfgPublicBaseUrl").value.trim() },
       });
-      toast("新用户创建成功", "ok");
-      renderSettings(root);
+      state.settings = res.settings;
+      $("cfgPublicBaseUrl").value = res.settings.public_base_url || "";
+      syncPublicUrlWarn($("cfgPublicBaseUrl").value, res.warnings || []);
+      if (activeShare) renderShareCard();
+      if (res.warnings && res.warnings.length) {
+        toast("对外访问地址已保存（提示：外网 HTTP 会明文传输密码，建议改用 HTTPS）", "warn");
+      } else {
+        toast(res.settings.public_base_url ? "对外访问地址已保存" : "已清空对外访问地址，将使用当前访问地址", "ok");
+      }
     } catch (err) {
-      toast(err.message, "err");
+      msg.textContent = err.message;
+    } finally {
+      btn.disabled = false;
     }
   });
 
-  const uBox = $("userListBox");
-  usrRes.users.forEach((u) => {
-    const isSelf = u.id === state.user.id;
-    const row = document.createElement("div");
-    row.className = "row-item";
-    row.innerHTML = `
-      <div class="row-item-main">
-        <div class="row-item-title">
-          ${esc(u.display_name)} <span class="code-inline">@${esc(u.username)}</span>
-          <span class="pill ${u.role === "admin" ? "hires" : "neutral"}">${u.role === "admin" ? "管理员" : "成员"}</span>
-          ${!u.is_active ? `<span class="pill danger">已停用</span>` : ""}
-          ${isSelf ? `<span class="pill ok">当前账号</span>` : ""}
+  // ---- Multi-user management ----
+  const MEMBER_CREATE_HINT =
+    "成员密码会同时作为播放器密码，以可还原的形式保存在服务器上，请不要使用常用密码。升级前的已有成员需重置一次密码才能直接用该密码登录播放器。";
+  const ADMIN_CREATE_HINT =
+    "管理员账号必须允许登录网页，新建时不会把网页密码明文存库；如需连接播放器请在左下角账号弹窗单独配置。";
+
+  function syncNewUserRoleUi() {
+    const isAdmin = $("newUsrRole").value === "admin";
+    $("newUsrAccess").disabled = isAdmin;
+    $("newUsrAccessWrap").classList.toggle("hidden", isAdmin);
+    $("newUsrHint").textContent = isAdmin ? ADMIN_CREATE_HINT : MEMBER_CREATE_HINT;
+  }
+  syncNewUserRoleUi();
+  $("newUsrRole").addEventListener("change", syncNewUserRoleUi);
+
+  function renderShareCard() {
+    const box = $("shareCredBox");
+    if (!box) return;
+    if (!activeShare) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    const { action, displayName, username, password, canWebLogin } = activeShare;
+    const publicUrl = (state.settings.public_base_url || "").trim();
+    const serverUrl = publicUrl || window.location.origin;
+    const isPublic = Boolean(publicUrl);
+    const plainHttpWarn = isPublic && isPlainHttpNonLanUrl(serverUrl);
+    const heading = action === "reset"
+      ? `密码已重置 · 发给「${displayName}」`
+      : `已开通播放器账号 · 发给「${displayName}」`;
+    const accessLine = canWebLogin ? "该账号可登录播放器与网页。" : "该账号仅限播放器使用，不能登录网页。";
+    const addrHint = !isPublic
+      ? "现在显示的是当前访问地址，对方必须能访问到这个地址；如果是局域网地址，对方在外面打不开（可在上方填写「对外访问地址」）。"
+      : (plainHttpWarn
+        ? "当前对外访问地址使用 HTTP 明文协议，外网访问时密码会明文传输，建议改用 HTTPS。"
+        : "已使用上方设置的对外访问地址；请确认对方网络可访问此地址。");
+    const copyPayload = [
+      "Auretone 播放器登录信息（Arpeggi / Subsonic）",
+      `服务器地址：${serverUrl}`,
+      `用户名：${username}`,
+      `密码：${password}`,
+      canWebLogin ? "说明：该账号可同时用于播放器与网页登录" : "说明：该账号仅限播放器使用",
+    ].join("\n");
+
+    box.classList.remove("hidden");
+    box.innerHTML = `
+      <div class="share-card" role="region" aria-label="发给对方的播放器登录信息">
+        <div class="share-card-head">
+          <div class="share-card-title">
+            <span>${esc(heading)}</span>
+            <span class="pill ok">仅此一次展示</span>
+          </div>
+          <button class="btn btn-sm" id="closeShareCredBtn" type="button">关闭</button>
+        </div>
+        <dl class="info-list">
+          <div class="info-row">
+            <dt>服务器地址 <span class="addr-tag ${isPublic ? "ok" : ""}">${isPublic ? "外网" : "当前"}</span></dt>
+            <dd id="shareServerUrl">${esc(serverUrl)}</dd>
+          </div>
+          <div class="info-row">
+            <dt>用户名</dt>
+            <dd id="shareUsername">${esc(username)}</dd>
+          </div>
+          <div class="info-row">
+            <dt>密码</dt>
+            <dd id="sharePassword" class="share-secret">${esc(password)}</dd>
+          </div>
+        </dl>
+        <p class="field-hint">${esc(accessLine)} 密码仅来自刚才的输入，关闭或刷新页面后不会再次显示。</p>
+        <p class="field-hint ${(!isPublic || plainHttpWarn) ? "addr-note warn" : ""}">${esc(addrHint)}</p>
+        <div class="share-actions">
+          <button class="btn btn-sm btn-primary" id="copyShareCredBtn" type="button">一键复制发给对方</button>
         </div>
       </div>
-      <div class="row-actions">
-        ${u.role === "admin"
-          ? `<span class="field-hint">管理员默认可点播库外歌曲</span>`
-          : `<label class="switch"><input type="checkbox" role="switch" data-ondemand ${u.can_ondemand_download ? "checked" : ""} /><span>允许库外点播入库</span></label>`}
-        ${!isSelf ? `<button class="btn btn-sm" data-toggle-act type="button">${u.is_active ? "停用" : "启用"}</button>` : ""}
-        ${!isSelf ? `<button class="btn btn-sm btn-danger-ghost" data-del type="button">删除</button>` : ""}
-      </div>
     `;
-    const odSwitch = row.querySelector("[data-ondemand]");
-    if (odSwitch) odSwitch.addEventListener("change", async () => {
-      const allowed = odSwitch.checked;
-      odSwitch.disabled = true;
-      try {
-        await apiFetch(`/api/users/${u.id}`, { method: "PATCH", body: { can_ondemand_download: allowed } });
-        toast(`已${allowed ? "允许" : "禁止"}「${u.display_name}」点播库外歌曲`, "ok");
-      } catch (err) {
-        odSwitch.checked = !allowed;
-        toast(err.message, "err");
-      }
-      odSwitch.disabled = false;
+    $("copyShareCredBtn").addEventListener("click", async () => {
+      if (await copyText(copyPayload)) toast("已复制登录信息，可直接粘贴发给对方", "ok");
+      else toast("复制失败，请手动选中上方内容复制", "warn");
     });
-    const tBtn = row.querySelector("[data-toggle-act]");
-    if (tBtn) tBtn.addEventListener("click", async () => { await apiFetch(`/api/users/${u.id}`, { method: "PATCH", body: { is_active: !u.is_active } }); renderSettings(root); });
-    const dBtn = row.querySelector("[data-del]");
-    if (dBtn) dBtn.addEventListener("click", async () => { await apiFetch(`/api/users/${u.id}`, { method: "DELETE" }); toast("已删除用户", "ok"); renderSettings(root); });
-    uBox.appendChild(row);
+    $("closeShareCredBtn").addEventListener("click", () => {
+      activeShare = null;
+      renderShareCard();
+    });
+  }
+
+  let deleteTimers = [];
+  function clearDeleteTimers() {
+    deleteTimers.forEach((t) => clearTimeout(t));
+    deleteTimers = [];
+  }
+
+  async function reloadUsers() {
+    const res = await apiFetch("/api/users");
+    const countEl = $("userCount");
+    if (countEl) countEl.textContent = String(res.users.length);
+    renderUserList(res.users);
+  }
+
+  $("createUserForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msg = $("createUserMsg");
+    msg.textContent = "";
+    const username = $("newUsrName").value.trim();
+    const displayName = $("newUsrDisp").value.trim();
+    const password = $("newUsrPass").value;
+    const role = $("newUsrRole").value;
+    const canWebLogin = role === "admin" ? true : $("newUsrAccess").value === "web_and_player";
+    const btn = $("createUserBtn");
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/users", {
+        method: "POST",
+        body: {
+          username,
+          display_name: displayName,
+          password,
+          role,
+          can_web_login: canWebLogin,
+        },
+      });
+      const created = res.user;
+      $("newUsrName").value = "";
+      $("newUsrDisp").value = "";
+      $("newUsrPass").value = "";
+      if (created.role === "member") {
+        activeShare = {
+          action: "create",
+          displayName: created.display_name || created.username,
+          username: created.username,
+          password,
+          canWebLogin: Boolean(created.can_web_login),
+        };
+        renderShareCard();
+        toast(`成员「${created.display_name}」已开通播放器账号`, "ok");
+      } else {
+        activeShare = null;
+        renderShareCard();
+        toast(`管理员「${created.display_name}」创建成功`, "ok");
+      }
+      await reloadUsers();
+    } catch (err) {
+      msg.textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
   });
+
+  function subsonicStatusPill(status) {
+    if (status === "synced") return `<span class="pill ok">播放器：与登录密码相同</span>`;
+    if (status === "dedicated") return `<span class="pill neutral">播放器：独立口令</span>`;
+    return `<span class="pill warn">播放器：未设置</span>`;
+  }
+
+  function renderUserList(users) {
+    clearDeleteTimers();
+    const uBox = $("userListBox");
+    if (!uBox) return;
+    uBox.innerHTML = "";
+    users.forEach((u) => {
+      const isSelf = u.id === state.user.id;
+      const isAdmin = u.role === "admin";
+      const subStatus = u.subsonic_status || "unset";
+      const lockedOutBoth = !isAdmin && u.is_active && !u.can_web_login && subStatus === "unset";
+      const legacyUnsetHint = !isAdmin && u.is_active && u.can_web_login && subStatus === "unset";
+
+      const row = document.createElement("div");
+      row.className = "user-card";
+      row.dataset.userId = u.id;
+      row.innerHTML = `
+        <div class="user-card-top">
+          <div class="row-item-main">
+            <div class="row-item-title">
+              ${esc(u.display_name)} <span class="code-inline">@${esc(u.username)}</span>
+              <span class="pill ${isAdmin ? "hires" : "neutral"}">${isAdmin ? "管理员" : "成员"}</span>
+              ${subsonicStatusPill(subStatus)}
+              ${!isAdmin && !u.can_web_login ? `<span class="pill neutral">仅播放器</span>` : ""}
+              ${!u.is_active ? `<span class="pill danger">已停用</span>` : ""}
+              ${isSelf ? `<span class="pill ok">当前账号</span>` : ""}
+            </div>
+            ${legacyUnsetHint ? `<div class="row-item-sub">尚未设置播放器密码；如需直接用登录密码听歌，请点击「重置密码」。</div>` : ""}
+          </div>
+          <div class="row-actions">
+            ${isAdmin
+              ? `<span class="field-hint">管理员默认可登录网页与点播库外歌曲</span>`
+              : `
+                <label class="switch"><input type="checkbox" role="switch" data-web-login ${u.can_web_login ? "checked" : ""} /><span>允许登录网页</span></label>
+                <label class="switch"><input type="checkbox" role="switch" data-ondemand ${u.can_ondemand_download ? "checked" : ""} /><span>允许库外点播入库</span></label>
+              `}
+            ${!isSelf ? `<button class="btn btn-sm" data-reset-toggle type="button" aria-expanded="false">重置密码</button>` : ""}
+            ${!isSelf ? `<button class="btn btn-sm" data-toggle-act type="button">${u.is_active ? "停用" : "启用"}</button>` : ""}
+            ${!isSelf ? `<button class="btn btn-sm btn-danger-ghost" data-del type="button">删除</button>` : ""}
+          </div>
+        </div>
+        ${lockedOutBoth ? `<div class="user-warn" role="alert">该成员尚未设置播放器密码，且已禁止登录网页，目前两边都无法登录。请先点击「重置密码」开通播放器账号。</div>` : ""}
+        ${!isSelf ? `
+          <form class="user-reset-panel hidden" data-reset-form autocomplete="off">
+            <div class="user-reset-row">
+              <input type="password" data-reset-input minlength="6" autocomplete="new-password" placeholder="输入新密码（至少 6 位）" aria-label="为 ${esc(u.display_name)} 设置新密码" required />
+              <button class="btn btn-sm" data-reset-cancel type="button">取消</button>
+              <button class="btn btn-sm btn-primary" data-reset-submit type="submit">确认重置</button>
+            </div>
+            <p class="field-hint">${isAdmin
+              ? "重置后该管理员现有网页会话将立即失效；不会替管理员把网页密码明文存库。"
+              : "重置后新密码会同时用于播放器，并以可还原的形式保存在服务器上，请不要使用常用密码。"}</p>
+            <div class="form-msg" data-reset-msg role="alert"></div>
+          </form>
+        ` : ""}
+      `;
+
+      const webSwitch = row.querySelector("[data-web-login]");
+      if (webSwitch) webSwitch.addEventListener("change", async () => {
+        const allowed = webSwitch.checked;
+        webSwitch.disabled = true;
+        try {
+          const updated = (await apiFetch(`/api/users/${u.id}`, { method: "PATCH", body: { can_web_login: allowed } })).user;
+          if (activeShare && activeShare.username === updated.username) {
+            activeShare.canWebLogin = Boolean(updated.can_web_login);
+            renderShareCard();
+          }
+          toast(
+            allowed
+              ? `已允许「${u.display_name}」登录网页`
+              : `已将「${u.display_name}」设为仅播放器，现有网页会话已失效`,
+            "ok",
+          );
+          await reloadUsers();
+        } catch (err) {
+          webSwitch.checked = !allowed;
+          webSwitch.disabled = false;
+          toast(err.message, "err");
+        }
+      });
+
+      const odSwitch = row.querySelector("[data-ondemand]");
+      if (odSwitch) odSwitch.addEventListener("change", async () => {
+        const allowed = odSwitch.checked;
+        odSwitch.disabled = true;
+        try {
+          await apiFetch(`/api/users/${u.id}`, { method: "PATCH", body: { can_ondemand_download: allowed } });
+          toast(`已${allowed ? "允许" : "禁止"}「${u.display_name}」点播库外歌曲`, "ok");
+        } catch (err) {
+          odSwitch.checked = !allowed;
+          toast(err.message, "err");
+        }
+        odSwitch.disabled = false;
+      });
+
+      const resetToggle = row.querySelector("[data-reset-toggle]");
+      const resetForm = row.querySelector("[data-reset-form]");
+      if (resetToggle && resetForm) {
+        const resetInput = row.querySelector("[data-reset-input]");
+        const resetCancel = row.querySelector("[data-reset-cancel]");
+        const resetSubmit = row.querySelector("[data-reset-submit]");
+        const resetMsg = row.querySelector("[data-reset-msg]");
+
+        const closeReset = (focusTrigger = false) => {
+          resetForm.classList.add("hidden");
+          resetToggle.setAttribute("aria-expanded", "false");
+          resetInput.value = "";
+          resetMsg.textContent = "";
+          if (focusTrigger) resetToggle.focus();
+        };
+
+        resetToggle.addEventListener("click", () => {
+          const opening = resetForm.classList.contains("hidden");
+          if (opening) {
+            resetForm.classList.remove("hidden");
+            resetToggle.setAttribute("aria-expanded", "true");
+            resetMsg.textContent = "";
+            resetInput.focus();
+          } else {
+            closeReset(false);
+          }
+        });
+        resetCancel.addEventListener("click", () => closeReset(true));
+        resetForm.addEventListener("keydown", (ev) => {
+          if (ev.key === "Escape") {
+            ev.preventDefault();
+            closeReset(true);
+          }
+        });
+        resetForm.addEventListener("submit", async (ev) => {
+          ev.preventDefault();
+          resetMsg.textContent = "";
+          const newPass = resetInput.value;
+          if (!newPass || newPass.length < 6) {
+            resetMsg.textContent = "新密码长度至少为 6 个字符";
+            resetInput.focus();
+            return;
+          }
+          resetSubmit.disabled = true;
+          try {
+            const updated = (await apiFetch(`/api/users/${u.id}`, {
+              method: "PATCH",
+              body: { reset_password: newPass },
+            })).user;
+            closeReset(false);
+            if (updated.role === "member") {
+              activeShare = {
+                action: "reset",
+                displayName: updated.display_name || updated.username,
+                username: updated.username,
+                password: newPass,
+                canWebLogin: Boolean(updated.can_web_login),
+              };
+              renderShareCard();
+              $("shareCredBox").scrollIntoView({ behavior: "smooth", block: "nearest" });
+              toast(`已重置「${updated.display_name}」的密码，新密码可直接用于播放器`, "ok");
+            } else {
+              toast(`已重置管理员「${updated.display_name}」的密码`, "ok");
+            }
+            await reloadUsers();
+          } catch (err) {
+            resetMsg.textContent = err.message;
+            resetInput.focus();
+          } finally {
+            resetSubmit.disabled = false;
+          }
+        });
+      }
+
+      const tBtn = row.querySelector("[data-toggle-act]");
+      if (tBtn) tBtn.addEventListener("click", async () => {
+        tBtn.disabled = true;
+        try {
+          await apiFetch(`/api/users/${u.id}`, { method: "PATCH", body: { is_active: !u.is_active } });
+          toast(u.is_active ? `已停用「${u.display_name}」` : `已启用「${u.display_name}」`, "ok");
+          await reloadUsers();
+        } catch (err) {
+          toast(err.message, "err");
+          tBtn.disabled = false;
+        }
+      });
+
+      const dBtn = row.querySelector("[data-del]");
+      if (dBtn) {
+        let armTimer = null;
+        const disarmDelete = () => {
+          if (armTimer) {
+            clearTimeout(armTimer);
+            armTimer = null;
+          }
+          dBtn.textContent = "删除";
+          dBtn.classList.remove("btn-danger-armed");
+          dBtn.classList.add("btn-danger-ghost");
+        };
+        dBtn.addEventListener("click", async () => {
+          if (!armTimer) {
+            dBtn.textContent = "确认删除？";
+            dBtn.classList.remove("btn-danger-ghost");
+            dBtn.classList.add("btn-danger-armed");
+            armTimer = setTimeout(disarmDelete, 5000);
+            deleteTimers.push(armTimer);
+            return;
+          }
+          disarmDelete();
+          dBtn.disabled = true;
+          try {
+            await apiFetch(`/api/users/${u.id}`, { method: "DELETE" });
+            if (activeShare && activeShare.username === u.username) {
+              activeShare = null;
+              renderShareCard();
+            }
+            toast(`已删除用户「${u.display_name}」`, "ok");
+            await reloadUsers();
+          } catch (err) {
+            toast(err.message, "err");
+            dBtn.disabled = false;
+          }
+        });
+      }
+
+      uBox.appendChild(row);
+    });
+  }
+  renderUserList(usrRes.users);
 
   $("createTokBtn").addEventListener("click", async () => {
     const scope = $("newTokScope").value || "read_only";
@@ -2693,12 +3136,45 @@ function applySubsonicCredential(credential, { revealPassword = false } = {}) {
   renderSubsonicState({ revealPassword });
 }
 
+function renderSubsonicServerAddresses() {
+  const publicUrl = String((state.settings && state.settings.public_base_url) || "").trim();
+  const currentUrl = window.location.origin;
+  const noteEl = $("subServerNote");
+  if (publicUrl) {
+    $("subServerDt").innerHTML = '服务器地址 <span class="addr-tag ok">外网</span>';
+    $("subServer").textContent = publicUrl;
+    $("subServerLocal").textContent = currentUrl;
+    $("subServerLocalRow").classList.remove("hidden");
+    if (isPlainHttpNonLanUrl(publicUrl)) {
+      noteEl.textContent = "外网地址当前使用 HTTP 明文协议，密码会明文传输，建议改用 HTTPS。";
+      noteEl.className = "field-hint addr-note warn";
+    } else {
+      noteEl.textContent = "";
+      noteEl.className = "field-hint addr-note hidden";
+    }
+  } else {
+    $("subServerDt").textContent = "服务器地址";
+    $("subServer").textContent = currentUrl;
+    $("subServerLocal").textContent = "";
+    $("subServerLocalRow").classList.add("hidden");
+    noteEl.textContent = "现在显示的是当前访问地址，如果是局域网地址，对方在外面打不开。";
+    noteEl.className = "field-hint addr-note";
+  }
+}
+
 async function loadSubsonicCredential({ reset = false } = {}) {
-  $("subServer").textContent = window.location.origin;
+  renderSubsonicServerAddresses();
   $("subMsg").textContent = "";
   try {
-    const { credential } = await apiFetch(`/api/me/subsonic${reset ? "/reset" : ""}`, { method: reset ? "POST" : "GET" });
-    applySubsonicCredential(credential, { revealPassword: reset });
+    const [credRes, setRes] = await Promise.all([
+      apiFetch(`/api/me/subsonic${reset ? "/reset" : ""}`, { method: reset ? "POST" : "GET" }),
+      reset ? Promise.resolve(null) : apiFetch("/api/settings").catch(() => null),
+    ]);
+    if (setRes && setRes.settings) {
+      state.settings = setRes.settings;
+      renderSubsonicServerAddresses();
+    }
+    applySubsonicCredential(credRes.credential, { revealPassword: reset });
     if (reset) toast("已生成新口令，请在客户端里更新", "ok");
   } catch (err) {
     $("subMsg").textContent = err.message;
@@ -2737,6 +3213,7 @@ function closeAccountModal() {
 function bindSubsonicPanel() {
   $("subPassToggle").addEventListener("click", () => renderSubsonicPassword($("subPassToggle").getAttribute("aria-pressed") !== "true"));
   [["subServerCopy", "服务器地址", () => $("subServer").textContent],
+    ["subServerLocalCopy", "当前访问地址", () => $("subServerLocal").textContent],
     ["subUserCopy", "用户名", () => $("subUser").textContent],
     ["subPassCopy", "专用口令", () => subsonicPassword]].forEach(([id, label, value]) => {
     $(id).addEventListener("click", async () => {

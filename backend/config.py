@@ -42,6 +42,7 @@ class AuretoneConfig:
     admin_password: str = field(default_factory=lambda: os.environ.get("AURETONE_ADMIN_PASSWORD") or "")
     session_ttl_days: int = field(default_factory=lambda: _env_int("AURETONE_SESSION_TTL_DAYS", 30, 1, 365))
     cookie_secure: bool = field(default_factory=lambda: _env_bool("AURETONE_COOKIE_SECURE", False))
+    enable_api_docs: bool = field(default_factory=lambda: _env_bool("AURETONE_ENABLE_API_DOCS", False))
 
     # Audio & metadata defaults (can also be overridden in DB settings)
     default_output_format: str = field(

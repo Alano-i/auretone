@@ -271,6 +271,7 @@ class JobQueueWorker:
             "theme": "auto",
             "subsonic_storefront": "",  # charts and searches in OpenSubsonic clients; "" follows the preferred account
             "subsonic_chart_storefronts": [],  # top songs charts to list there; empty means just the one of subsonic_storefront
+            "public_base_url": "",  # optional external URL (e.g. reverse proxy) shown in client setup and share cards
             "ondemand_prefetch_count": 1,  # songs to fetch ahead of the one being played
             "auto_complete_album_mode": "off",  # one of ALBUM_AUTOCOMPLETE_MODES
             "auto_complete_album_max_tracks": 20,

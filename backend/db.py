@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS users (
     role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')),
     is_active INTEGER NOT NULL DEFAULT 1,
     can_ondemand_download INTEGER NOT NULL DEFAULT 0,
+    can_web_login INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -253,6 +254,8 @@ class Database:
             user_columns = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
             if "can_ondemand_download" not in user_columns:
                 conn.execute("ALTER TABLE users ADD COLUMN can_ondemand_download INTEGER NOT NULL DEFAULT 0")
+            if "can_web_login" not in user_columns:
+                conn.execute("ALTER TABLE users ADD COLUMN can_web_login INTEGER NOT NULL DEFAULT 1")
             # Upgrade legacy v0.1.4 api_tokens CHECK constraint so 'library_write' scope is allowed.
             row = conn.execute(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'api_tokens'"

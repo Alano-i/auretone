@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -83,6 +85,7 @@ class CreateUserRequest(BaseModel):
     display_name: str = ""
     role: str = "member"
     can_ondemand_download: bool = False
+    can_web_login: bool = True
 
 
 class UpdateUserRequest(BaseModel):
@@ -91,6 +94,7 @@ class UpdateUserRequest(BaseModel):
     is_active: bool | None = None
     reset_password: str | None = Field(default=None, repr=False)
     can_ondemand_download: bool | None = None
+    can_web_login: bool | None = None
 
 
 class AddAccountRequest(BaseModel):
@@ -142,6 +146,7 @@ class UpdateSettingsRequest(BaseModel):
     theme: str | None = None
     subsonic_storefront: str | None = None
     subsonic_chart_storefronts: list[str] | None = Field(default=None, max_length=50)
+    public_base_url: str | None = None
     ondemand_prefetch_count: int | None = None
     auto_complete_album_mode: str | None = None
     auto_complete_album_max_tracks: int | None = None
@@ -251,15 +256,97 @@ class AuretoneRuntime:
             self.subsonic.warm_playlists()
 
 
-def _set_session_cookie(response: Response, token: str, cfg: AuretoneConfig) -> None:
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def is_lan_host(host: str) -> bool:
+    """Return True if host is localhost, a local DNS suffix, or a private/loopback/link-local IP."""
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    if h == "localhost" or h.endswith((".local", ".lan", ".internal", ".home.arpa")):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if ip.is_private or ip.is_loopback or ip.is_link_local:
+        return True
+    return isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET
+
+
+def normalize_public_base_url(raw: str) -> tuple[str, bool]:
+    """Validate and normalize public_base_url. Returns (normalized_url, warn_plain_http)."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return "", False
+    if len(cleaned) > 256:
+        raise HTTPException(status_code=400, detail="对外访问地址过长（最多 256 个字符）")
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise HTTPException(status_code=400, detail="对外访问地址不能包含空白或控制字符")
+    if "\\" in cleaned:
+        raise HTTPException(status_code=400, detail="对外访问地址格式不正确")
+    if "?" in cleaned or "#" in cleaned:
+        raise HTTPException(status_code=400, detail="对外访问地址不能包含查询参数（?）或片段（#）")
+    parsed = urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise HTTPException(status_code=400, detail="对外访问地址必须以 http:// 或 https:// 开头")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise HTTPException(status_code=400, detail="对外访问地址不能包含用户名或密码")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise HTTPException(status_code=400, detail="对外访问地址的端口号无效")
+    host = parsed.hostname
+    if not host:
+        raise HTTPException(status_code=400, detail="对外访问地址缺少有效的主机名或 IP")
+    if port is not None and not (1 <= port <= 65535):
+        raise HTTPException(status_code=400, detail="对外访问地址的端口号无效")
+    # Preserve normalized host/port and optional path prefix, stripping trailing slashes.
+    host_display = f"[{host}]" if ":" in host else host
+    netloc = f"{host_display}:{port}" if port is not None else host_display
+    path = (parsed.path or "").rstrip("/")
+    normalized = f"{scheme}://{netloc}{path}"
+    warn_plain_http = scheme == "http" and not is_lan_host(host)
+    return normalized, warn_plain_http
+
+
+def _is_https_request(request: Request) -> bool:
+    """Whether this request arrived over HTTPS (directly or via reverse proxy X-Forwarded-Proto).
+
+    Used ONLY for the session cookie Secure flag; never for rate limiting or client IP.
+    """
+    if (request.url.scheme or "").lower() == "https":
+        return True
+    xfp = request.headers.get("x-forwarded-proto") or ""
+    first = xfp.split(",", 1)[0].strip().lower()
+    return first == "https"
+
+
+def _cookie_secure(request: Request, cfg: AuretoneConfig) -> bool:
+    return bool(cfg.cookie_secure or _is_https_request(request))
+
+
+def _set_session_cookie(response: Response, token: str, cfg: AuretoneConfig, request: Request) -> None:
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
         httponly=True,
         samesite="lax",
-        secure=cfg.cookie_secure,
+        secure=_cookie_secure(request, cfg),
         max_age=cfg.session_ttl_days * 86400,
         path="/",
+    )
+
+
+def _clear_session_cookie(response: Response, cfg: AuretoneConfig, request: Request) -> None:
+    response.delete_cookie(
+        SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=_cookie_secure(request, cfg),
     )
 
 
@@ -351,7 +438,14 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             rt.ondemand.stop()
             rt.queue.stop()
 
-    app = FastAPI(title="Auretone", version=__version__, lifespan=lifespan)
+    app = FastAPI(
+        title="Auretone",
+        version=__version__,
+        lifespan=lifespan,
+        docs_url="/docs" if config.enable_api_docs else None,
+        redoc_url="/redoc" if config.enable_api_docs else None,
+        openapi_url="/openapi.json" if config.enable_api_docs else None,
+    )
     app.state.rt = rt
 
     @app.exception_handler(RequestValidationError)
@@ -482,7 +576,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     def auth_setup(req: SetupRequest, request: Request, response: Response) -> dict[str, Any]:
         user = rt.auth.setup_first_admin(req.username, req.password, req.display_name)
         token = rt.auth.create_session(user["id"], request.headers.get("user-agent", ""))
-        _set_session_cookie(response, token, rt.cfg)
+        _set_session_cookie(response, token, rt.cfg, request)
         return {"ok": True, "user": user}
 
     @app.post("/api/auth/login")
@@ -499,13 +593,13 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
                 rt.rate_limiter.record_failure("web", ip, uname)
             raise
         rt.rate_limiter.record_success("web", ip, uname)
-        _set_session_cookie(response, token, rt.cfg)
+        _set_session_cookie(response, token, rt.cfg, request)
         return {"ok": True, "user": user}
 
     @app.post("/api/auth/logout")
     def auth_logout(request: Request, response: Response) -> dict[str, Any]:
         rt.auth.logout(request.cookies.get(SESSION_COOKIE_NAME))
-        response.delete_cookie(SESSION_COOKIE_NAME, path="/")
+        _clear_session_cookie(response, rt.cfg, request)
         return {"ok": True}
 
     @app.get("/api/auth/me")
@@ -604,7 +698,10 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             display_name=req.display_name,
             role=req.role,
             can_ondemand_download=req.can_ondemand_download,
+            can_web_login=req.can_web_login,
         )
+        if created["role"] == "member":
+            rt.warm_subsonic_playlists()
         return {"ok": True, "user": created}
 
     @app.patch("/api/users/{user_id}")
@@ -620,7 +717,10 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             is_active=req.is_active,
             reset_password=req.reset_password,
             can_ondemand_download=req.can_ondemand_download,
+            can_web_login=req.can_web_login,
         )
+        if req.reset_password and updated["role"] == "member":
+            rt.warm_subsonic_playlists()
         return {"ok": True, "user": updated}
 
     @app.delete("/api/users/{user_id}")
@@ -1095,6 +1195,12 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
                 raise HTTPException(status_code=400, detail=f"{label}必须是 {lo}–{hi} 的整数")
         if req.auto_complete_album_mode is not None and req.auto_complete_album_mode not in ALBUM_AUTOCOMPLETE_MODES:
             raise HTTPException(status_code=400, detail=f"专辑自动补齐模式仅支持 {' / '.join(ALBUM_AUTOCOMPLETE_MODES)}")
+        warnings: list[str] = []
+        normalized_public_url: str | None = None
+        if req.public_base_url is not None:
+            normalized_public_url, warn_plain_http = normalize_public_base_url(req.public_base_url)
+            if warn_plain_http:
+                warnings.append("当前对外访问地址使用 HTTP 明文协议，外网访问时密码会明文传输，建议改用 HTTPS。")
         if req.output_format is not None:
             fmt = req.output_format.strip().lower()
             if fmt not in ("flac", "alac"):
@@ -1132,12 +1238,17 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             if unknown:
                 raise HTTPException(status_code=400, detail=f"多区榜单仅支持 {' / '.join(SUBSONIC_STOREFRONTS)}")
             rt.db.set_setting("subsonic_chart_storefronts", chart_sfs)
+        if normalized_public_url is not None:
+            rt.db.set_setting("public_base_url", normalized_public_url)
         for name in ("ondemand_prefetch_count", "auto_complete_album_mode", "auto_complete_album_max_tracks", "auto_quota_reserve"):
             if getattr(req, name) is not None:
                 rt.db.set_setting(name, getattr(req, name))
         if req.subsonic_storefront is not None or req.subsonic_chart_storefronts is not None or req.metadata_lang is not None:
             rt.warm_subsonic_playlists()
-        return {"ok": True, "settings": rt.queue.current_settings()}
+        result: dict[str, Any] = {"ok": True, "settings": rt.queue.current_settings()}
+        if warnings:
+            result["warnings"] = warnings
+        return result
 
     # ---- Apple Catalog Search & Persistent Download Jobs -----------------
 

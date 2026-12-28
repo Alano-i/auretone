@@ -138,7 +138,10 @@ class Env:
         return next(u for u in self.rt.auth.list_users() if u["username"] == name)
 
     def password(self, name: str) -> str:
-        return self.rt.auth.get_or_create_subsonic_credential(self.user(name)["id"])["password"]
+        cred = self.rt.auth.get_or_create_subsonic_credential(self.user(name)["id"])
+        if cred["password"] is not None:
+            return cred["password"]
+        return MEMBER[1] if name == MEMBER[0] else ADMIN[1]
 
     def web(self, creds: tuple[str, str]) -> TestClient:
         client = TestClient(self.client.app)
@@ -266,8 +269,11 @@ def test_subsonic_authentication(env: Env) -> None:
     assert ping(u="admin", p=ADMIN[1]) == ping(**token(ADMIN[1])) == 40
     assert ping(u="admin") == ping(p=password) == ping(u="admin", t="x") == 10
     assert ping(u="admin", apiKey="x") == 42
-    # A user who never opened the client panel has no client password yet.
-    assert ping(u="family", p=MEMBER[1]) == 40
+    # A newly created member's initial password works directly for players without opening the client panel,
+    # whereas a newly created admin does NOT store their web password in plaintext automatically.
+    assert ping(u="family", p=MEMBER[1]) == 0
+    env.rt.auth.create_user("boss2", "boss2-password", role="admin")
+    assert ping(u="boss2", p="boss2-password") == 40
 
     # Resetting invalidates the old password at once; so does disabling the user.
     fresh = env.rt.auth.reset_subsonic_credential(env.user("admin")["id"])["password"]
@@ -784,19 +790,29 @@ def test_webui_uses_full_playback_instead_of_previews() -> None:
 
 def test_password_change_and_reset_revoke_subsonic_credentials(env: Env) -> None:
     member_user = env.user("family")
-    old_pass = env.rt.auth.get_or_create_subsonic_credential(member_user["id"])["password"]
-    assert env.rt.auth.authenticate_subsonic("family", password=old_pass) is not None
+    # Member starts synced; switching to a dedicated password and then having admin reset replaces it with the new web password.
+    dedicated_pass = env.rt.auth.reset_subsonic_credential(member_user["id"])["password"]
+    assert dedicated_pass and env.rt.auth.authenticate_subsonic("family", password=dedicated_pass) is not None
 
-    # Admin password reset invalidates existing Subsonic client password
+    # Admin password reset for a member invalidates the old dedicated password and makes the new password work immediately.
     env.rt.auth.update_user_admin(member_user["id"], reset_password="new-member-pass-1")
-    assert env.rt.auth.authenticate_subsonic("family", password=old_pass) is None
+    assert env.rt.auth.authenticate_subsonic("family", password=dedicated_pass) is None
+    assert env.rt.auth.authenticate_subsonic("family", password="new-member-pass-1") is not None
 
-    # Re-issuing creates a fresh password, and self password change invalidates it again
-    second_pass = env.rt.auth.get_or_create_subsonic_credential(member_user["id"])["password"]
-    assert second_pass != old_pass
+    # Switching back to a dedicated password and changing own web password revokes that dedicated password.
+    second_pass = env.rt.auth.reset_subsonic_credential(member_user["id"])["password"]
+    assert second_pass != dedicated_pass
     assert env.rt.auth.authenticate_subsonic("family", password=second_pass) is not None
     env.rt.auth.update_self(member_user["id"], current_password="new-member-pass-1", new_password="new-member-pass-2")
     assert env.rt.auth.authenticate_subsonic("family", password=second_pass) is None
+
+    # Admin password reset for another unsynced admin still revokes the old dedicated password and does NOT store plaintext.
+    admin2 = env.rt.auth.create_user("boss2", "boss2-pass-1", role="admin")
+    admin2_sub = env.rt.auth.get_or_create_subsonic_credential(admin2["id"])["password"]
+    assert admin2_sub and env.rt.auth.authenticate_subsonic("boss2", password=admin2_sub) is not None
+    env.rt.auth.update_user_admin(admin2["id"], reset_password="boss2-pass-2")
+    assert env.rt.auth.authenticate_subsonic("boss2", password=admin2_sub) is None
+    assert env.rt.auth.authenticate_subsonic("boss2", password="boss2-pass-2") is None
 
 
 def test_head_on_unowned_virtual_song_does_not_trigger_download(env: Env) -> None:
