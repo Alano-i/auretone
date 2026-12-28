@@ -2,7 +2,7 @@
  * Auretone Apple Music-style WebUI SPA controller.
  */
 
-import { AuretonePlayer, fmtDurationMs } from "/static/player.js?v=0.2.2";
+import { AuretonePlayer, fmtDurationMs } from "/static/player.js?v=0.2.3";
 
 const state = {
   user: null,
@@ -10,6 +10,7 @@ const state = {
   viewParam: null,
   favorites: new Set(),
   settings: {},
+  health: null,
   jobsTimer: null,
 };
 
@@ -179,6 +180,41 @@ function openTrackEditModal(track) {
   $("trackEditMsg").textContent = "";
   $("trackEditMsg").className = "form-msg";
   $("trackEditModal").classList.remove("hidden");
+}
+
+// ---------------------------------------------------------------------------
+// Version Info (best effort: must never block login or page rendering)
+// ---------------------------------------------------------------------------
+
+function setInfoValue(id, text, muted) {
+  const node = $(id);
+  if (!node) return;
+  node.textContent = text;
+  node.classList.toggle("muted", muted);
+}
+
+function applyVersionInfo(placeholder) {
+  const h = state.health;
+  const version = h && h.version ? `v${h.version}` : "";
+  const hiroOk = Boolean(h && h.hiro_available && h.hiro_version && h.hiro_version !== "unavailable");
+
+  $("sidebarVersion").textContent = version;
+  $("sidebarVersion").classList.toggle("hidden", !version);
+  $("authVersion").textContent = version ? `Auretone ${version}` : "Auretone";
+
+  // Only present while the settings view is mounted.
+  setInfoValue("sysAuretoneVersion", version || placeholder, !version);
+  setInfoValue("sysHiroVersion", hiroOk ? h.hiro_version : h ? "不可用（未检测到可运行的 Hiro）" : placeholder, !hiroOk);
+}
+
+async function loadVersionInfo() {
+  applyVersionInfo("获取中…");
+  try {
+    state.health = await apiFetch("/api/health");
+  } catch (_) {
+    // Keep the last known values, if any.
+  }
+  applyVersionInfo("暂时无法获取");
 }
 
 // ---------------------------------------------------------------------------
@@ -1339,7 +1375,16 @@ async function renderSettings(root) {
       <div id="newTokRevealBox" class="hidden"></div>
       <div id="tokListBox" style="display:flex;flex-direction:column;gap:8px;"></div>
     </div>
+
+    <div class="card">
+      <div class="card-head"><h3 class="card-title">系统与版本</h3></div>
+      <dl class="info-list">
+        <div class="info-row"><dt>Auretone 版本</dt><dd id="sysAuretoneVersion"></dd></div>
+        <div class="info-row"><dt>Hiro 引擎版本</dt><dd id="sysHiroVersion"></dd></div>
+      </dl>
+    </div>
   `;
+  loadVersionInfo();
 
   $("discoverAccBtn").addEventListener("click", async () => {
     const r = await apiFetch("/api/accounts/discover", { method: "POST" });
@@ -1668,6 +1713,7 @@ async function boot() {
   const savedTheme = localStorage.getItem("auretone_theme");
   if (savedTheme) applyTheme(savedTheme);
   bindGlobalEvents();
+  loadVersionInfo();
   try {
     const st = await apiFetch("/api/auth/status");
     if (st.needs_setup) showAuthGate(true);

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Auretone · Multi-Region Lossless Music</title>
-  <link rel="stylesheet" href="/static/styles.css?v=0.2.2" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.2.3" />
 </head>
 <body>
   <!-- Auth Gate (First-Boot Setup or Login) -->
@@ -54,6 +54,8 @@
         <div class="form-msg" id="loginMsg"></div>
         <button class="btn btn-primary btn-block" type="submit" id="loginSubmit">登录 Auretone</button>
       </form>
+
+      <p class="auth-version" id="authVersion">Auretone</p>
     </div>
   </div>
 
@@ -64,6 +66,7 @@
         <div class="brand-row">
           <span class="brand-mark sm">♫</span>
           <span class="brand-name">Auretone</span>
+          <span class="version-badge hidden" id="sidebarVersion" title="当前 Auretone 版本"></span>
         </div>
         <button class="icon-btn" id="themeToggleBtn" type="button" title="切换深浅色主题">◐</button>
       </div>
@@ -235,6 +238,6 @@
   <div id="toastStack" class="toast-stack"></div>
   <audio id="audioEl" preload="metadata"></audio>
 
-  <script type="module" src="/static/app.js?v=0.2.2"></script>
+  <script type="module" src="/static/app.js?v=0.2.3"></script>
 </body>
 </html>
