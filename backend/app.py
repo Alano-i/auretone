@@ -34,6 +34,7 @@ from backend.pipeline.faststream import FastStream
 from backend.pipeline.lyrics import read_track_lyrics, resolve_music_file
 from backend.pipeline.ondemand import FORBIDDEN_MESSAGE, OnDemandError, OnDemandStreamService
 from backend.pipeline.playcontext import CONTEXT_SONGS
+from backend.pipeline.region_upgrade import RegionUpgradeService
 from backend.pipeline.scanner import LibraryScanner
 from backend.streaming import file_response, is_continuation, transcode_response
 from backend.subsonic.featured import OfficialPlaylists
@@ -152,6 +153,7 @@ class UpdateSettingsRequest(BaseModel):
     auto_complete_album_mode: str | None = None
     auto_complete_album_max_tracks: int | None = None
     auto_quota_reserve: int | None = None
+    auto_region_upgrade: bool | None = None
 
 
 class PlayContextSong(BaseModel):
@@ -259,6 +261,8 @@ class AuretoneRuntime:
         self.queue = JobQueueWorker(self.db, cfg, self.pool, self.amp, self.hiro, self.scanner)
         self.subs = SubscriptionService(self.db, self.pool, self.amp, self.queue)
         self.queue.auto_sync = self.subs.run_auto_sync
+        self.region_upgrade = RegionUpgradeService(self.db, self.pool, self.amp, self.queue)
+        self.queue.region_upgrade = self.region_upgrade.run_once
         self.ondemand = OnDemandStreamService(self.db, cfg, self.pool, self.amp, self.queue)
         self.audit = LibraryAuditService(self.db, cfg, self.pool, self.amp, self.scanner, self.queue)
         self.featured = OfficialPlaylists(self.amp)
@@ -963,7 +967,12 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         return {
             "ok": True,
             **rt.audit.health_report(limit=limit, meta_filter=meta_filter, meta_offset=meta_offset, meta_limit=meta_limit),
+            "region_upgrade": rt.region_upgrade.status_summary(),
         }
+
+    @app.get("/api/audit/region-upgrade")
+    def audit_region_upgrade_status(_obs: dict[str, Any] = Depends(require_observer)) -> dict[str, Any]:
+        return {"ok": True, "region_upgrade": rt.region_upgrade.status_summary()}
 
     @app.post("/api/audit/upgrade-match")
     def audit_upgrade_match(
@@ -1275,6 +1284,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             "auto_complete_album_mode",
             "auto_complete_album_max_tracks",
             "auto_quota_reserve",
+            "auto_region_upgrade",
         ):
             if getattr(req, name) is not None:
                 rt.db.set_setting(name, getattr(req, name))

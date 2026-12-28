@@ -1238,8 +1238,14 @@ class JobQueueWorker:
             stale_lrc = dest_audio.with_suffix(".lrc")
             if stale_lrc.is_file() and lyrics_to_write.strip() and not write_lrc:
                 # A leftover sidecar takes precedence over the new embedded lyrics when lyrics are read
-                self.cfg.trash_dir.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(stale_lrc), str(self.cfg.trash_dir / f"upg-{(replace_track_id or job_id)[-6:]}-{stale_lrc.name}"))
+                if trash_backup and same_path and trash_backup.with_suffix(".lrc").is_file():
+                    try:
+                        stale_lrc.unlink()
+                    except OSError:
+                        pass
+                else:
+                    self.cfg.trash_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(stale_lrc), str(self.cfg.trash_dir / f"upg-{(replace_track_id or job_id)[-6:]}-{stale_lrc.name}"))
 
             if replace_track_id and source.job_source == "auto_region_upgrade":
                 now = int(time.time())

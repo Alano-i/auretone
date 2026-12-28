@@ -1449,6 +1449,79 @@ input[type="range"] { accent-color: var(--accent); cursor: pointer; }
   font-variant-numeric: tabular-nums;
 }
 
+/* Cross-region Auto Quality Upgrade */
+.region-upgrade-toggle {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.region-upgrade-card {
+  gap: 12px;
+}
+.region-upgrade-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+.region-upgrade-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+.region-upgrade-stat .ru-label {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.region-upgrade-stat .ru-val {
+  font-size: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+.region-upgrade-recent {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.ru-recent-title {
+  font-size: 12.5px;
+  font-weight: 640;
+  color: var(--text-muted);
+}
+.region-upgrade-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  min-width: 0;
+}
+.region-upgrade-row .ru-song {
+  min-width: 0;
+  flex: 1 1 180px;
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+.region-upgrade-row .ru-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
 @media (max-width: 1280px) { .catalog-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 @media (max-width: 860px) {
   .catalog-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
@@ -1491,4 +1564,7 @@ input[type="range"] { accent-color: var(--accent); cursor: pointer; }
   .sub-album-actions { width: 100%; justify-content: flex-end; }
   .sub-track-row { flex-direction: column; align-items: stretch; gap: 6px; }
   .sub-track-right { justify-content: flex-end; }
+  .region-upgrade-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .region-upgrade-row { flex-direction: column; align-items: flex-start; }
+  .region-upgrade-row .ru-song { flex: 0 0 auto; width: 100%; }
 }

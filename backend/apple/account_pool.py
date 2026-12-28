@@ -310,20 +310,30 @@ class AccountPool:
         )
         return eligible
 
-    def primary_storefront(self) -> str:
-        """Stable primary storefront: enabled, ready accounts with a storefront ordered by (priority, id).
+    def _ready_storefronts(self) -> list[str]:
+        """Deduplicated storefronts of enabled, ready accounts ordered by (priority, id).
 
-        Unaffected by daily quota exhaustion or 429 cooldowns. Returns '' if none exists.
+        Unaffected by daily quota or cooldowns; returns [] when no enabled, logged-in account has a storefront.
         """
-        eligible = [
+        accounts = [
             a
             for a in self.list_accounts()
             if a["enabled"] and a["state_ready"] and a["storefront"]
         ]
-        if not eligible:
-            return ""
-        eligible.sort(key=lambda a: (a["priority"], a["id"]))
-        return str(eligible[0]["storefront"])
+        accounts.sort(key=lambda a: (a["priority"], a["id"]))
+        seen: set[str] = set()
+        out: list[str] = []
+        for a in accounts:
+            sf = normalize_storefront(a["storefront"])
+            if sf and sf not in seen:
+                seen.add(sf)
+                out.append(sf)
+        return out
+
+    def primary_storefront(self) -> str:
+        """Stable primary storefront matching subscription_storefronts()[0], or '' if no ready account exists."""
+        sfs = self._ready_storefronts()
+        return sfs[0] if sfs else ""
 
     def remaining_quota(self) -> int:
         """Songs all usable accounts together may still download today."""
@@ -390,20 +400,7 @@ class AccountPool:
         Unaffected by daily quota or cooldowns so automatic multi-region subscription syncing stays stable.
         Falls back to ['US'] when no enabled, logged-in account has a storefront.
         """
-        accounts = [
-            a
-            for a in self.list_accounts()
-            if a["enabled"] and a["state_ready"] and a["storefront"]
-        ]
-        accounts.sort(key=lambda a: (a["priority"], a["id"]))
-        seen: set[str] = set()
-        out: list[str] = []
-        for a in accounts:
-            sf = normalize_storefront(a["storefront"])
-            if sf and sf not in seen:
-                seen.add(sf)
-                out.append(sf)
-        return out or ["US"]
+        return self._ready_storefronts() or ["US"]
 
     def record_success(self, account_id: str) -> None:
         now = int(time.time())

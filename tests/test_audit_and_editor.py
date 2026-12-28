@@ -163,7 +163,19 @@ def test_apple_upgrade_match_and_in_place_replacement_job(tmp_path: Path, monkey
         )
 
         src_alac = tmp_path / "src.m4a"
-        _generate_english_alac(src_alac)
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.3",
+                "-sample_fmt", "s32p", "-c:a", "alac",
+                "-metadata", "title=Common Jasmin Orange",
+                "-metadata", "artist=Jay Chou",
+                "-metadata", "album=Common Jasmin Orange",
+                "-metadata", "album_artist=Jay Chou",
+                str(src_alac),
+            ],
+            check=True,
+        )
         monkeypatch.setenv("FAKE_HIRO_AUDIO_FILE", str(src_alac))
 
         cfg = AuretoneConfig(

@@ -2108,6 +2108,14 @@ async function renderAudit(root) {
     const sm = report.summary;
     const sc = sm.source_counts || {};
     const appleCnt = (sc.apple_native || 0) + (sc.apple_like || 0);
+    const ru = report.region_upgrade || {};
+    const ruCounts = ru.counts || {};
+    const ruRecent = ru.recent_upgrades || [];
+    const ruStatusPill = !ru.enabled
+      ? `<span class="pill neutral">已关闭</span>`
+      : (ru.primary_storefront
+          ? `<span class="pill ok">已开启 · 主区 ${esc(ru.primary_storefront)}</span>`
+          : `<span class="pill warn">未配置可用主区账号</span>`);
 
     root.innerHTML = `
       <div class="page-head">
@@ -2124,6 +2132,37 @@ async function renderAudit(root) {
         <div class="stat-card"><div class="stat-label">重复曲目组</div><div class="stat-value">${sm.duplicate_groups_count}</div><div class="stat-delta">多出 ${sm.duplicate_extra_tracks} 首 · 可省 ${fmtBytes(sm.duplicate_reclaimable_bytes)}</div></div>
         <div class="stat-card"><div class="stat-label">路径待归正</div><div class="stat-value">${sm.path_mismatch_count}</div><div class="stat-delta">支持一键批量挪正目录</div></div>
         <div class="stat-card"><div class="stat-label">元数据待补齐</div><div class="stat-value">${sm.missing_metadata_count}</div><div class="stat-delta">缺封面 ${sm.missing_cover_count} · 缺内嵌词 ${sm.missing_lyrics_count} · 缺标签 ${sm.missing_tags_count}</div></div>
+      </div>
+
+      <div class="card region-upgrade-card" id="regionUpgradeCard">
+        <div class="card-head">
+          <h3 class="card-title">跨区音质自动升级 ${ruStatusPill}</h3>
+          <span class="field-hint">仅检查非主区曲目，只有主区实测规格更高才会替换</span>
+        </div>
+        <div class="region-upgrade-grid">
+          <div class="region-upgrade-stat"><span class="ru-label">待检查</span><strong class="ru-val">${Number(ruCounts.pending || 0)}</strong></div>
+          <div class="region-upgrade-stat"><span class="ru-label">等待升级</span><strong class="ru-val">${Number(ruCounts.waiting || 0)}</strong></div>
+          <div class="region-upgrade-stat"><span class="ru-label">已升级</span><strong class="ru-val">${Number(ruCounts.upgraded || 0)}</strong></div>
+          <div class="region-upgrade-stat"><span class="ru-label">不用换</span><strong class="ru-val">${Number(ruCounts.no_upgrade || 0)}</strong></div>
+          <div class="region-upgrade-stat"><span class="ru-label">主区没有</span><strong class="ru-val">${Number(ruCounts.not_in_primary || 0)}</strong></div>
+        </div>
+        ${ruRecent.length ? `
+          <div class="region-upgrade-recent">
+            <div class="ru-recent-title">最近升级</div>
+            ${ruRecent.map((item) => `
+              <div class="region-upgrade-row">
+                <div class="ru-song">
+                  <strong>${esc(item.title)}</strong>
+                  <span class="page-sub">· ${esc(item.artist)}</span>
+                </div>
+                <div class="ru-badges">
+                  ${item.prev_storefront && item.target_storefront ? `<span class="pill neutral">${esc(item.prev_storefront)} → ${esc(item.target_storefront)}</span>` : ""}
+                  <span class="pill hires">${esc(item.prev_spec)} → ${esc(item.new_spec)}</span>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        ` : ""}
       </div>
 
       <div class="tabs-bar">
@@ -2161,15 +2200,15 @@ async function renderAudit(root) {
       box.innerHTML = `<div class="card"><div class="empty-state">太棒了！全库均已符合 Apple Music 规范来源，暂无待洗版曲目。</div></div>`;
       return;
     }
-    const matchedEntries = items.map((it) => matchMap.get(it.id)).filter((m) => m && m.matched);
+    const higherEntries = items.map((it) => matchMap.get(it.id)).filter((m) => m && m.matched && m.is_higher);
     box.innerHTML = `
       <div class="card">
         <div class="card-head">
           <h3 class="card-title">非 Apple 来源 / 疑似被换源降级曲目（显示前 ${items.length} 首）</h3>
           <div class="row-actions">
             <button class="btn btn-sm" id="selectTop20Btn" type="button">勾选前 20 首</button>
-            <button class="btn btn-sm btn-primary" id="matchAppleBtn" type="button">匹配 Apple 原版（查 Hi-Res）</button>
-            <button class="btn btn-sm btn-primary" id="enqueueUpgradeBtn" type="button" ${matchedEntries.length ? "" : "disabled"}>一键后台洗版已匹配 (${matchedEntries.length})</button>
+            <button class="btn btn-sm btn-primary" id="matchAppleBtn" type="button">匹配 Apple 原版（查规格）</button>
+            <button class="btn btn-sm btn-primary" id="enqueueUpgradeBtn" type="button" ${higherEntries.length ? "" : "disabled"}>一键后台洗版可升级 (${higherEntries.length})</button>
           </div>
         </div>
         <div id="auditUpgradeList" style="display:flex;flex-direction:column;gap:6px;"></div>
@@ -2182,16 +2221,24 @@ async function renderAudit(root) {
       const srcBadge = it.source_kind === "rerouted_suspected"
         ? `<span class="pill warn">疑似换源降级</span>`
         : `<span class="pill neutral">其他音源老库</span>`;
-      const matchBadge = m
-        ? (m.matched
-            ? (m.apple_hires ? `<span class="pill hires">可升 Apple 24-bit Hi-Res</span>` : `<span class="pill ok">匹配 Apple 无损原版</span>`)
-            : `<span class="pill danger">美区未匹配</span>`)
-        : "";
+      let matchBadge = "";
+      if (m) {
+        if (!m.matched) {
+          matchBadge = `<span class="pill danger">${esc(m.target_storefront || "主区")}未匹配</span>`;
+        } else if (m.is_higher) {
+          const comp = m.spec_comparison || (m.current_spec && m.target_spec ? `${m.current_spec} → ${m.target_spec}` : "主区规格更高");
+          matchBadge = `<span class="pill ${m.target_hi_res || m.apple_hires ? "hires" : "ok"}">${esc(comp)}</span>`;
+        } else {
+          const sameSpec = m.target_spec ? `（${esc(m.target_spec)}）` : "";
+          matchBadge = `<span class="pill neutral">已是最高${sameSpec}</span>`;
+        }
+      }
+      const defaultChecked = Boolean(m && m.matched && m.is_higher);
       const row = document.createElement("div");
       row.className = "row-item";
       row.innerHTML = `
-        <label style="display:flex;align-items:center;gap:10px;flex:1;min-width:220px;cursor:pointer;">
-          <input type="checkbox" class="audit-upg-chk" value="${esc(it.id)}" ${m && m.matched ? "checked" : ""} />
+        <label style="display:flex;align-items:center;gap:10px;flex:1;min-width:0;cursor:pointer;">
+          <input type="checkbox" class="audit-upg-chk" value="${esc(it.id)}" ${defaultChecked ? "checked" : ""} />
           <div class="row-item-main">
             <div class="row-item-title">${esc(it.title)} ${srcBadge} ${qualityPillHtml(it)} ${matchBadge}</div>
             <div class="row-item-sub">${esc(it.artist)} · ${esc(it.album)} · ${fmtBytes(it.file_size)}</div>
@@ -2203,9 +2250,22 @@ async function renderAudit(root) {
       listEl.appendChild(row);
     });
 
+    const syncUpgradeBtn = () => {
+      const checkedMatched = Array.from(box.querySelectorAll(".audit-upg-chk:checked"))
+        .map((c) => matchMap.get(c.value))
+        .filter((m) => m && m.matched && m.candidate);
+      const btn = $("enqueueUpgradeBtn");
+      if (btn) {
+        btn.textContent = `一键后台洗版可升级 (${checkedMatched.length})`;
+        btn.disabled = checkedMatched.length === 0;
+      }
+    };
+    box.querySelectorAll(".audit-upg-chk").forEach((c) => c.addEventListener("change", syncUpgradeBtn));
+
     $("selectTop20Btn").addEventListener("click", () => {
       const chks = Array.from(box.querySelectorAll(".audit-upg-chk"));
       chks.forEach((c, i) => { c.checked = i < 20; });
+      syncUpgradeBtn();
     });
 
     $("matchAppleBtn").addEventListener("click", async (e) => {
@@ -2217,13 +2277,13 @@ async function renderAudit(root) {
         const res = await apiFetch("/api/audit/upgrade-match", { method: "POST", body: { track_ids: ids } });
         (res.items || []).forEach((m) => matchMap.set(m.track_id, m));
         const okCnt = (res.items || []).filter((m) => m.matched).length;
-        const hiCnt = (res.items || []).filter((m) => m.apple_hires).length;
-        toast(`匹配完成：命中 ${okCnt}/${ids.length} 首（其中 ${hiCnt} 首可升 24-bit Hi-Res）`, "ok");
+        const higherCnt = (res.items || []).filter((m) => m.matched && m.is_higher).length;
+        toast(`匹配完成：命中 ${okCnt}/${ids.length} 首（其中 ${higherCnt} 首可升级）`, "ok");
         draw();
       } catch (err) {
         toast(err.message, "err");
         e.target.disabled = false;
-        e.target.textContent = "匹配 Apple 原版（查 Hi-Res）";
+        e.target.textContent = "匹配 Apple 原版（查规格）";
       }
     });
 
@@ -2231,11 +2291,11 @@ async function renderAudit(root) {
       const checkedIds = new Set(Array.from(box.querySelectorAll(".audit-upg-chk:checked")).map((c) => c.value));
       const payloadItems = [];
       matchMap.forEach((m, tid) => {
-        if (m && m.matched && m.candidate && (!checkedIds.size || checkedIds.has(tid))) {
+        if (m && m.matched && m.candidate && checkedIds.has(tid)) {
           payloadItems.push({ replace_track_id: tid, candidate: m.candidate });
         }
       });
-      if (!payloadItems.length) { toast("没有可洗版的已匹配曲目", "warn"); return; }
+      if (!payloadItems.length) { toast("请勾选要洗版的已匹配曲目", "warn"); return; }
       const r = await apiFetch("/api/audit/upgrade-enqueue", { method: "POST", body: { items: payloadItems } });
       toast(`已入队 ${r.queued} 首后台洗版（旧文件将自动备份进 /data/trash）`, "ok");
       pollJobBadge();
@@ -2532,7 +2592,7 @@ async function renderAudit(root) {
         const checkedIds = new Set(Array.from(box.querySelectorAll(".audit-meta-chk:checked")).map((c) => c.value));
         const payloadItems = Array.from(lyricsUpgradeMap)
           .filter(([id]) => !checkedIds.size || checkedIds.has(id))
-          .map(([id, candidate]) => ({ replace_track_id: id, candidate }));
+          .map(([id, candidate]) => ({ replace_track_id: id, candidate, reason: "lyrics" }));
         if (!payloadItems.length) { toast("请勾选可重抓内嵌歌词的曲目", "warn"); return; }
         const r = await apiFetch("/api/audit/upgrade-enqueue", { method: "POST", body: { items: payloadItems } });
         toast(`已送入后台队列重抓内嵌歌词 ${r.queued} 首（原文件自动备份至 /data/trash）`, "ok");
@@ -2610,9 +2670,16 @@ async function renderJobs(root) {
         ? `<span class="pill hires">Hi-Res ${r.bit_depth || 24}bit/${r.sample_rate ? `${(r.sample_rate / 1000).toFixed(r.sample_rate % 1000 ? 1 : 0)}kHz` : ""}</span>`
         : (r.quality_tier === "LOSSLESS" ? `<span class="pill lossless">${esc((r.codec || "FLAC").toUpperCase())}</span>` : "");
       const sizeTag = r.file_size ? `<span class="pill neutral">${esc(fmtBytes(r.file_size))}</span>` : "";
-      const kindLabel = { prefetch: "智能预取", album_open: "打开专辑", album_autocomplete: "专辑补齐" }[p.source] || (j.kind === "ondemand" ? "在线点播" : "");
+      const kindLabel =
+        { prefetch: "智能预取", album_open: "打开专辑", album_autocomplete: "专辑补齐", auto_region_upgrade: "音质升级" }[p.source]
+        || (p.replace_track_id && p.reason !== "lyrics" && j.kind !== "ondemand" ? "音质升级" : (j.kind === "ondemand" ? "在线点播" : ""));
       const kindTag = kindLabel ? `<span class="pill neutral">${kindLabel}</span>` : "";
       const timeTag = r.elapsed_secs ? `<span class="pill neutral">${esc(r.elapsed_secs)}s</span>` : "";
+      const skipNote = r.action === "skipped_not_higher"
+        ? `实测规格未更高（${r.new_spec || ""} ≤ ${r.old_spec || ""}），已保留原文件`
+        : (r.action === "aborted_missing_target" || r.action === "aborted_target_changed"
+            ? "原曲目已变动，已安全跳过"
+            : (r.action === "aborted_already_upgraded" ? "已是主区版本，已跳过" : ""));
       const metaGapTags = (j.status === "succeeded" && (r.action === "imported" || r.action === "upgraded"))
         ? `${r.has_cover === false ? `<span class="pill warn">缺封面</span>` : ""}${r.has_embedded_lyrics === false ? `<span class="pill neutral">无内嵌词</span>` : ""}`
         : "";
@@ -2647,7 +2714,7 @@ async function renderJobs(root) {
             ${kindTag}
             ${metaGapTags}
           </div>
-          <div class="row-item-sub">${esc([p.artist, p.album].filter(Boolean).join(" · "))}${j.error ? ` — ${esc(j.error)}` : (r.file_path ? ` · ${esc(r.file_path)}` : "")}</div>
+          <div class="row-item-sub">${esc([p.artist, p.album].filter(Boolean).join(" · "))}${j.error ? ` — ${esc(j.error)}` : (skipNote ? ` · ${esc(skipNote)}` : (r.file_path ? ` · ${esc(r.file_path)}` : ""))}</div>
           ${liveHtml}
         </div>
         <div class="row-actions">
@@ -3162,6 +3229,13 @@ async function renderSettings(root) {
         <label><input type="checkbox" id="cfgAutoEnqueue" ${s.auto_enqueue_synced ? "checked" : ""} /> 同步后自动把待补曲目加入下载队列</label>
         <span class="field-hint">${s.last_auto_sync_at ? `上次自动同步：${esc(new Date(s.last_auto_sync_at * 1000).toLocaleString())}` : "尚未自动同步过"}</span>
       </div>
+      <div class="field region-upgrade-toggle">
+        <label class="switch switch-title">
+          <input type="checkbox" role="switch" id="cfgAutoRegionUpgrade" ${s.auto_region_upgrade !== false ? "checked" : ""} />
+          <span>自动换成主区的更高音质版本</span>
+        </label>
+        <span class="field-hint">额度用完时先用其他区下载，恢复后只替换音质更高的，旧文件进回收站。</span>
+      </div>
       <div><button class="btn btn-primary" id="saveSettingsBtn" type="button">保存全局配置</button></div>
     </div>
 
@@ -3197,7 +3271,7 @@ async function renderSettings(root) {
         <label class="field">
           <span>自动任务日配额保底（首）</span>
           <input type="number" id="cfgQuotaReserve" value="${esc(s.auto_quota_reserve)}" min="0" max="400" step="1" inputmode="numeric" required />
-          <span class="field-hint">可用账号今日剩余总额低于此值时，暂停打开专辑预备、预取与自动补全专辑。</span>
+          <span class="field-hint">可用账号今日剩余总额低于此值时，暂停打开专辑预备、预取、自动补全专辑与主区音质自动升级。</span>
         </label>
       </div>
       <div class="form-msg" id="fastPlayMsg" role="alert"></div>
@@ -3344,11 +3418,13 @@ async function renderSettings(root) {
         auto_sync_subscriptions: $("cfgAutoSync").checked,
         auto_sync_interval_hours: numOr($("cfgAutoSyncHours").value, 24),
         auto_enqueue_synced: $("cfgAutoEnqueue").checked,
+        auto_region_upgrade: $("cfgAutoRegionUpgrade").checked,
         subsonic_storefront: $("cfgSubsonicSf").value,
         subsonic_chart_storefronts: Array.from($("cfgChartSfs").querySelectorAll("input:checked"), (c) => c.value),
       },
     });
     $("cfgAutoSyncHours").value = saved.settings.auto_sync_interval_hours; // the server clamps it to 6–168
+    $("cfgAutoRegionUpgrade").checked = Boolean(saved.settings.auto_region_upgrade);
     toast("全局配置已保存", "ok");
   });
 

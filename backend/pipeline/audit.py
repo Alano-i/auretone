@@ -15,6 +15,7 @@ from typing import Any
 
 from backend.apple.account_pool import AccountPool
 from backend.apple.amp_client import AmpCatalogClient
+from backend.apple.storefronts import normalize_storefront
 from backend.config import AuretoneConfig
 from backend.db import EMBEDDED_LYRICS_UNKNOWN, Database
 from backend.pipeline.audio import normalize_lyrics_text, prepare_cover_bytes, probe_audio_file, write_tags_and_cover
@@ -29,6 +30,13 @@ from backend.pipeline.filters import (
     strip_title_credits,
 )
 from backend.pipeline.lyrics import resolve_music_file
+from backend.pipeline.region_upgrade import (
+    AudioSpec,
+    fetch_song_audio_spec,
+    format_audio_spec,
+    is_strictly_higher,
+    spec_from_track,
+)
 from backend.pipeline.scanner import LibraryScanner
 from backend.workers.queue import JobQueueWorker
 
@@ -432,25 +440,33 @@ class LibraryAuditService:
         clean_ids = [str(tid).strip() for tid in track_ids if str(tid).strip()][:30]
         if not clean_ids:
             return []
-        sf = (storefront or self.pool.default_storefront()).upper()
+        sf = (storefront or self.pool.primary_storefront() or self.pool.default_storefront()).upper()
         lang = str(self.queue.current_settings().get("metadata_lang") or self.cfg.default_metadata_lang)
 
         with self.db.read() as conn:
             placeholders = ",".join("?" for _ in clean_ids)
             rows = [dict(r) for r in conn.execute(f"SELECT * FROM tracks WHERE id IN ({placeholders})", clean_ids).fetchall()]
 
+        def _spec_rank(spec: AudioSpec) -> tuple[int, int, int, int]:
+            return (1 if spec.is_lossless else 0, spec.effective_bit_depth, 1 if spec.hi_res_lossless else 0, spec.sample_rate)
+
         def _match_one(row: dict[str, Any]) -> dict[str, Any]:
             isrc = clean_one_line(row.get("isrc"), 32).upper()
             title = str(row.get("title") or "")
             artist = str(row.get("album_artist") or row.get("artist") or "")
             best: dict[str, Any] | None = None
+            target_spec: AudioSpec | None = None
             match_by = ""
             try:
                 if isrc:
                     cands = self.amp.lookup_songs_by_isrc(isrc, sf, lang)
                     if cands:
                         cands.sort(key=lambda c: 0 if "hi-res-lossless" in (c.get("audio_traits") or []) else 1)
-                        best = cands[0]
+                        for cand in cands[:3]:
+                            cand_spec = fetch_song_audio_spec(self.amp, cand, sf, lang, fallback_on_error=True)
+                            if target_spec is None or _spec_rank(cand_spec) > _spec_rank(target_spec):
+                                best = cand
+                                target_spec = cand_spec
                         match_by = "isrc"
                 if best is None and title:
                     cands = self.amp.search_songs(f"{title} {artist}".strip(), sf, lang, limit=8)
@@ -484,20 +500,40 @@ class LibraryAuditService:
                                 best = c
                                 match_by = "search_strict"
                                 break
+                    if best is not None:
+                        target_spec = fetch_song_audio_spec(self.amp, best, sf, lang, fallback_on_error=True)
             except Exception:
                 best = None
+                target_spec = None
 
+            current_spec = spec_from_track(row)
+            current_spec_label = format_audio_spec(current_spec, fallback_tier=str(row.get("quality_tier") or ""))
             traits = (best or {}).get("audio_traits") or []
-            apple_hires = any(str(t).lower() in ("hi-res-lossless", "hi_res_lossless") for t in traits)
+            apple_hires = bool(
+                (target_spec and target_spec.hi_res_lossless)
+                or any(str(t).lower() in ("hi-res-lossless", "hi_res_lossless") for t in traits)
+            )
+            target_spec_label = format_audio_spec(target_spec) if target_spec is not None else ""
+            higher = bool(target_spec is not None and is_strictly_higher(target_spec, current_spec))
             return {
                 "track_id": row["id"],
                 "title": title,
                 "artist": artist,
                 "current_tier": row.get("quality_tier"),
                 "current_bit_depth": int(row.get("bit_depth") or 0),
+                "current_sample_rate": int(row.get("sample_rate") or 0),
+                "current_spec": current_spec_label,
                 "matched": best is not None,
                 "match_by": match_by,
                 "apple_hires": apple_hires,
+                "target_storefront": sf,
+                "target_bit_depth": target_spec.effective_bit_depth if target_spec is not None else 0,
+                "target_sample_rate": target_spec.sample_rate if target_spec is not None else 0,
+                "target_hi_res": bool(target_spec and target_spec.hi_res_lossless),
+                "target_is_lossless": bool(target_spec and target_spec.is_lossless),
+                "target_spec": target_spec_label,
+                "is_higher": higher,
+                "spec_comparison": f"{current_spec_label} → {target_spec_label}" if target_spec_label else "",
                 "candidate": best,
             }
 
@@ -516,6 +552,14 @@ class LibraryAuditService:
                 continue
             payload = dict(cand)
             payload["replace_track_id"] = rep_id
+            strict_sf = normalize_storefront(raw.get("strict_storefront") or cand.get("storefront") or "")
+            if strict_sf:
+                payload["strict_storefront"] = strict_sf
+            reason = str(raw.get("reason") or payload.get("reason") or "").strip().lower()
+            if reason == "lyrics" or raw.get("require_higher_quality") is False:
+                payload["require_higher_quality"] = False
+            else:
+                payload["require_higher_quality"] = True
             prepared.append(payload)
         return self.queue.enqueue_batch(prepared, user_id=user_id, priority=80)
 

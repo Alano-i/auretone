@@ -586,6 +586,7 @@ def test_audit_hardening_png_mime_userdata_preservation_stale_lrc_and_ssrf_guard
             [
                 {
                     "replace_track_id": aj_id,
+                    "reason": "lyrics",
                     "candidate": {
                         "title": "安静",
                         "artist": "周杰伦",

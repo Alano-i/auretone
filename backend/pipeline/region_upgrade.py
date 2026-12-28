@@ -463,7 +463,7 @@ class RegionUpgradeService:
                     file_size=file_size,
                     checked_at=now,
                     next_check_at=0,
-                    attempts=0,
+                    attempts=prev_attempts,
                     note=f"{cur_label} → {tgt_label}",
                 )
                 return {"track_id": tid, "outcome": "ready"}
