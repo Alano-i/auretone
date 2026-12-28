@@ -26,8 +26,11 @@ AMP_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 MAX_AMP_BYTES = 8 * 1024 * 1024
 MAX_COVER_BYTES = 12 * 1024 * 1024
+MAX_PLAYLIST_BYTES = 512 * 1024
+PLAYLIST_TIMEOUT_SECS = 10.0
 ALLOWED_APPLE_HOSTS = ("music.apple.com", "itunes.apple.com")
 APPLE_ARTWORK_DOMAINS = ("mzstatic.com", "music.apple.com")
+APPLE_PLAYLIST_DOMAINS = ("itunes.apple.com", "apple.com")
 ARTWORK_SIZE_RE = re.compile(r"/\d+x\d+(?=[A-Za-z.\d-]*\.(?:jpe?g|png|webp)(?:\?|$))", re.IGNORECASE)
 COVER_FALLBACK_PX = 600
 DISCOVER_TTL_SECS = 900.0
@@ -743,12 +746,90 @@ class AmpCatalogClient:
             return False
         if parsed.username or parsed.password:
             return False
-        if any((parsed.scheme, parsed.netloc) == (own.scheme, own.netloc) for own in own_origins):
+        if any(own.netloc and (parsed.scheme, parsed.netloc) == (own.scheme, own.netloc) for own in own_origins):
             return True
         host = (parsed.hostname or "").lower()
         return parsed.scheme == "https" and any(host == d or host.endswith("." + d) for d in APPLE_ARTWORK_DOMAINS)
 
     _is_allowed_cover_url = is_artwork_url
+
+    def is_playlist_url(self, url: str) -> bool:
+        """Only Apple HTTPS playlist hosts (*.itunes.apple.com / *.apple.com), or the configured catalog origins."""
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            own_origins = [urllib.parse.urlsplit(base) for base in (self.cfg.amp_api_base, self.cfg.amp_web_base)]
+        except ValueError:
+            return False
+        if parsed.username or parsed.password:
+            return False
+        if any(own.netloc and (parsed.scheme, parsed.netloc) == (own.scheme, own.netloc) for own in own_origins):
+            return True
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme == "https" and any(host == d or host.endswith("." + d) for d in APPLE_PLAYLIST_DOMAINS)
+
+    @staticmethod
+    def _redact_url(url: str) -> str:
+        """Drop query params, credentials, and fragments so logs never leak tokens or signed URLs."""
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            host = parsed.hostname or ""
+            return f"{parsed.scheme}://{host}{parsed.path}" if host else "<invalid-url>"
+        except ValueError:
+            return "<invalid-url>"
+
+    def lookup_song_extended_assets(self, song_id: str, storefront: str, lang: str = "") -> dict[str, Any]:
+        """Fetch song attributes with ``extend=extendedAssetUrls`` (returns audioTraits & enhancedHls URL)."""
+        cc = (storefront or "US").lower()
+        sid = re.sub(r"\D", "", str(song_id or ""))
+        if not sid:
+            return {}
+
+        def _load() -> dict[str, Any]:
+            params: dict[str, Any] = {"extend": "extendedAssetUrls"}
+            if lang:
+                params["l"] = lang
+            parsed = self._get_json(f"/v1/catalog/{cc}/songs/{sid}", params)
+            data = parsed.get("data") if isinstance(parsed.get("data"), list) else []
+            if not data or not isinstance(data[0], dict):
+                return {}
+            attrs = data[0].get("attributes") if isinstance(data[0].get("attributes"), dict) else {}
+            ext_urls = attrs.get("extendedAssetUrls") if isinstance(attrs.get("extendedAssetUrls"), dict) else {}
+            traits = attrs.get("audioTraits") if isinstance(attrs.get("audioTraits"), list) else []
+            return {
+                "song_id": str(data[0].get("id") or sid),
+                "audio_traits": [str(t) for t in traits if t],
+                "enhanced_hls": str(ext_urls.get("enhancedHls") or "").strip(),
+            }
+
+        return self._cached(("song_ext_assets", sid, cc), 600.0, _load)
+
+    def fetch_hls_playlist(self, url: str) -> str:
+        """Fetch an Apple enhancedHls master m3u8 text only (strict host whitelist, no cross-domain redirect, size & timeout cap)."""
+        clean = (url or "").strip()
+        if not self.is_playlist_url(clean):
+            raise ValueError(f"不允许的播放清单地址：{self._redact_url(clean)}")
+        orig_host = (urllib.parse.urlsplit(clean).hostname or "").lower()
+
+        def _allow_redirect(target: str) -> bool:
+            if not self.is_playlist_url(target):
+                return False
+            return (urllib.parse.urlsplit(target).hostname or "").lower() == orig_host
+
+        opener = urllib.request.build_opener(_CheckedRedirects(_allow_redirect))
+        req = urllib.request.Request(clean, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.apple.mpegurl, text/plain, */*"})
+        timeout = min(float(self.timeout), PLAYLIST_TIMEOUT_SECS)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read(MAX_PLAYLIST_BYTES + 1)
+        except urllib.error.HTTPError as exc:
+            logger.warning("Fetching HLS playlist %s failed with HTTP %s", self._redact_url(clean), exc.code)
+            raise AmpHttpError(exc.code) from exc
+        except (OSError, http.client.HTTPException) as exc:
+            logger.warning("Fetching HLS playlist %s failed: %s", self._redact_url(clean), type(exc).__name__)
+            raise RuntimeError("读取 Apple 播放清单失败") from exc
+        if len(raw) > MAX_PLAYLIST_BYTES:
+            raise RuntimeError("播放清单响应体积超过上限")
+        return raw.decode("utf-8", "replace")
 
     def fetch_cover(self, url: str) -> bytes:
         """Download artwork, retrying transient errors and then falling back to 600x600. Empty if unavailable."""

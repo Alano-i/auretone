@@ -7,7 +7,7 @@ import os
 import shutil
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -281,9 +281,12 @@ class AccountPool:
         *,
         preferred_storefront: str = "",
         exclude_ids: set[str] | None = None,
+        strict_storefront: bool = False,
     ) -> list[dict[str, Any]]:
         """Return healthy, ready, quota-available accounts ordered by storefront match, priority, and usage."""
         pref = normalize_storefront(preferred_storefront)
+        if strict_storefront and not pref:
+            return []
         excluded = exclude_ids or set()
         accounts = self.list_accounts()
         eligible = [
@@ -295,6 +298,7 @@ class AccountPool:
             and not a["in_cooldown"]
             and a["daily_remaining"] > 0
             and a["storefront"]
+            and (not strict_storefront or a["storefront"] == pref)
         ]
         eligible.sort(
             key=lambda a: (
@@ -306,9 +310,70 @@ class AccountPool:
         )
         return eligible
 
+    def primary_storefront(self) -> str:
+        """Stable primary storefront: enabled, ready accounts with a storefront ordered by (priority, id).
+
+        Unaffected by daily quota exhaustion or 429 cooldowns. Returns '' if none exists.
+        """
+        eligible = [
+            a
+            for a in self.list_accounts()
+            if a["enabled"] and a["state_ready"] and a["storefront"]
+        ]
+        if not eligible:
+            return ""
+        eligible.sort(key=lambda a: (a["priority"], a["id"]))
+        return str(eligible[0]["storefront"])
+
     def remaining_quota(self) -> int:
         """Songs all usable accounts together may still download today."""
         return sum(a["daily_remaining"] for a in self.select_candidates())
+
+    def remaining_quota_for_storefront(self, storefront: str) -> int:
+        """Songs usable (non-cooldown) accounts of a specific storefront may still download today."""
+        sf = normalize_storefront(storefront)
+        if not sf:
+            return 0
+        return sum(
+            a["daily_remaining"]
+            for a in self.select_candidates(preferred_storefront=sf, strict_storefront=True)
+        )
+
+    def next_storefront_available_at(self, storefront: str, *, min_remaining: int = 1) -> int | None:
+        """Earliest unix timestamp when enabled, ready accounts of ``storefront`` can satisfy ``min_remaining``.
+
+        Returns None if no enabled, ready account exists for that storefront.
+        """
+        sf = normalize_storefront(storefront)
+        if not sf:
+            return None
+        accs = [
+            a
+            for a in self.list_accounts()
+            if a["enabled"] and a["state_ready"] and a["storefront"] == sf
+        ]
+        if not accs:
+            return None
+        need = max(1, int(min_remaining))
+        now = int(time.time())
+        ready_now = sum(a["daily_remaining"] for a in accs if not a["in_cooldown"])
+        if ready_now >= need:
+            return now
+        total_today = sum(a["daily_remaining"] for a in accs)
+        if total_today >= need:
+            # Waiting on one or more accounts to leave cooldown
+            cooling = sorted(
+                (a for a in accs if a["in_cooldown"] and a["daily_remaining"] > 0),
+                key=lambda a: a["cooldown_remaining_secs"],
+            )
+            accum = ready_now
+            for a in cooling:
+                accum += a["daily_remaining"]
+                if accum >= need:
+                    return now + int(a["cooldown_remaining_secs"])
+        dt = datetime.now()
+        next_midnight = dt.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1, seconds=5)
+        return int(next_midnight.timestamp())
 
     def default_storefront(self) -> str:
         cands = self.select_candidates()

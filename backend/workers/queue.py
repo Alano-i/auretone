@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
 import shutil
 import threading
@@ -11,15 +12,25 @@ import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 from backend.apple.account_pool import AccountPool
 from backend.apple.amp_client import AmpCatalogClient, parse_apple_music_url
 from backend.apple.hiro_runner import HiroDownloadResult, HiroError, HiroRunner
+from backend.apple.storefronts import normalize_storefront
 from backend.config import AuretoneConfig
 from backend.db import Database
-from backend.pipeline.audio import atomic_install_track, prepare_cover_bytes, transcode_or_remux, write_tags_and_cover
+from backend.pipeline.audio import (
+    atomic_install_track,
+    detect_image_mime,
+    normalize_lyrics_text,
+    prepare_cover_bytes,
+    probe_audio_file,
+    transcode_or_remux,
+    write_tags_and_cover,
+)
 from backend.pipeline.filters import (
     build_target_relpath,
     clean_one_line,
@@ -27,16 +38,18 @@ from backend.pipeline.filters import (
     normalize_title,
     track_version_flags,
 )
+from backend.pipeline.lyrics import resolve_music_file
 from backend.pipeline.matcher import match_library_tracks
 from backend.pipeline.scanner import LibraryScanner
 
 logger = logging.getLogger(__name__)
 
 # Downloads nobody asked for explicitly. They stop once the accounts' daily quota is down to the reserve.
-AUTOMATIC_SOURCES = ("prefetch", "album_open", "album_autocomplete")
+AUTOMATIC_SOURCES = ("prefetch", "album_open", "album_autocomplete", "auto_region_upgrade")
 ALBUM_AUTOCOMPLETE_MODES = ("off", "album_only", "all")
 SAME_SONG_RETRY_SECS = 3
 QUOTA_RETRY_SECS = 60
+REGION_UPGRADE_INTERVAL_SECS = 1800
 
 
 @dataclass
@@ -56,6 +69,13 @@ class FetchedSource:
     tried_storefronts: list[str] = field(default_factory=list)
     cover: Future[bytes] | None = None  # catalog artwork, requested while the audio was downloading
     playable_at: float | None = None  # monotonic timestamp once audio can be streamed (FastStream or archive)
+    strict_storefront: str = ""
+    preserve_existing_identity: bool = False
+    require_higher_quality: bool = False
+    job_source: str = ""
+    expected_file_path: str = ""
+    expected_mtime_ns: int = 0
+    expected_file_size: int = 0
 
 
 class JobQueueWorker:
@@ -77,6 +97,8 @@ class JobQueueWorker:
         # Set by the runtime (SubscriptionService depends on this queue, not the other way round).
         self.auto_sync: Callable[[threading.Event], None] | None = None
         self._auto_sync_thread: threading.Thread | None = None
+        self.region_upgrade: Callable[[threading.Event], None] | None = None
+        self._region_upgrade_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -284,6 +306,8 @@ class JobQueueWorker:
             "auto_complete_album_mode": "off",  # one of ALBUM_AUTOCOMPLETE_MODES
             "auto_complete_album_max_tracks": 20,
             "auto_quota_reserve": 50,  # daily quota that AUTOMATIC_SOURCES must leave untouched
+            "auto_region_upgrade": True,  # auto-upgrade supplementary storefront tracks when primary has higher quality
+            "last_region_upgrade_at": 0,
         }
 
     def current_settings(self) -> dict[str, Any]:
@@ -437,7 +461,8 @@ class JobQueueWorker:
 
     def _claim_queued(self, job_id: str) -> bool:
         """Mark a queued job as running unless it was cancelled or taken over, or has to wait."""
-        reserve = int(self.current_settings().get("auto_quota_reserve") or 0)
+        settings = self.current_settings()
+        reserve = int(settings.get("auto_quota_reserve") or 0)
         remaining = self.pool.remaining_quota()
         now = int(time.time())
         with self.db.write() as conn:
@@ -445,15 +470,41 @@ class JobQueueWorker:
             if not row:
                 return False
             payload = json.loads(row["payload_json"] or "{}")
-            delay = 0
+            source = str(payload.get("source") or "")
+            strict_sf = normalize_storefront(payload.get("strict_storefront") or "")
+            defer_to = 0
             if any(j["status"] == "running" for j in self._active_jobs_of(conn, payload, exclude=job_id)):
-                delay = SAME_SONG_RETRY_SECS  # by then it is in the library and this job ends as a duplicate
-            elif payload.get("source") in AUTOMATIC_SOURCES:
+                defer_to = now + SAME_SONG_RETRY_SECS  # by then it is in the library and this job ends as a duplicate
+            elif source == "auto_region_upgrade":
+                if not bool(settings.get("auto_region_upgrade", True)):
+                    defer_to = now + 300
+                else:
+                    auto_ph = ",".join("?" for _ in AUTOMATIC_SOURCES)
+                    has_fg = conn.execute(
+                        f"SELECT 1 FROM jobs WHERE id != ? AND status IN ('queued', 'running') AND ("
+                        f"kind = 'ondemand' OR COALESCE(json_extract(payload_json, '$.source'), '') NOT IN ({auto_ph})"
+                        f") LIMIT 1",
+                        [job_id, *AUTOMATIC_SOURCES],
+                    ).fetchone()
+                    if has_fg:
+                        defer_to = now + 30
+                    else:
+                        sf = strict_sf or normalize_storefront(payload.get("storefront") or "")
+                        primary_rem = self.pool.remaining_quota_for_storefront(sf) if sf else 0
+                        running = conn.execute("SELECT COUNT(*) FROM jobs WHERE status = 'running'").fetchone()[0]
+                        if not sf or primary_rem - running <= reserve:
+                            resume_at = self.pool.next_storefront_available_at(sf, min_remaining=reserve + 1) if sf else None
+                            defer_to = max(now + QUOTA_RETRY_SECS, resume_at) if resume_at else (now + 300)
+            elif source in AUTOMATIC_SOURCES:
                 running = conn.execute("SELECT COUNT(*) FROM jobs WHERE status = 'running'").fetchone()[0]
                 if remaining - running < reserve:  # running jobs are about to use up quota as well
-                    delay = QUOTA_RETRY_SECS
-            if delay:
-                conn.execute("UPDATE jobs SET scheduled_at = ?, updated_at = ? WHERE id = ?", (now + delay, now, job_id))
+                    defer_to = now + QUOTA_RETRY_SECS
+            elif strict_sf and not self.pool.select_candidates(preferred_storefront=strict_sf, strict_storefront=True):
+                resume_at = self.pool.next_storefront_available_at(strict_sf)
+                if resume_at is not None:
+                    defer_to = max(now + QUOTA_RETRY_SECS, resume_at)
+            if defer_to:
+                conn.execute("UPDATE jobs SET scheduled_at = ?, updated_at = ? WHERE id = ?", (defer_to, now, job_id))
                 return False
             conn.execute("UPDATE jobs SET status = 'running', started_at = ?, updated_at = ? WHERE id = ?", (now, now, job_id))
         return True
@@ -553,11 +604,27 @@ class JobQueueWorker:
     def retry_job(self, job_id: str) -> bool:
         now = int(time.time())
         with self.db.write() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM jobs WHERE id = ? AND status IN ('failed', 'cancelled')",
+                (job_id,),
+            ).fetchone()
             changed = conn.execute(
                 "UPDATE jobs SET status = 'queued', error = '', attempts = 0, scheduled_at = ?, updated_at = ? "
                 "WHERE id = ? AND status IN ('failed', 'cancelled')",
                 (now, now, job_id),
             ).rowcount
+            if changed and row:
+                try:
+                    payload = json.loads(row["payload_json"] or "{}")
+                except Exception:
+                    payload = {}
+                rep_id = str(payload.get("replace_track_id") or "").strip()
+                if payload.get("source") == "auto_region_upgrade" and rep_id:
+                    conn.execute(
+                        "UPDATE region_upgrade_checks SET status = 'queued', attempts = 0, next_check_at = 0, "
+                        "note = '', updated_at = ? WHERE track_id = ?",
+                        (now, rep_id),
+                    )
         if changed:
             self._wake.set()
         return bool(changed)
@@ -565,10 +632,28 @@ class JobQueueWorker:
     def cancel_job(self, job_id: str) -> bool:
         now = int(time.time())
         with self.db.write() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM jobs WHERE id = ? AND status = 'queued'",
+                (job_id,),
+            ).fetchone()
             changed = conn.execute(
                 "UPDATE jobs SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'queued'",
                 (now, job_id),
             ).rowcount
+            if changed and row:
+                try:
+                    payload = json.loads(row["payload_json"] or "{}")
+                except Exception:
+                    payload = {}
+                rep_id = str(payload.get("replace_track_id") or "").strip()
+                if payload.get("source") == "auto_region_upgrade" and rep_id:
+                    from backend.pipeline.region_upgrade import CANCELLED_PAUSE_SECS
+
+                    conn.execute(
+                        "UPDATE region_upgrade_checks SET status = 'cancelled', next_check_at = ?, "
+                        "note = '用户已取消，30 天内不自动重试', updated_at = ? WHERE track_id = ?",
+                        (now + CANCELLED_PAUSE_SECS, now, rep_id),
+                    )
         return bool(changed)
 
     # ---- core download + cross-region ISRC routing execution --------------
@@ -632,18 +717,58 @@ class JobQueueWorker:
             settle(outcome)
         return outcome
 
+    def _defer_job(self, job_id: str, scheduled_at: int, *, undo_attempt: bool = False) -> None:
+        now = int(time.time())
+        with self.db.write() as conn:
+            if undo_attempt:
+                conn.execute(
+                    "UPDATE jobs SET status = 'queued', attempts = MAX(0, attempts - 1), started_at = 0, "
+                    "scheduled_at = ?, updated_at = ? WHERE id = ?",
+                    (scheduled_at, now, job_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE jobs SET status = 'queued', started_at = 0, scheduled_at = ?, updated_at = ? WHERE id = ?",
+                    (scheduled_at, now, job_id),
+                )
+
+    def _backup_file_to_trash(self, audio_path: Path, *, tag: str) -> Path:
+        """Atomically copy ``audio_path`` (and sidecar .lrc if present) into trash_dir and verify size."""
+        self.cfg.trash_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        prefix = f"{stamp}-{tag or uuid.uuid4().hex[:8]}"
+        dst = self.cfg.trash_dir / f"{prefix}-{audio_path.name}"
+        if dst.exists():
+            dst = self.cfg.trash_dir / f"{prefix}-{uuid.uuid4().hex[:4]}-{audio_path.name}"
+        src_size = audio_path.stat().st_size
+        tmp = self.cfg.trash_dir / f".auretone-trash-{uuid.uuid4().hex}.part"
+        try:
+            shutil.copy2(str(audio_path), str(tmp))
+            os.replace(str(tmp), str(dst))
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        if not dst.is_file() or dst.stat().st_size != src_size:
+            raise OSError("回收站备份校验失败，已终止替换")
+        lrc = audio_path.with_suffix(".lrc")
+        if lrc.is_file():
+            try:
+                shutil.copy2(str(lrc), str(dst.with_suffix(".lrc")))
+            except OSError:
+                pass
+        return dst
+
     def fetch_source(self, job_id: str) -> FetchedSource | dict[str, Any]:
         """First half of a job: download the original audio. Returns the outcome instead if the job ends here."""
         now = int(time.time())
-        with self.db.write() as conn:
+        with self.db.read() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            if not row or row["status"] not in ("queued", "running"):
-                return {"ok": False, "skipped": True}
-            conn.execute(
-                "UPDATE jobs SET status = 'running', attempts = attempts + 1, started_at = ?, updated_at = ? WHERE id = ?",
-                (now, now, job_id),
-            )
-            payload = json.loads(row["payload_json"] or "{}")
+        if not row or row["status"] not in ("queued", "running"):
+            return {"ok": False, "skipped": True}
+        payload = json.loads(row["payload_json"] or "{}")
 
         settings = self.current_settings()
         output_format = str(settings.get("output_format") or "flac").lower()
@@ -652,9 +777,89 @@ class JobQueueWorker:
         metadata_lang = str(settings.get("metadata_lang") or self.cfg.default_metadata_lang)
         write_lrc = bool(settings.get("write_lrc"))
 
+        job_source = str(payload.get("source") or "")
+        is_auto_region_upgrade = job_source == "auto_region_upgrade"
+        strict_sf = normalize_storefront(payload.get("strict_storefront") or "")
+        preserve_identity = bool(payload.get("preserve_existing_identity") or is_auto_region_upgrade)
+        require_higher_quality = bool(payload.get("require_higher_quality") or is_auto_region_upgrade)
+        replace_track_id = str(payload.get("replace_track_id") or "").strip()
+
+        # Respect auto_region_upgrade toggle even for already-queued jobs (do not consume attempts or download).
+        if is_auto_region_upgrade and not bool(settings.get("auto_region_upgrade", True)):
+            self._defer_job(job_id, now + 300)
+            return {"ok": False, "skipped": True, "deferred": True, "reason": "auto_region_upgrade_disabled"}
+
+        # Snapshot and validate target track before downloading or consuming quota/attempts.
+        expected_file_path = ""
+        expected_mtime_ns = 0
+        expected_file_size = 0
+        if replace_track_id and preserve_identity:
+            with self.db.read() as conn:
+                old_row = conn.execute(
+                    "SELECT id, file_path, source_storefront, mtime_ns, file_size FROM tracks WHERE id = ?",
+                    (replace_track_id,),
+                ).fetchone()
+            old_file = resolve_music_file(self.cfg.music_dir, old_row["file_path"]) if old_row else None
+            if not old_row or not old_file:
+                res = {"action": "aborted_missing_target", "replaced_track_id": replace_track_id}
+                self._mark_succeeded(job_id, "", res)
+                return {"ok": True, **res}
+            if is_auto_region_upgrade and strict_sf and str(old_row["source_storefront"] or "").upper() == strict_sf:
+                res = {
+                    "action": "aborted_already_upgraded",
+                    "replaced_track_id": replace_track_id,
+                    "source_storefront": strict_sf,
+                }
+                self._mark_succeeded(job_id, "", res)
+                return {"ok": True, **res}
+            expected_file_path = str(old_row["file_path"])
+            expected_mtime_ns = int(old_row["mtime_ns"] or 0)
+            expected_file_size = int(old_row["file_size"] or 0)
+
+        # Enforce strict storefront and primary quota reserve BEFORE incrementing attempts or touching Hiro.
+        preferred_sf = strict_sf or str(payload.get("storefront") or "").upper()
+        if strict_sf:
+            if is_auto_region_upgrade:
+                reserve = int(settings.get("auto_quota_reserve") or 0)
+                primary_rem = self.pool.remaining_quota_for_storefront(strict_sf)
+                if primary_rem <= reserve:
+                    resume_at = self.pool.next_storefront_available_at(strict_sf, min_remaining=reserve + 1)
+                    defer_to = max(now + QUOTA_RETRY_SECS, resume_at) if resume_at else (now + 300)
+                    self._defer_job(job_id, defer_to)
+                    return {"ok": False, "deferred": True, "scheduled_at": defer_to, "reason": "primary_quota_reserve"}
+            candidates = self.pool.select_candidates(preferred_storefront=strict_sf, strict_storefront=True)
+            if not candidates:
+                resume_at = self.pool.next_storefront_available_at(strict_sf)
+                if resume_at is not None:
+                    defer_to = max(now + QUOTA_RETRY_SECS, resume_at)
+                    self._defer_job(job_id, defer_to)
+                    return {
+                        "ok": False,
+                        "deferred": True,
+                        "scheduled_at": defer_to,
+                        "reason": "storefront_quota_or_cooldown",
+                    }
+                if is_auto_region_upgrade:
+                    defer_to = now + 1800
+                    self._defer_job(job_id, defer_to)
+                    return {"ok": False, "deferred": True, "scheduled_at": defer_to, "reason": "no_primary_account"}
+                msg = f"没有可用的 {strict_sf} 区已登录账号（升级任务不会回退到其他区）"
+                self._mark_failed(job_id, msg)
+                return {"ok": False, "error": msg}
+        else:
+            candidates = self.pool.select_candidates(preferred_storefront=preferred_sf)
+
+        with self.db.write() as conn:
+            cur = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if not cur or cur["status"] not in ("queued", "running"):
+                return {"ok": False, "skipped": True}
+            conn.execute(
+                "UPDATE jobs SET status = 'running', attempts = attempts + 1, started_at = ?, updated_at = ? WHERE id = ?",
+                (now, now, job_id),
+            )
+
         job_started = time.monotonic()
         work_dir = self.cfg.staging_dir / job_id
-        replace_track_id = str(payload.get("replace_track_id") or "").strip()
         self._set_live(job_id, stage="preparing", stage_label="准备任务", percent=5, work_dir=str(work_dir))
         fetched = False
         try:
@@ -666,8 +871,6 @@ class JobQueueWorker:
                     self._mark_succeeded(job_id, "", res)
                     return {"ok": True, **res}
 
-            preferred_sf = str(payload.get("storefront") or "").upper()
-            candidates = self.pool.select_candidates(preferred_storefront=preferred_sf)
             if not candidates:
                 raise RuntimeError("没有可用的已登录 Apple Music 账号（请检查账号登录状态、日配额或冷却状态）")
 
@@ -683,12 +886,17 @@ class JobQueueWorker:
             winning_acc: dict[str, Any] | None = None
             tried_storefronts: list[str] = []
             last_error = "所有可用区服账号均未能下载该曲目"
+            saw_rate_limit = False
+            saw_non_rate_limit = False
 
             for acc in candidates:
                 sf = acc["storefront"]
+                if strict_sf and sf != strict_sf:
+                    continue
                 target_url, alt_song = self._resolve_target_for_storefront(canonical_meta, sf, metadata_lang)
                 if not target_url:
                     tried_storefronts.append(f"{sf}:no_isrc_match")
+                    saw_non_rate_limit = True
                     continue
                 tried_storefronts.append(sf)
                 q_meta = alt_song if (alt_song and alt_song.get("audio_traits")) else canonical_meta
@@ -723,8 +931,10 @@ class JobQueueWorker:
                 except HiroError as exc:
                     last_error = f"[{sf}] {exc.message}"
                     if exc.rate_limited:
+                        saw_rate_limit = True
                         self.pool.record_failure(acc["id"], exc.message, rate_limited=True)
                         continue
+                    saw_non_rate_limit = True
                     if exc.unavailable:
                         # Territory/catalog unavailability: do not penalize the account; fall through to next storefront!
                         continue
@@ -732,6 +942,11 @@ class JobQueueWorker:
                     continue
 
             if dl_result is None or winning_acc is None:
+                if strict_sf and saw_rate_limit and not saw_non_rate_limit:
+                    resume_at = self.pool.next_storefront_available_at(strict_sf) or (now + 300)
+                    defer_to = max(now + QUOTA_RETRY_SECS, resume_at)
+                    self._defer_job(job_id, defer_to, undo_attempt=True)
+                    return {"ok": False, "deferred": True, "scheduled_at": defer_to, "reason": "storefront_cooldown"}
                 raise RuntimeError(f"{last_error}（已尝试区服：{', '.join(tried_storefronts) or '无'}）")
 
             fetched = True
@@ -748,6 +963,13 @@ class JobQueueWorker:
                 started=job_started,
                 tried_storefronts=tried_storefronts,
                 cover=cover_request,
+                strict_storefront=strict_sf,
+                preserve_existing_identity=preserve_identity,
+                require_higher_quality=require_higher_quality,
+                job_source=job_source,
+                expected_file_path=expected_file_path,
+                expected_mtime_ns=expected_mtime_ns,
+                expected_file_size=expected_file_size,
             )
         except Exception as exc:  # noqa: BLE001
             self._mark_failed(job_id, clean_one_line(exc, 500))
@@ -781,64 +1003,306 @@ class JobQueueWorker:
                 timeout_secs=min(self.cfg.job_timeout_secs, 300.0),
             )
 
-            # Reuse cached album cover or Hiro sidecar cover (eliminates duplicate CDN fetches & Pillow runs)
-            self._set_live(job_id, stage="tagging", stage_label="写入中文标签、封面与歌词", percent=84)
-            cover_bytes, cover_mime = self._get_or_fetch_cover(
-                str(canonical_meta.get("cover_url") or ""),
-                dl_result.cover_bytes,
-                source.cover,
-            )
+            old_row: dict[str, Any] | None = None
+            old_file: Path | None = None
+            old_probed: dict[str, Any] | None = None
+            if replace_track_id:
+                with self.db.read() as conn:
+                    raw_old = conn.execute("SELECT * FROM tracks WHERE id = ?", (replace_track_id,)).fetchone()
+                old_row = dict(raw_old) if raw_old else None
+                old_file = resolve_music_file(self.cfg.music_dir, old_row["file_path"]) if old_row else None
 
-            canonical_meta["source_storefront"] = winning_acc["storefront"]
+                # Abort safely if original track was deleted, moved, or concurrently modified during download.
+                if source.preserve_existing_identity or source.job_source == "auto_region_upgrade":
+                    if not old_row or not old_file:
+                        res = {"action": "aborted_missing_target", "replaced_track_id": replace_track_id}
+                        self._mark_succeeded(job_id, winning_acc["id"], res)
+                        return {"ok": True, **res}
+                    if source.expected_file_path and str(old_row["file_path"]) != source.expected_file_path:
+                        res = {"action": "aborted_target_changed", "replaced_track_id": replace_track_id}
+                        self._mark_succeeded(job_id, winning_acc["id"], res)
+                        return {"ok": True, **res}
+                    if (
+                        source.job_source == "auto_region_upgrade"
+                        and source.strict_storefront
+                        and str(old_row["source_storefront"] or "").upper() == source.strict_storefront
+                    ):
+                        res = {
+                            "action": "aborted_already_upgraded",
+                            "replaced_track_id": replace_track_id,
+                            "source_storefront": source.strict_storefront,
+                        }
+                        self._mark_succeeded(job_id, winning_acc["id"], res)
+                        return {"ok": True, **res}
+                    if source.expected_mtime_ns:
+                        disk_mtime = old_file.stat().st_mtime_ns
+                        if int(old_row["mtime_ns"] or 0) != source.expected_mtime_ns or disk_mtime != source.expected_mtime_ns:
+                            res = {"action": "aborted_target_changed", "replaced_track_id": replace_track_id}
+                            self._mark_succeeded(job_id, winning_acc["id"], res)
+                            return {"ok": True, **res}
+
+                if old_file and old_file.is_file():
+                    old_probed = probe_audio_file(old_file, self.cfg.music_dir)
+
+            # Final pre-install quality verification against the actual downloaded audio file.
+            if replace_track_id and source.require_higher_quality and old_probed is not None:
+                from backend.pipeline.region_upgrade import format_audio_spec, is_strictly_higher, spec_from_track
+
+                new_probed = probe_audio_file(processed, processed.parent)
+                old_spec = spec_from_track(old_probed)
+                new_spec = spec_from_track(new_probed)
+                if not is_strictly_higher(new_spec, old_spec):
+                    old_label = format_audio_spec(old_spec, fallback_tier=str(old_probed.get("quality_tier") or ""))
+                    new_label = format_audio_spec(new_spec, fallback_tier=str(new_probed.get("quality_tier") or ""))
+                    if source.job_source == "auto_region_upgrade":
+                        now = int(time.time())
+                        with self.db.write() as conn:
+                            conn.execute(
+                                """
+                                INSERT INTO region_upgrade_checks (
+                                    track_id, target_storefront, status, primary_song_id,
+                                    primary_bit_depth, primary_sample_rate, primary_hi_res, primary_is_lossless,
+                                    file_mtime_ns, file_size, checked_at, next_check_at, attempts, note, updated_at
+                                ) VALUES (?, ?, 'no_upgrade', ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+                                ON CONFLICT(track_id) DO UPDATE SET
+                                    target_storefront = excluded.target_storefront,
+                                    status = 'no_upgrade',
+                                    primary_bit_depth = excluded.primary_bit_depth,
+                                    primary_sample_rate = excluded.primary_sample_rate,
+                                    primary_hi_res = excluded.primary_hi_res,
+                                    primary_is_lossless = excluded.primary_is_lossless,
+                                    file_mtime_ns = excluded.file_mtime_ns,
+                                    file_size = excluded.file_size,
+                                    checked_at = excluded.checked_at,
+                                    next_check_at = 0,
+                                    attempts = 0,
+                                    note = excluded.note,
+                                    updated_at = excluded.updated_at
+                                """,
+                                (
+                                    replace_track_id,
+                                    winning_acc["storefront"],
+                                    str(canonical_meta.get("apple_song_id") or ""),
+                                    new_spec.bit_depth,
+                                    new_spec.sample_rate,
+                                    1 if new_spec.hi_res_lossless else 0,
+                                    1 if new_spec.is_lossless else 0,
+                                    int(old_probed["mtime_ns"]),
+                                    int(old_probed["file_size"]),
+                                    now,
+                                    f"落盘核对未更高（{new_label} ≤ {old_label}）",
+                                    now,
+                                ),
+                            )
+                    res = {
+                        "action": "skipped_not_higher",
+                        "replaced_track_id": replace_track_id,
+                        "old_spec": old_label,
+                        "new_spec": new_label,
+                        "source_storefront": winning_acc["storefront"],
+                        "account_id": winning_acc["id"],
+                    }
+                    self._mark_succeeded(job_id, winning_acc["id"], res)
+                    return {"ok": True, **res}
+
+            # Prepare tags, cover and lyrics. When preserving identity, keep existing library metadata/cover/lyrics.
+            self._set_live(job_id, stage="tagging", stage_label="写入中文标签、封面与歌词", percent=84)
+            tag_meta = dict(canonical_meta)
+            lyrics_to_write = dl_result.lyrics_lrc
+            if source.preserve_existing_identity and old_row and old_probed and old_file:
+                try:
+                    existing_artists = json.loads(old_row.get("artists_json") or "[]")
+                    if not isinstance(existing_artists, list) or not existing_artists:
+                        existing_artists = [old_row["artist"]]
+                except Exception:
+                    existing_artists = [old_row["artist"]]
+                tag_meta = {
+                    "title": old_row["title"],
+                    "artist": old_row["artist"],
+                    "artists": existing_artists,
+                    "album": old_row["album"],
+                    "album_artist": old_row["album_artist"] or old_row["artist"],
+                    "track_no": int(old_row["track_no"] or 0),
+                    "disc_no": int(old_row["disc_no"] or 1),
+                    "release_date": str(old_row["release_date"] or ""),
+                    "genre": str(old_row["genre"] or ""),
+                    "isrc": str(old_row["isrc"] or canonical_meta.get("isrc") or ""),
+                    "apple_song_id": str(canonical_meta.get("apple_song_id") or old_row["apple_song_id"] or ""),
+                    "source_storefront": winning_acc["storefront"],
+                }
+                existing_cover = old_probed.get("cover_bytes") or b""
+                if existing_cover:
+                    cover_bytes = existing_cover
+                    cover_mime = detect_image_mime(existing_cover)
+                else:
+                    cover_bytes, cover_mime = self._get_or_fetch_cover(
+                        str(canonical_meta.get("cover_url") or ""),
+                        dl_result.cover_bytes,
+                        source.cover,
+                    )
+                old_embedded = str(old_probed.get("embedded_lyrics") or "")
+                old_sidecar = ""
+                if not old_embedded.strip() and old_file.with_suffix(".lrc").is_file():
+                    try:
+                        old_sidecar = normalize_lyrics_text(
+                            old_file.with_suffix(".lrc").read_text(encoding="utf-8", errors="replace")
+                        )
+                    except OSError:
+                        old_sidecar = ""
+                if old_embedded.strip():
+                    lyrics_to_write = old_embedded
+                elif old_sidecar.strip():
+                    lyrics_to_write = old_sidecar
+                else:
+                    lyrics_to_write = dl_result.lyrics_lrc
+            else:
+                cover_bytes, cover_mime = self._get_or_fetch_cover(
+                    str(canonical_meta.get("cover_url") or ""),
+                    dl_result.cover_bytes,
+                    source.cover,
+                )
+                tag_meta["source_storefront"] = winning_acc["storefront"]
+
             write_tags_and_cover(
                 processed,
-                meta=canonical_meta,
+                meta=tag_meta,
                 cover_bytes=cover_bytes or None,
                 cover_mime=cover_mime,
-                lyrics_lrc=dl_result.lyrics_lrc,
+                lyrics_lrc=lyrics_to_write,
             )
 
             self._set_live(job_id, stage="installing", stage_label="原子落盘并更新曲库", percent=94)
-            rel_dest = build_target_relpath(
-                artist=clean_one_line(canonical_meta.get("artist"), 200),
-                album_artist=clean_one_line(canonical_meta.get("album_artist") or canonical_meta.get("artist"), 200),
-                album=clean_one_line(canonical_meta.get("album"), 300),
-                title=clean_one_line(canonical_meta.get("title"), 300),
-                ext=processed.suffix,
-            )
-            dest_audio = self.cfg.music_dir / rel_dest
+            if source.preserve_existing_identity and old_file:
+                if processed.suffix.lower() == old_file.suffix.lower():
+                    dest_audio = old_file
+                else:
+                    dest_audio = old_file.with_suffix(processed.suffix.lower())
+                    if dest_audio.exists() and dest_audio.resolve() != old_file.resolve():
+                        raise RuntimeError(f"目标路径已存在其他文件：{dest_audio.name}")
+            else:
+                rel_dest = build_target_relpath(
+                    artist=clean_one_line(tag_meta.get("artist"), 200),
+                    album_artist=clean_one_line(tag_meta.get("album_artist") or tag_meta.get("artist"), 200),
+                    album=clean_one_line(tag_meta.get("album"), 300),
+                    title=clean_one_line(tag_meta.get("title"), 300),
+                    ext=processed.suffix,
+                )
+                dest_audio = self.cfg.music_dir / rel_dest
+
             replaced_old_path = ""
-            if replace_track_id:
-                from backend.pipeline.audit import move_file_to_trash
-
-                with self.db.read() as conn:
-                    old_row = conn.execute("SELECT id, file_path FROM tracks WHERE id = ?", (replace_track_id,)).fetchone()
-                if old_row:
-                    old_file = (self.cfg.music_dir / old_row["file_path"]).resolve()
-                    if old_file.is_file() and old_file != dest_audio.resolve():
-                        move_file_to_trash(old_file, self.cfg.trash_dir, self.cfg.music_dir, tag=f"upg-{replace_track_id[-6:]}")
-                        replaced_old_path = str(old_row["file_path"])
-                    elif old_file.is_file():
-                        # Same path replacement: keep backup copy in trash before atomic overwrite
-                        self.cfg.trash_dir.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(str(old_file), str(self.cfg.trash_dir / f"upg-{replace_track_id[-6:]}-{old_file.name}"))
-                        replaced_old_path = str(old_row["file_path"])
-
-            stale_lrc = dest_audio.with_suffix(".lrc")
-            if stale_lrc.is_file() and dl_result.lyrics_lrc.strip() and not write_lrc:
-                # A leftover sidecar takes precedence over the new embedded lyrics when lyrics are read
-                self.cfg.trash_dir.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(stale_lrc), str(self.cfg.trash_dir / f"upg-{(replace_track_id or job_id)[-6:]}-{stale_lrc.name}"))
+            trash_backup: Path | None = None
+            same_path = bool(old_file and old_file.is_file() and old_file.resolve() == dest_audio.resolve())
+            if replace_track_id and old_row and old_file and old_file.is_file():
+                # Must back up old file to trash BEFORE installing the replacement; failure keeps original intact.
+                trash_backup = self._backup_file_to_trash(old_file, tag=f"upg-{replace_track_id[-6:]}")
+                replaced_old_path = str(old_row["file_path"])
 
             lrc_written = atomic_install_track(
                 processed,
                 dest_audio,
-                lyrics_lrc=dl_result.lyrics_lrc,
+                lyrics_lrc=lyrics_to_write,
                 write_lrc=write_lrc,
             )
-            indexed = self.scanner.index_single_file(dest_audio)
+            try:
+                indexed = self.scanner.index_single_file(dest_audio)
+            except Exception:
+                if same_path and trash_backup and trash_backup.is_file():
+                    try:
+                        atomic_install_track(trash_backup, old_file, write_lrc=False)
+                    except OSError:
+                        pass
+                elif not same_path and dest_audio.is_file():
+                    try:
+                        dest_audio.unlink()
+                    except OSError:
+                        pass
+                raise
+
             if replace_track_id:
                 self.db.replace_track_preserve_userdata(replace_track_id, indexed["id"])
+                if old_file and not same_path and old_file.is_file():
+                    from backend.pipeline.audit import prune_empty_parents
+
+                    old_lrc = old_file.with_suffix(".lrc")
+                    try:
+                        old_file.unlink()
+                    except OSError:
+                        pass
+                    if old_lrc.is_file():
+                        try:
+                            old_lrc.unlink()
+                        except OSError:
+                            pass
+                    prune_empty_parents(old_file.parent, self.cfg.music_dir)
+
+            stale_lrc = dest_audio.with_suffix(".lrc")
+            if stale_lrc.is_file() and lyrics_to_write.strip() and not write_lrc:
+                # A leftover sidecar takes precedence over the new embedded lyrics when lyrics are read
+                self.cfg.trash_dir.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(stale_lrc), str(self.cfg.trash_dir / f"upg-{(replace_track_id or job_id)[-6:]}-{stale_lrc.name}"))
+
+            if replace_track_id and source.job_source == "auto_region_upgrade":
+                now = int(time.time())
+                prev_sf = str((old_row or {}).get("source_storefront") or "")
+                prev_bd = int((old_probed or old_row or {}).get("bit_depth") or 0)
+                prev_sr = int((old_probed or old_row or {}).get("sample_rate") or 0)
+                prev_tier = str((old_probed or old_row or {}).get("quality_tier") or "")
+                with self.db.write() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO region_upgrade_checks (
+                            track_id, target_storefront, status, primary_song_id,
+                            primary_bit_depth, primary_sample_rate, primary_hi_res, primary_is_lossless,
+                            prev_storefront, prev_bit_depth, prev_sample_rate, prev_quality_tier,
+                            upgraded_bit_depth, upgraded_sample_rate,
+                            file_mtime_ns, file_size, checked_at, next_check_at, upgraded_at, attempts, note, updated_at
+                        ) VALUES (?, ?, 'upgraded', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?)
+                        ON CONFLICT(track_id) DO UPDATE SET
+                            target_storefront = excluded.target_storefront,
+                            status = 'upgraded',
+                            primary_song_id = excluded.primary_song_id,
+                            primary_bit_depth = excluded.primary_bit_depth,
+                            primary_sample_rate = excluded.primary_sample_rate,
+                            primary_hi_res = excluded.primary_hi_res,
+                            primary_is_lossless = excluded.primary_is_lossless,
+                            prev_storefront = excluded.prev_storefront,
+                            prev_bit_depth = excluded.prev_bit_depth,
+                            prev_sample_rate = excluded.prev_sample_rate,
+                            prev_quality_tier = excluded.prev_quality_tier,
+                            upgraded_bit_depth = excluded.upgraded_bit_depth,
+                            upgraded_sample_rate = excluded.upgraded_sample_rate,
+                            file_mtime_ns = excluded.file_mtime_ns,
+                            file_size = excluded.file_size,
+                            checked_at = excluded.checked_at,
+                            next_check_at = 0,
+                            upgraded_at = excluded.upgraded_at,
+                            attempts = 0,
+                            note = excluded.note,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            indexed["id"],
+                            winning_acc["storefront"],
+                            str(tag_meta.get("apple_song_id") or ""),
+                            int(indexed["bit_depth"] or 0),
+                            int(indexed["sample_rate"] or 0),
+                            1 if indexed["quality_tier"] == "HIRES" else 0,
+                            1 if indexed["quality_tier"] in ("LOSSLESS", "HIRES") else 0,
+                            prev_sf,
+                            prev_bd,
+                            prev_sr,
+                            prev_tier,
+                            int(indexed["bit_depth"] or 0),
+                            int(indexed["sample_rate"] or 0),
+                            int(indexed["mtime_ns"] or 0),
+                            int(indexed["file_size"] or 0),
+                            now,
+                            now,
+                            f"{prev_sf} → {winning_acc['storefront']}",
+                            now,
+                        ),
+                    )
+
             finished = time.monotonic()
             playable_end = source.playable_at if source.playable_at is not None else finished
             res = {
@@ -884,10 +1348,52 @@ class JobQueueWorker:
     def _mark_failed(self, job_id: str, error: str) -> None:
         now = int(time.time())
         with self.db.write() as conn:
+            row = conn.execute("SELECT payload_json FROM jobs WHERE id = ?", (job_id,)).fetchone()
             conn.execute(
                 "UPDATE jobs SET status = 'failed', error = ?, finished_at = ?, updated_at = ? WHERE id = ?",
                 (error, now, now, job_id),
             )
+            if row:
+                try:
+                    payload = json.loads(row["payload_json"] or "{}")
+                except Exception:
+                    payload = {}
+                rep_id = str(payload.get("replace_track_id") or "").strip()
+                if payload.get("source") == "auto_region_upgrade" and rep_id:
+                    from backend.pipeline.region_upgrade import failure_backoff_secs
+
+                    chk = conn.execute(
+                        "SELECT attempts FROM region_upgrade_checks WHERE track_id = ?",
+                        (rep_id,),
+                    ).fetchone()
+                    attempts = (int(chk["attempts"]) if chk else 0) + 1
+                    wait_secs = failure_backoff_secs(attempts)
+                    short_err = clean_one_line(error, 160)
+                    note = (
+                        f"连续失败 {attempts} 次，暂停 30 天：{short_err}"
+                        if attempts >= 3
+                        else f"升级失败（第 {attempts} 次）：{short_err}"
+                    )
+                    if chk:
+                        conn.execute(
+                            "UPDATE region_upgrade_checks SET status = 'error', attempts = ?, next_check_at = ?, "
+                            "note = ?, updated_at = ? WHERE track_id = ?",
+                            (attempts, now + wait_secs, note, now, rep_id),
+                        )
+                    elif conn.execute("SELECT 1 FROM tracks WHERE id = ?", (rep_id,)).fetchone():
+                        conn.execute(
+                            "INSERT INTO region_upgrade_checks (track_id, target_storefront, status, checked_at, "
+                            "next_check_at, attempts, note, updated_at) VALUES (?, ?, 'error', ?, ?, ?, ?, ?)",
+                            (
+                                rep_id,
+                                normalize_storefront(payload.get("strict_storefront") or payload.get("storefront") or ""),
+                                now,
+                                now + wait_secs,
+                                attempts,
+                                note,
+                                now,
+                            ),
+                        )
 
     # ---- background loop -------------------------------------------------
 
@@ -907,6 +1413,8 @@ class JobQueueWorker:
             self._thread.join(timeout=5)
         if self._auto_sync_thread:
             self._auto_sync_thread.join(timeout=5)
+        if self._region_upgrade_thread:
+            self._region_upgrade_thread.join(timeout=5)
         if self._executor:
             self._executor.shutdown(wait=False, cancel_futures=True)
 
@@ -953,10 +1461,27 @@ class JobQueueWorker:
         self._auto_sync_thread.start()
         return True
 
+    def maybe_start_region_upgrade(self, settings: dict[str, Any]) -> bool:
+        """Start the periodic cross-region quality check when due (~30 min), on its own thread."""
+        if not self.region_upgrade or not settings.get("auto_region_upgrade", True):
+            return False
+        if self._region_upgrade_thread and self._region_upgrade_thread.is_alive():
+            return False
+        now = int(time.time())
+        if 0 <= now - int(settings.get("last_region_upgrade_at") or 0) < REGION_UPGRADE_INTERVAL_SECS:
+            return False
+        self.db.set_setting("last_region_upgrade_at", now)
+        self._region_upgrade_thread = threading.Thread(
+            target=self.region_upgrade, args=(self._stop,), name="auretone-region-upgrade", daemon=True
+        )
+        self._region_upgrade_thread.start()
+        return True
+
     def _loop(self) -> None:
         while not self._stop.is_set():
             settings = self.current_settings()
             self.maybe_start_auto_sync(settings)
+            self.maybe_start_region_upgrade(settings)
             max_conc = max(1, min(4, int(settings.get("concurrency") or 2)))
             with self._active_lock:
                 slots = max(0, max_conc - len(self._active_jobs))

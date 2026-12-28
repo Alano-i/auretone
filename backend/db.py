@@ -236,6 +236,35 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status_sched ON jobs(status, scheduled_at, priority, created_at);
+
+CREATE TABLE IF NOT EXISTS region_upgrade_checks (
+    track_id TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+    target_storefront TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN (
+        'pending', 'ready', 'queued', 'upgraded', 'no_upgrade', 'not_in_primary', 'error', 'cancelled'
+    )),
+    primary_song_id TEXT NOT NULL DEFAULT '',
+    primary_view_url TEXT NOT NULL DEFAULT '',
+    primary_bit_depth INTEGER NOT NULL DEFAULT 0,
+    primary_sample_rate INTEGER NOT NULL DEFAULT 0,
+    primary_hi_res INTEGER NOT NULL DEFAULT 0,
+    primary_is_lossless INTEGER NOT NULL DEFAULT 0,
+    prev_storefront TEXT NOT NULL DEFAULT '',
+    prev_bit_depth INTEGER NOT NULL DEFAULT 0,
+    prev_sample_rate INTEGER NOT NULL DEFAULT 0,
+    prev_quality_tier TEXT NOT NULL DEFAULT '',
+    upgraded_bit_depth INTEGER NOT NULL DEFAULT 0,
+    upgraded_sample_rate INTEGER NOT NULL DEFAULT 0,
+    file_mtime_ns INTEGER NOT NULL DEFAULT 0,
+    file_size INTEGER NOT NULL DEFAULT 0,
+    checked_at INTEGER NOT NULL DEFAULT 0,
+    next_check_at INTEGER NOT NULL DEFAULT 0,
+    upgraded_at INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_region_upgrade_status_next ON region_upgrade_checks(status, next_check_at);
 """
 
 
@@ -436,7 +465,7 @@ class Database:
         with self.write() as conn:
             if not conn.execute("SELECT 1 FROM tracks WHERE id = ?", (new_track_id,)).fetchone():
                 return  # nothing to take over the user data; a scan prunes the old row if its file is gone
-            for table in ("user_favorites", "user_play_history", "user_playlist_items"):
+            for table in ("user_favorites", "user_play_history", "user_playlist_items", "region_upgrade_checks"):
                 conn.execute(f"UPDATE OR IGNORE {table} SET track_id = ? WHERE track_id = ?", (new_track_id, old_track_id))
             conn.execute("DELETE FROM tracks WHERE id = ?", (old_track_id,))
 
