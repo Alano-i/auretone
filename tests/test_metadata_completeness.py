@@ -599,6 +599,8 @@ def test_audit_hardening_png_mime_userdata_preservation_stale_lrc_and_ssrf_guard
                 }
             ]
         )
+        queued = next(j for j in rt.queue.list_jobs() if j["id"] == enq["job_ids"][0])
+        assert queued["payload"]["reason"] == "lyrics"  # the job list must not call this a quality upgrade
         res = rt.queue.process_job(enq["job_ids"][0])
         assert res["ok"] is True, res
         assert not same_path_song.with_suffix(".lrc").exists()

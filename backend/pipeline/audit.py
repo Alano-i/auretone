@@ -559,6 +559,9 @@ class LibraryAuditService:
             # original or lyrics refresh), while strictly rejecting actual quality downgrades before install.
             payload["reject_lower_quality"] = True
             payload["require_higher_quality"] = bool(raw.get("require_higher_quality", False))
+            reason = clean_one_line(raw.get("reason"), 32)
+            if reason:
+                payload["reason"] = reason  # lets the job list tell a lyrics refresh from a quality upgrade
             prepared.append(payload)
         return self.queue.enqueue_batch(prepared, user_id=user_id, priority=80)
 
