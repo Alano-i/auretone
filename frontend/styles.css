@@ -649,7 +649,7 @@ input:focus, select:focus {
 }
 .preview-cover img { width: 100%; height: 100%; object-fit: cover; }
 .preview-summary { font-size: 13px; font-weight: 620; font-variant-numeric: tabular-nums; }
-.preview-rows { max-height: 560px; overflow-y: auto; padding: 6px; }
+.preview-rows { max-height: 560px; overflow-y: auto; padding: 6px; scrollbar-width: thin; scrollbar-color: var(--text-muted) transparent; }
 
 .discover-skeleton { cursor: default; }
 .discover-skeleton span { border-radius: var(--radius-sm); background: var(--bg-subtle); animation: skeletonPulse 1.3s ease-in-out infinite; }

@@ -194,6 +194,8 @@ def merge_playlists(groups: list[list[dict[str, Any]]], limit: int) -> list[dict
 
 
 def normalize_amp_song(song: dict[str, Any], storefront: str, lang: str) -> dict[str, Any] | None:
+    if song.get("type") == "music-videos":  # playlists and albums may contain videos, which are not audio tracks
+        return None
     attrs = song.get("attributes") if isinstance(song.get("attributes"), dict) else {}
     song_id = str(song.get("id") or attrs.get("id") or "").strip()
     if not song_id.isdigit() or not attrs:

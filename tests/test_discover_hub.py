@@ -97,7 +97,7 @@ class FakeApple:
         if path.endswith("/playlists/pl.chart1"):
             return {"data": [_playlist("pl.chart1", "A-List")]}
         if path.endswith("/playlists/pl.chart1/tracks"):
-            return {"data": CHART_SONGS}
+            return {"data": [*CHART_SONGS, {**_song("7001", "晴天 MV"), "type": "music-videos"}]}
         return {}
 
     def count(self, suffix: str) -> int:
@@ -335,7 +335,7 @@ def test_search_reports_apple_errors_cleanly(admin: TestClient, apple: FakeApple
     assert "过于频繁" in r.json()["error"]["message"]
 
 
-def test_parse_playlist_url_marks_library_songs(admin: TestClient) -> None:
+def test_parse_playlist_url_marks_library_songs_and_skips_videos(admin: TestClient) -> None:
     r = admin.post("/api/apple/parse-url", json={"url": "https://music.apple.com/tw/playlist/x/pl.chart1"})
     assert r.status_code == 200, r.text
     assert {s["title"]: s["in_library"] for s in r.json()["items"]} == EXPECTED_OWNED
