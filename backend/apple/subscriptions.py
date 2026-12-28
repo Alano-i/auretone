@@ -11,16 +11,18 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from backend.apple.account_pool import AccountPool
-from backend.apple.amp_client import AmpCatalogClient, parse_apple_music_url
+from backend.apple.amp_client import AmpCatalogClient, AmpHttpError, parse_apple_music_url
 from backend.apple.storefronts import STOREFRONT_COUNTRY_CODES, normalize_storefront
 from backend.db import Database
 from backend.pipeline.filters import (
     DEFAULT_FILTER_RULES,
     FILTER_CATEGORIES,
+    artist_matches,
     classify_filter_categories,
     clean_one_line,
     normalize_title,
     ordered_filter_categories,
+    track_version_flags,
 )
 from backend.workers.queue import JobQueueWorker
 
@@ -31,6 +33,30 @@ CURRENT_CATALOG_VERSION = 1
 MAX_OVERRIDE_BATCH = 200
 VALID_STOREFRONTS = frozenset(STOREFRONT_COUNTRY_CODES.values())
 VALID_ITEM_STATES = frozenset({"pending", "queued", "imported", "skipped", "unavailable"})
+STOREFRONT_CN_LABELS: dict[str, str] = {
+    "US": "美区",
+    "CN": "国区",
+    "TW": "台区",
+    "HK": "港区",
+    "JP": "日区",
+    "GB": "英区",
+    "KR": "韩区",
+    "SG": "新加坡区",
+    "CA": "加区",
+    "AU": "澳区",
+}
+
+
+def _storefront_cn_label(storefront: str) -> str:
+    sf = normalize_storefront(storefront) or str(storefront or "").upper()
+    return STOREFRONT_CN_LABELS.get(sf, f"{sf}区" if sf else "未知区")
+
+
+def _storefront_from_ref_id(ref_id: object) -> str:
+    parts = str(ref_id or "").strip().split(":")
+    if len(parts) == 3 and parts[0].lower() == "am":
+        return normalize_storefront(parts[1])
+    return ""
 
 
 class SubscriptionError(Exception):
@@ -135,8 +161,56 @@ def _dedup_key(row: Any) -> tuple[str, ...]:
     return ("ta", normalize_title(row["title"]), normalize_title(row["album"]))
 
 
-def _dedup_rank(entry: dict[str, Any]) -> tuple[int, int, int, int, str, str]:
-    """Lower tuple wins recording deduplication: regular studio album > single > compilation > non-studio."""
+def _recording_keys(
+    *,
+    apple_song_id: object,
+    isrc: object,
+    title: object,
+    album: object,
+    artist: object,
+    sub_artist_name: str,
+) -> list[tuple[Any, ...]]:
+    """Same-recording keys shared across storefronts: Apple song ID, ISRC, or (title_norm, track_version_flags) for this artist."""
+    keys: list[tuple[Any, ...]] = []
+    sid = clean_one_line(apple_song_id, 32)
+    if sid:
+        keys.append(("id", sid))
+    code = clean_one_line(isrc, 32).upper()
+    if code:
+        keys.append(("isrc", code))
+    tnorm = normalize_title(title)
+    art_str = str(artist or "")
+    if tnorm and art_str.strip() and artist_matches(sub_artist_name, art_str):
+        flags = track_version_flags(str(title or ""), str(album or ""))
+        keys.append(("tv", tnorm, flags))
+    return keys
+
+
+class _RecordingCoverageIndex:
+    """Tracks filter_categories sets of recorded tracks in a subscription for subset-based cross-region coverage."""
+
+    def __init__(self) -> None:
+        self._by_key: dict[tuple[Any, ...], list[set[str]]] = {}
+
+    def add(self, keys: list[tuple[Any, ...]], cats: set[str]) -> None:
+        cat_copy = set(cats)
+        for k in keys:
+            self._by_key.setdefault(k, []).append(cat_copy)
+
+    def is_covered(self, keys: list[tuple[Any, ...]], cand_cats: set[str]) -> bool:
+        """Return True iff an existing same-recording item has filter_categories <= cand_cats."""
+        for k in keys:
+            for existing_cats in self._by_key.get(k, ()):
+                if existing_cats <= cand_cats:
+                    return True
+        return False
+
+
+def _dedup_rank(
+    entry: dict[str, Any],
+    storefront_order: list[str] | None = None,
+) -> tuple[int, int, int, int, int, str, str]:
+    """Lower tuple wins recording deduplication: primary region > supplement, then studio > single > compilation > non-studio, then earlier release."""
     row = entry["row"]
     cat_set = set(entry["cats"])
     is_comp = bool(row["is_compilation"])
@@ -154,8 +228,15 @@ def _dedup_rank(entry: dict[str, Any]) -> tuple[int, int, int, int, str, str]:
     else:
         kind_tier = 0
     non_studio_penalty = 1 if kind_tier == 2 else 0
+    region_tier = 0
+    if storefront_order:
+        sf = _storefront_from_ref_id(entry["ref_id"])
+        try:
+            region_tier = storefront_order.index(sf)
+        except ValueError:
+            region_tier = len(storefront_order)
     rel = str(row["release_date"] or "")
-    return (non_studio_penalty, album_tier, kind_tier, 0 if rel else 1, rel, entry["ref_id"])
+    return (region_tier, non_studio_penalty, album_tier, kind_tier, 0 if rel else 1, rel, entry["ref_id"])
 
 
 class SubscriptionService:
@@ -174,9 +255,14 @@ class SubscriptionService:
     def _effective_lang(self) -> str:
         return str(self.queue.current_settings().get("metadata_lang") or "zh-Hans-CN")
 
-    def _effective_storefront(self, preferred: str = "") -> str:
+    def _target_storefronts(self, preferred: str = "") -> list[str]:
         sf = normalize_storefront(preferred)
-        return sf or self.pool.default_storefront()
+        if sf:
+            return [sf]
+        return self.pool.subscription_storefronts()
+
+    def _effective_storefront(self, preferred: str = "") -> str:
+        return self._target_storefronts(preferred)[0]
 
     def _prune_and_reconcile(self, artist_id: str | None = None) -> int:
         """Bidirectionally re-evaluate all subscription item states, filter categories, and recording dedup.
@@ -184,7 +270,8 @@ class SubscriptionService:
         - Local library matches stay `imported` (never flipped back to `skipped` by rule toggles).
         - Already `queued` items stay `queued` regardless of rule toggles (unless now in local library).
         - `pending` <-> `skipped` transitions work both ways when rules or manual overrides change.
-        - Recording deduplication runs only among eligible items, preferring studio album > single > compilation.
+        - Recording deduplication runs only among eligible items, preferring studio album > single > compilation,
+          then primary storefront > supplement storefront, then earlier release date.
         """
         with self.db.read() as conn:
             if artist_id:
@@ -197,8 +284,12 @@ class SubscriptionService:
         if not item_rows:
             return 0
 
-        sub_map: dict[str, tuple[str, dict[str, bool]]] = {
-            str(r["artist_id"]): (str(r["name"] or ""), _resolve_filter_rules_from_row(r))
+        sub_map: dict[str, tuple[str, dict[str, bool], str]] = {
+            str(r["artist_id"]): (
+                str(r["name"] or ""),
+                _resolve_filter_rules_from_row(r),
+                normalize_storefront(r["preferred_storefront"]),
+            )
             for r in sub_rows
         }
         items_by_artist: dict[str, list[Any]] = {}
@@ -209,9 +300,10 @@ class SubscriptionService:
         updates: list[tuple[str, str, int, str, str, str]] = []
 
         for aid, rows in items_by_artist.items():
-            sub_name, rules = sub_map.get(aid, ("", dict(DEFAULT_FILTER_RULES)))
-            groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+            sub_name, rules, sub_pref = sub_map.get(aid, ("", dict(DEFAULT_FILTER_RULES), ""))
+            sf_order = self._target_storefronts(sub_pref)
 
+            entry_list: list[dict[str, Any]] = []
             for r in rows:
                 cats = ordered_filter_categories(
                     classify_filter_categories(
@@ -239,18 +331,73 @@ class SubscriptionService:
                         "album": r["album"],
                     }
                 )
-                entry = {
-                    "row": r,
-                    "ref_id": str(r["ref_id"]),
-                    "cats": cats,
-                    "cats_json": json.dumps(cats, ensure_ascii=False),
-                    "eligible": eligible,
-                    "in_lib": exists,
-                    "is_queued": state == "queued",
-                    "is_imported": state == "imported",
-                    "is_unavail": state == "unavailable",
-                }
-                groups.setdefault(_dedup_key(r), []).append(entry)
+                ref_id = str(r["ref_id"])
+                entry_list.append(
+                    {
+                        "row": r,
+                        "ref_id": ref_id,
+                        "storefront": _storefront_from_ref_id(ref_id),
+                        "cats": cats,
+                        "cats_json": json.dumps(cats, ensure_ascii=False),
+                        "eligible": eligible,
+                        "in_lib": exists,
+                        "is_queued": state == "queued",
+                        "is_imported": state == "imported",
+                        "is_unavail": state == "unavailable",
+                    }
+                )
+
+            # Group same recordings via union-find:
+            # - Always unify by _dedup_key (ISRC or title+album) and Apple song ID.
+            # - Across different storefronts, also unify by (normalized title, track_version_flags) for this artist.
+            parent = list(range(len(entry_list)))
+
+            def _find(x: int) -> int:
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]
+                    x = parent[x]
+                return x
+
+            def _union(a: int, b: int) -> None:
+                ra, rb = _find(a), _find(b)
+                if ra != rb:
+                    parent[rb] = ra
+
+            by_base_key: dict[tuple[Any, ...], int] = {}
+            by_song_id: dict[str, int] = {}
+            by_tv_key: dict[tuple[Any, ...], list[int]] = {}
+            for idx, entry in enumerate(entry_list):
+                r = entry["row"]
+                bk = _dedup_key(r)
+                if bk in by_base_key:
+                    _union(by_base_key[bk], idx)
+                else:
+                    by_base_key[bk] = idx
+                sid = clean_one_line(r["apple_song_id"], 32)
+                if sid:
+                    if sid in by_song_id:
+                        _union(by_song_id[sid], idx)
+                    else:
+                        by_song_id[sid] = idx
+                tnorm = normalize_title(r["title"])
+                art_str = str(r["artist"] or "")
+                if tnorm and art_str.strip() and artist_matches(sub_name, art_str):
+                    tvk = (tnorm, track_version_flags(str(r["title"] or ""), str(r["album"] or "")))
+                    by_tv_key.setdefault(tvk, []).append(idx)
+
+            for idxs in by_tv_key.values():
+                if len(idxs) > 1:
+                    sfs = {entry_list[i]["storefront"] for i in idxs if entry_list[i]["storefront"]}
+                    if len(sfs) > 1:
+                        first = idxs[0]
+                        for other in idxs[1:]:
+                            _union(first, other)
+
+            groups: dict[int, list[dict[str, Any]]] = {}
+            for idx, entry in enumerate(entry_list):
+                groups.setdefault(_find(idx), []).append(entry)
+
+            rank_key = lambda e: _dedup_rank(e, sf_order)
 
             for entries in groups.values():
                 in_lib_entries = [e for e in entries if e["in_lib"]]
@@ -260,9 +407,11 @@ class SubscriptionService:
                 resolved: dict[str, tuple[str, int, str]] = {}
 
                 if in_lib_entries:
-                    preferred_lib = [e for e in in_lib_entries if e["eligible"] or e["is_queued"]]
-                    pool_lib = preferred_lib or in_lib_entries
-                    winner = min(pool_lib, key=lambda e: (0 if e["is_imported"] else 1, _dedup_rank(e)))
+                    def _lib_winner_key(e: dict[str, Any]) -> tuple[Any, ...]:
+                        rank = rank_key(e)
+                        return (0 if e["is_imported"] else 1, rank[0], 0 if (e["eligible"] or e["is_queued"]) else 1, rank[1:])
+
+                    winner = min(in_lib_entries, key=_lib_winner_key)
                     resolved[winner["ref_id"]] = ("imported", 0, "")
                     for e in entries:
                         if e["ref_id"] == winner["ref_id"]:
@@ -274,7 +423,7 @@ class SubscriptionService:
                         else:
                             resolved[e["ref_id"]] = ("skipped", 0, "")
                 elif queued_entries:
-                    q_winner = min(queued_entries, key=_dedup_rank)
+                    q_winner = min(queued_entries, key=rank_key)
                     for e in queued_entries:
                         resolved[e["ref_id"]] = ("queued", 0, "")
                     for e in entries:
@@ -285,7 +434,7 @@ class SubscriptionService:
                         else:
                             resolved[e["ref_id"]] = ("skipped", 0, "")
                 elif eligible_entries:
-                    winner = min(eligible_entries, key=_dedup_rank)
+                    winner = min(eligible_entries, key=rank_key)
                     w_state = "unavailable" if winner["is_unavail"] else "pending"
                     resolved[winner["ref_id"]] = (w_state, 0, "")
                     for e in entries:
@@ -327,17 +476,24 @@ class SubscriptionService:
 
     def _format_subscription(self, conn: Any, sub: Any) -> dict[str, Any]:
         aid = str(sub["artist_id"])
+        sub_pref = normalize_storefront(sub["preferred_storefront"])
+        target_sfs = self._target_storefronts(sub_pref)
         rules = _resolve_filter_rules_from_row(sub)
         rows = conn.execute(
-            "SELECT state, filter_categories_json, manual_override, is_duplicate FROM subscription_items WHERE artist_id = ?",
+            "SELECT ref_id, state, filter_categories_json, manual_override, is_duplicate FROM subscription_items WHERE artist_id = ?",
             (aid,),
         ).fetchall()
+
+        present_sfs = {_storefront_from_ref_id(r["ref_id"]) for r in rows} - {""}
+        effective_primary_sf = sub_pref or next((sf for sf in target_sfs if sf in present_sfs), target_sfs[0])
 
         state_counts: dict[str, int] = {}
         filtered_counts: dict[str, int] = {k: 0 for k in FILTER_CATEGORIES}
         filtered_counts["manual_skip"] = 0
         filtered_counts["duplicate"] = 0
         category_counts: dict[str, int] = {k: 0 for k in FILTER_CATEGORIES}
+        supplement_total = 0
+        supplement_counts: dict[str, int] = {}
 
         for r in rows:
             st = str(r["state"] or "pending")
@@ -354,15 +510,24 @@ class SubscriptionService:
                     blocking = [c for c in cats if not rules.get(c, False)]
                     for c in blocking:
                         filtered_counts[c] += 1
+            elif not sub_pref:
+                item_sf = _storefront_from_ref_id(r["ref_id"])
+                if item_sf and item_sf != effective_primary_sf:
+                    supplement_total += 1
+                    supplement_counts[item_sf] = supplement_counts.get(item_sf, 0) + 1
 
         skipped = int(state_counts.get("skipped", 0))
         total = sum(int(v) for k, v in state_counts.items() if k != "skipped")
         catalog_version = int(sub["catalog_version"] or 0) if "catalog_version" in sub.keys() else 0
+        sync_warning = str(sub["sync_warning"] or "") if "sync_warning" in sub.keys() else ""
 
         return {
             "artist_id": aid,
             "name": sub["name"],
             "preferred_storefront": sub["preferred_storefront"],
+            "storefronts": target_sfs,
+            "supplement_total": supplement_total,
+            "supplement_counts": supplement_counts,
             "include_singles": bool(rules["single"]),
             "skip_soundtracks": not bool(rules["ost"]),
             "artist_match_only": not bool(rules["other_artist"]),
@@ -372,6 +537,7 @@ class SubscriptionService:
             "enabled": bool(sub["enabled"]),
             "last_sync_at": int(sub["last_sync_at"] or 0),
             "last_error": sub["last_error"] or "",
+            "sync_warning": sync_warning,
             "catalog_version": catalog_version,
             "needs_backfill": catalog_version < CURRENT_CATALOG_VERSION,
             "total": total,
@@ -424,8 +590,22 @@ class SubscriptionService:
         lang = self._effective_lang()
         clean_name = clean_one_line(name, 200)
         if not clean_name:
-            det = self.amp.artist_detail(aid, self._effective_storefront(sf), lang)
-            clean_name = (det or {}).get("name") or aid
+            target_sfs = self._target_storefronts(sf)
+            for idx, region_sf in enumerate(target_sfs):
+                try:
+                    det = self.amp.artist_detail(aid, region_sf, lang)
+                except AmpHttpError as exc:
+                    if exc.status == 404 or idx > 0:
+                        continue
+                    raise
+                except Exception:
+                    if idx > 0:
+                        continue
+                    raise
+                if det and det.get("name"):
+                    clean_name = clean_one_line(det["name"], 200)
+                    break
+            clean_name = clean_name or aid
         now = int(time.time())
         with self.db.write() as conn:
             conn.execute(
@@ -471,7 +651,12 @@ class SubscriptionService:
         *,
         already_synced: set[str] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, list[dict[str, Any]]], int]:
-        albums = self.amp.artist_albums(artist_id, storefront, lang, limit=200)
+        try:
+            albums = self.amp.artist_albums(artist_id, storefront, lang, limit=200)
+        except AmpHttpError as exc:
+            if exc.status == 404:
+                return [], [], {}, 0
+            raise
         all_albums: list[dict[str, Any]] = []
         seen_aids: set[str] = set()
         for alb in albums:
@@ -499,6 +684,418 @@ class SubscriptionService:
                         failed_count += 1
                         logger.warning("Failed to fetch tracks for album %s (%s): %s", cid, storefront, exc)
         return all_albums, to_fetch, fetched, failed_count
+
+    def _fetch_multi_region_catalog(
+        self,
+        artist_id: str,
+        target_storefronts: list[str],
+        lang: str,
+        *,
+        synced_by_region: dict[str, set[str]] | None = None,
+        existing_storefronts: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """Fetch catalog serially across regions (max 6 concurrent album track requests inside each region).
+
+        - If the primary storefront (index 0) fails with a network/HTTP error, raise immediately.
+        - If a primary storefront returns 404/empty while this subscription already has items from it, treat as a
+          transient failure and raise SubscriptionError instead of promoting a supplement region.
+        - Only when no items exist from the primary storefront may the first non-empty later region act as primary.
+        - If the effective primary has any failed album fetches (failed_count > 0), defer supplement regions to the
+          next sync so missing primary tracks are never shadowed by supplement copies.
+        - If a supplement region fails (network error or album track errors), record a clear warning and continue
+          so the primary result still commits and existing supplement items are never cleared.
+        - A supplement region returning 404/empty is normal and produces no warning.
+        """
+        synced_map = synced_by_region or {}
+        existing_sfs = {normalize_storefront(sf) for sf in (existing_storefronts or set())} - {""}
+        effective_primary: str | None = None
+        primary_data: dict[str, Any] | None = None
+        supplements: list[dict[str, Any]] = []
+        failed_supplements: set[str] = set()
+        warnings: list[str] = []
+
+        for idx, sf in enumerate(target_storefronts):
+            already = synced_map.get(sf, set())
+            try:
+                all_albums, to_fetch, fetched, failed_count = self._fetch_catalog_for_artist(
+                    artist_id, sf, lang, already_synced=already
+                )
+            except Exception as exc:
+                if idx == 0:
+                    raise
+                failed_supplements.add(sf)
+                label = _storefront_cn_label(sf)
+                msg = (
+                    f"{label}目录读取失败，本次只同步了主区"
+                    if len(target_storefronts) == 2
+                    else f"{label}目录读取失败，下次同步将自动重试"
+                )
+                warnings.append(msg)
+                logger.warning("Supplement storefront %s failed for artist %s: %s", sf, artist_id, exc)
+                continue
+
+            if not all_albums:
+                if effective_primary is None and sf in existing_sfs:
+                    raise SubscriptionError(
+                        "primary_catalog_empty",
+                        f"主区（{_storefront_cn_label(sf)}）未返回该歌手的专辑，但当前订阅已有主区曲目，已保留原有列表",
+                        502,
+                    )
+                continue
+
+            if effective_primary is None:
+                effective_primary = sf
+                primary_data = {
+                    "storefront": sf,
+                    "all_albums": all_albums,
+                    "to_fetch": to_fetch,
+                    "fetched": fetched,
+                    "failed_count": failed_count,
+                }
+                if failed_count > 0 and idx < len(target_storefronts) - 1:
+                    warnings.append(f"主区有 {failed_count} 张专辑没读到，补充区留到下次")
+                    logger.warning(
+                        "Primary storefront %s had %d failed album(s) for artist %s; deferring supplements",
+                        sf,
+                        failed_count,
+                        artist_id,
+                    )
+                    break
+            else:
+                if failed_count > 0:
+                    failed_supplements.add(sf)
+                    label = _storefront_cn_label(sf)
+                    if to_fetch and not fetched:
+                        msg = (
+                            f"{label}目录读取失败，本次只同步了主区"
+                            if len(target_storefronts) == 2
+                            else f"{label}目录读取失败，下次同步将自动重试"
+                        )
+                    else:
+                        msg = f"{label}目录部分专辑读取失败（{failed_count} 张），下次同步将自动重试"
+                    warnings.append(msg)
+                    logger.warning(
+                        "Supplement storefront %s had %d failed album(s) for artist %s",
+                        sf,
+                        failed_count,
+                        artist_id,
+                    )
+                supplements.append(
+                    {
+                        "storefront": sf,
+                        "all_albums": all_albums,
+                        "to_fetch": to_fetch,
+                        "fetched": fetched,
+                        "failed_count": failed_count,
+                    }
+                )
+
+        if effective_primary is None or primary_data is None:
+            effective_primary = target_storefronts[0]
+            primary_data = {
+                "storefront": effective_primary,
+                "all_albums": [],
+                "to_fetch": [],
+                "fetched": {},
+                "failed_count": 0,
+            }
+
+        return {
+            "effective_primary": effective_primary,
+            "primary": primary_data,
+            "supplements": supplements,
+            "failed_supplements": failed_supplements,
+            "warnings": warnings,
+            "sync_warning": "；".join(warnings),
+        }
+
+    def _write_fetched_regions(
+        self,
+        conn: Any,
+        *,
+        aid: str,
+        sub_name: str,
+        bundle: dict[str, Any],
+        now: int,
+        update_existing: bool,
+        cleanup_covered_supplements: bool,
+        override_fn: Any,
+    ) -> int:
+        """Write fetched primary and supplement regions inside an active DB write transaction."""
+        effective_primary: str = bundle["effective_primary"]
+        primary: dict[str, Any] = bundle["primary"]
+        supplements: list[dict[str, Any]] = bundle["supplements"]
+        failed_supplements: set[str] = bundle["failed_supplements"]
+
+        existing_refs = {
+            str(r[0])
+            for r in conn.execute("SELECT ref_id FROM subscription_items WHERE artist_id = ?", (aid,)).fetchall()
+        }
+        added = 0
+
+        def _upsert_track(alb: dict[str, Any], cid: str, tr: dict[str, Any], cats: list[str], is_single: int, is_comp: int) -> bool:
+            nonlocal added
+            title = clean_one_line(tr.get("title"), 300)
+            artist = clean_one_line(tr.get("artist"), 200)
+            album_name = clean_one_line(tr.get("album") or alb.get("name"), 300)
+            ref_id = str(tr.get("ref_id") or "").strip()
+            if not title or not ref_id:
+                return False
+            isrc = clean_one_line(tr.get("isrc"), 32).upper()
+            genre = clean_one_line(tr.get("genre"), 80)
+            release_date = str(tr.get("release_date") or alb.get("release_date") or "")
+            cover_url = str(tr.get("cover_url") or alb.get("cover_url") or "")
+            view_url = str(tr.get("view_url") or "")
+
+            if ref_id in existing_refs:
+                if update_existing:
+                    # Backfill album metadata without touching state (imported/queued) or manual_override.
+                    conn.execute(
+                        """
+                        UPDATE subscription_items
+                        SET is_single = ?, is_compilation = ?, album_id = ?, album = ?,
+                            isrc = COALESCE(NULLIF(isrc, ''), ?),
+                            genre = COALESCE(NULLIF(genre, ''), ?),
+                            release_date = COALESCE(NULLIF(release_date, ''), ?),
+                            cover_url = COALESCE(NULLIF(cover_url, ''), ?),
+                            view_url = COALESCE(NULLIF(view_url, ''), ?),
+                            filter_categories_json = ?,
+                            updated_at = ?
+                        WHERE artist_id = ? AND ref_id = ?
+                        """,
+                        (
+                            is_single,
+                            is_comp,
+                            cid,
+                            album_name,
+                            isrc,
+                            genre,
+                            release_date,
+                            cover_url,
+                            view_url,
+                            json.dumps(cats, ensure_ascii=False),
+                            now,
+                            aid,
+                            ref_id,
+                        ),
+                    )
+                return False
+
+            existing_refs.add(ref_id)
+            init_ov = override_fn(cid, isrc, title, album_name, artist)
+            conn.execute(
+                """
+                INSERT INTO subscription_items (
+                    ref_id, artist_id, apple_song_id, isrc, title, artist, album, album_id,
+                    genre, release_date, is_single, is_compilation, filter_categories_json,
+                    manual_override, is_duplicate, duplicate_of, duration_ms, track_no, disc_no,
+                    audio_traits_json, cover_url, view_url, state, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (
+                    ref_id,
+                    aid,
+                    str(tr.get("apple_song_id") or ""),
+                    isrc,
+                    title,
+                    artist,
+                    album_name,
+                    cid,
+                    genre,
+                    release_date,
+                    is_single,
+                    is_comp,
+                    json.dumps(cats, ensure_ascii=False),
+                    init_ov,
+                    int(tr.get("duration_ms") or 0),
+                    int(tr.get("track_no") or 0),
+                    int(tr.get("disc_no") or 1),
+                    json.dumps(tr.get("audio_traits") or [], ensure_ascii=False),
+                    cover_url,
+                    view_url,
+                    now,
+                    now,
+                ),
+            )
+            added += 1
+            return True
+
+        # 1) Primary region: insert/update all fetched albums and tracks as-is.
+        for alb in primary["to_fetch"]:
+            cid = str(alb["album_id"])
+            if cid not in primary["fetched"]:
+                continue
+            is_single = 1 if alb.get("is_single") else 0
+            is_comp = 1 if alb.get("is_compilation") else 0
+            for tr in primary["fetched"][cid]:
+                title = clean_one_line(tr.get("title"), 300)
+                artist = clean_one_line(tr.get("artist"), 200)
+                album_name = clean_one_line(tr.get("album") or alb.get("name"), 300)
+                if not title or not str(tr.get("ref_id") or "").strip():
+                    continue
+                cats = ordered_filter_categories(
+                    classify_filter_categories(
+                        title=title,
+                        album=album_name,
+                        artist=artist,
+                        sub_artist_name=sub_name,
+                        is_single=bool(is_single),
+                        is_compilation=bool(is_comp),
+                    )
+                )
+                _upsert_track(alb, cid, tr, cats, is_single, is_comp)
+            conn.execute(
+                "INSERT OR REPLACE INTO synced_region_albums (artist_id, storefront, album_id, synced_at, synced_version) VALUES (?, ?, ?, ?, ?)",
+                (aid, effective_primary, cid, now, CURRENT_CATALOG_VERSION),
+            )
+            # Keep legacy synced_albums updated for the primary storefront so v0.7.3 rollback works seamlessly.
+            conn.execute(
+                "INSERT OR REPLACE INTO synced_albums (artist_id, album_id, synced_at, synced_version) VALUES (?, ?, ?, ?)",
+                (aid, cid, now, CURRENT_CATALOG_VERSION),
+            )
+
+        # 2) Clean up obsolete supplement / drifted items once the primary storefront has been read completely.
+        if cleanup_covered_supplements and primary["failed_count"] == 0 and primary["all_albums"]:
+            cur_rows = conn.execute(
+                "SELECT ref_id, apple_song_id, isrc, title, artist, album, is_single, is_compilation, manual_override, state "
+                "FROM subscription_items WHERE artist_id = ?",
+                (aid,),
+            ).fetchall()
+            primary_cov = _RecordingCoverageIndex()
+            for r in cur_rows:
+                if _storefront_from_ref_id(r["ref_id"]) != effective_primary:
+                    continue
+                p_cats = classify_filter_categories(
+                    title=str(r["title"] or ""),
+                    album=str(r["album"] or ""),
+                    artist=str(r["artist"] or ""),
+                    sub_artist_name=sub_name,
+                    is_single=bool(r["is_single"]),
+                    is_compilation=bool(r["is_compilation"]),
+                )
+                p_keys = _recording_keys(
+                    apple_song_id=r["apple_song_id"],
+                    isrc=r["isrc"],
+                    title=r["title"],
+                    album=r["album"],
+                    artist=r["artist"],
+                    sub_artist_name=sub_name,
+                )
+                primary_cov.add(p_keys, p_cats)
+
+            for r in cur_rows:
+                ref_id = str(r["ref_id"])
+                row_sf = _storefront_from_ref_id(ref_id)
+                if row_sf == effective_primary or row_sf in failed_supplements:
+                    continue
+                if str(r["state"] or "") not in ("pending", "skipped"):
+                    continue
+                if str(r["manual_override"] or "") != "":
+                    continue
+                r_cats = classify_filter_categories(
+                    title=str(r["title"] or ""),
+                    album=str(r["album"] or ""),
+                    artist=str(r["artist"] or ""),
+                    sub_artist_name=sub_name,
+                    is_single=bool(r["is_single"]),
+                    is_compilation=bool(r["is_compilation"]),
+                )
+                r_keys = _recording_keys(
+                    apple_song_id=r["apple_song_id"],
+                    isrc=r["isrc"],
+                    title=r["title"],
+                    album=r["album"],
+                    artist=r["artist"],
+                    sub_artist_name=sub_name,
+                )
+                if primary_cov.is_covered(r_keys, r_cats):
+                    conn.execute("DELETE FROM subscription_items WHERE artist_id = ? AND ref_id = ?", (aid, ref_id))
+                    existing_refs.discard(ref_id)
+
+        # 3) Supplement regions: only insert tracks not already covered by an existing recording with subset categories,
+        #    and never write supplement tracks/synced state when the primary storefront had any failed albums.
+        if supplements and primary["failed_count"] == 0:
+            coverage = _RecordingCoverageIndex()
+            for r in conn.execute(
+                "SELECT ref_id, apple_song_id, isrc, title, artist, album, is_single, is_compilation "
+                "FROM subscription_items WHERE artist_id = ?",
+                (aid,),
+            ).fetchall():
+                e_cats = classify_filter_categories(
+                    title=str(r["title"] or ""),
+                    album=str(r["album"] or ""),
+                    artist=str(r["artist"] or ""),
+                    sub_artist_name=sub_name,
+                    is_single=bool(r["is_single"]),
+                    is_compilation=bool(r["is_compilation"]),
+                )
+                e_keys = _recording_keys(
+                    apple_song_id=r["apple_song_id"],
+                    isrc=r["isrc"],
+                    title=r["title"],
+                    album=r["album"],
+                    artist=r["artist"],
+                    sub_artist_name=sub_name,
+                )
+                coverage.add(e_keys, e_cats)
+
+            for sup in supplements:
+                sup_sf = sup["storefront"]
+                ordered_albums = sorted(
+                    sup["to_fetch"],
+                    key=lambda a: (
+                        1 if a.get("is_compilation") else 0,
+                        1 if a.get("is_single") else 0,
+                        str(a.get("release_date") or ""),
+                        str(a["album_id"]),
+                    ),
+                )
+                for alb in ordered_albums:
+                    cid = str(alb["album_id"])
+                    if cid not in sup["fetched"]:
+                        continue
+                    is_single = 1 if alb.get("is_single") else 0
+                    is_comp = 1 if alb.get("is_compilation") else 0
+                    for tr in sup["fetched"][cid]:
+                        title = clean_one_line(tr.get("title"), 300)
+                        artist = clean_one_line(tr.get("artist"), 200)
+                        album_name = clean_one_line(tr.get("album") or alb.get("name"), 300)
+                        ref_id = str(tr.get("ref_id") or "").strip()
+                        if not title or not ref_id:
+                            continue
+                        cats = ordered_filter_categories(
+                            classify_filter_categories(
+                                title=title,
+                                album=album_name,
+                                artist=artist,
+                                sub_artist_name=sub_name,
+                                is_single=bool(is_single),
+                                is_compilation=bool(is_comp),
+                            )
+                        )
+                        cat_set = set(cats)
+                        rec_keys = _recording_keys(
+                            apple_song_id=tr.get("apple_song_id"),
+                            isrc=tr.get("isrc"),
+                            title=title,
+                            album=album_name,
+                            artist=artist,
+                            sub_artist_name=sub_name,
+                        )
+                        if ref_id in existing_refs:
+                            _upsert_track(alb, cid, tr, cats, is_single, is_comp)
+                            coverage.add(rec_keys, cat_set)
+                            continue
+                        if coverage.is_covered(rec_keys, cat_set):
+                            continue
+                        _upsert_track(alb, cid, tr, cats, is_single, is_comp)
+                        coverage.add(rec_keys, cat_set)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO synced_region_albums (artist_id, storefront, album_id, synced_at, synced_version) VALUES (?, ?, ?, ?, ?)",
+                        (aid, sup_sf, cid, now, CURRENT_CATALOG_VERSION),
+                    )
+
+        return added
 
     def update_subscription(
         self,
@@ -530,36 +1127,55 @@ class SubscriptionService:
         inc_singles, skip_ost, artist_only, rules_json = _legacy_columns_from_rules(new_rules)
         en = row["enabled"] if enabled is None else (1 if enabled else 0)
 
-        old_eff_sf = self._effective_storefront(old_sf_pref)
-        new_eff_sf = self._effective_storefront(new_sf_pref)
-        storefront_changed = new_sf_pref != old_sf_pref and new_eff_sf != old_eff_sf
+        old_sfs = self._target_storefronts(old_sf_pref)
+        new_sfs = self._target_storefronts(new_sf_pref)
+        storefront_changed = new_sf_pref != old_sf_pref and new_sfs != old_sfs
+        if not storefront_changed and new_sf_pref and new_sf_pref != old_sf_pref:
+            # Edge case: auto -> single storefront after supplement account was disabled; still prune stale supplement rows.
+            with self.db.read() as conn:
+                has_other_sf = any(
+                    _storefront_from_ref_id(r[0]) not in ("", new_sf_pref)
+                    for r in conn.execute(
+                        "SELECT ref_id FROM subscription_items WHERE artist_id = ? AND state NOT IN ('imported', 'queued')",
+                        (aid,),
+                    ).fetchall()
+                )
+            if has_other_sf:
+                storefront_changed = True
 
         now = int(time.time())
         if storefront_changed:
             lang = self._effective_lang()
+            sf_display = "/".join(new_sfs)
             try:
-                all_albums, to_fetch, fetched, failed_count = self._fetch_catalog_for_artist(
-                    aid, new_eff_sf, lang, already_synced=set()
-                )
+                bundle = self._fetch_multi_region_catalog(aid, new_sfs, lang, synced_by_region={})
             except SubscriptionError:
                 raise
             except Exception as exc:
                 raise SubscriptionError(
                     "storefront_sync_failed",
-                    f"切换区服 {new_eff_sf} 同步失败，已保留原有列表：{clean_one_line(str(exc), 180) or type(exc).__name__}",
+                    f"切换区服 {sf_display} 同步失败，已保留原有列表：{clean_one_line(str(exc), 180) or type(exc).__name__}",
                     502,
                 ) from exc
 
-            if not all_albums:
+            primary = bundle["primary"]
+            effective_primary = bundle["effective_primary"]
+            if not primary["all_albums"]:
+                if bundle["sync_warning"]:
+                    raise SubscriptionError(
+                        "storefront_sync_failed",
+                        f"切换区服 {sf_display} 同步失败，已保留原有列表：{bundle['sync_warning']}",
+                        502,
+                    )
                 raise SubscriptionError(
                     "storefront_sync_failed",
-                    f"区服 {new_eff_sf} 没有这位歌手的专辑，已保留原有列表",
+                    f"区服 {sf_display} 没有这位歌手的专辑，已保留原有列表",
                     400,
                 )
-            if not fetched:
+            if primary["to_fetch"] and not primary["fetched"]:
                 raise SubscriptionError(
                     "storefront_sync_failed",
-                    f"区服 {new_eff_sf} 专辑曲目全部读取失败，已保留原有列表",
+                    f"区服 {effective_primary} 专辑曲目全部读取失败，已保留原有列表",
                     502,
                 )
 
@@ -577,11 +1193,12 @@ class SubscriptionService:
 
                 # Snapshot manual overrides before clearing old pending/skipped rows
                 old_items = conn.execute(
-                    "SELECT isrc, album_id, title, manual_override FROM subscription_items WHERE artist_id = ?",
+                    "SELECT isrc, album_id, album, title, artist, manual_override FROM subscription_items WHERE artist_id = ?",
                     (aid,),
                 ).fetchall()
                 override_by_isrc: dict[str, str] = {}
                 override_by_album_title: dict[tuple[str, str], str] = {}
+                override_by_tv: dict[tuple[Any, ...], str] = {}
                 album_ov_sets: dict[str, set[str]] = {}
                 for it in old_items:
                     ov = str(it["manual_override"] or "")
@@ -595,19 +1212,22 @@ class SubscriptionService:
                         tnorm = normalize_title(it["title"])
                         if albid and tnorm:
                             override_by_album_title[(albid, tnorm)] = ov
+                        art_str = str(it["artist"] or "")
+                        if tnorm and art_str.strip() and artist_matches(sub_name, art_str):
+                            override_by_tv[(tnorm, track_version_flags(str(it["title"] or ""), str(it["album"] or "")))] = ov
                 override_by_album: dict[str, str] = {
                     albid: next(iter(ovs))
                     for albid, ovs in album_ov_sets.items()
                     if len(ovs) == 1 and next(iter(ovs)) in ("allow", "skip")
                 }
 
-                new_cat_ver = CURRENT_CATALOG_VERSION if failed_count == 0 else 0
+                new_cat_ver = CURRENT_CATALOG_VERSION if primary["failed_count"] == 0 else 0
                 conn.execute(
                     """
                     UPDATE subscriptions
                     SET preferred_storefront = ?, include_singles = ?, skip_soundtracks = ?,
                         artist_match_only = ?, filter_rules_json = ?, catalog_version = ?,
-                        enabled = ?, last_sync_at = ?, last_error = '', updated_at = ?
+                        enabled = ?, last_sync_at = ?, last_error = '', sync_warning = ?, updated_at = ?
                     WHERE artist_id = ?
                     """,
                     (
@@ -619,6 +1239,7 @@ class SubscriptionService:
                         new_cat_ver,
                         en,
                         now,
+                        bundle["sync_warning"],
                         now,
                         aid,
                     ),
@@ -628,80 +1249,31 @@ class SubscriptionService:
                     (aid,),
                 )
                 conn.execute("DELETE FROM synced_albums WHERE artist_id = ?", (aid,))
+                conn.execute("DELETE FROM synced_region_albums WHERE artist_id = ?", (aid,))
 
-                kept_refs = {
-                    str(r[0])
-                    for r in conn.execute("SELECT ref_id FROM subscription_items WHERE artist_id = ?", (aid,)).fetchall()
-                }
-                for alb in to_fetch:
-                    cid = str(alb["album_id"])
-                    if cid not in fetched:
-                        continue
-                    is_single = 1 if alb.get("is_single") else 0
-                    is_comp = 1 if alb.get("is_compilation") else 0
-                    for tr in fetched[cid]:
-                        title = clean_one_line(tr.get("title"), 300)
-                        artist = clean_one_line(tr.get("artist"), 200)
-                        album_name = clean_one_line(tr.get("album") or alb.get("name"), 300)
-                        ref_id = str(tr.get("ref_id") or "").strip()
-                        if not title or not ref_id or ref_id in kept_refs:
-                            continue
-                        kept_refs.add(ref_id)
-                        isrc = clean_one_line(tr.get("isrc"), 32).upper()
-                        cats = ordered_filter_categories(
-                            classify_filter_categories(
-                                title=title,
-                                album=album_name,
-                                artist=artist,
-                                sub_artist_name=sub_name,
-                                is_single=bool(is_single),
-                                is_compilation=bool(is_comp),
-                            )
-                        )
-                        migrated_ov = (
-                            override_by_isrc.get(isrc)
-                            or override_by_album_title.get((cid, normalize_title(title)))
-                            or override_by_album.get(cid)
-                            or ""
-                        )
-                        conn.execute(
-                            """
-                            INSERT INTO subscription_items (
-                                ref_id, artist_id, apple_song_id, isrc, title, artist, album, album_id,
-                                genre, release_date, is_single, is_compilation, filter_categories_json,
-                                manual_override, is_duplicate, duplicate_of, duration_ms, track_no, disc_no,
-                                audio_traits_json, cover_url, view_url, state, created_at, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-                            """,
-                            (
-                                ref_id,
-                                aid,
-                                str(tr.get("apple_song_id") or ""),
-                                isrc,
-                                title,
-                                artist,
-                                album_name,
-                                cid,
-                                clean_one_line(tr.get("genre"), 80),
-                                str(tr.get("release_date") or alb.get("release_date") or ""),
-                                is_single,
-                                is_comp,
-                                json.dumps(cats, ensure_ascii=False),
-                                migrated_ov,
-                                int(tr.get("duration_ms") or 0),
-                                int(tr.get("track_no") or 0),
-                                int(tr.get("disc_no") or 1),
-                                json.dumps(tr.get("audio_traits") or [], ensure_ascii=False),
-                                str(tr.get("cover_url") or alb.get("cover_url") or ""),
-                                str(tr.get("view_url") or ""),
-                                now,
-                                now,
-                            ),
-                        )
-                    conn.execute(
-                        "INSERT OR REPLACE INTO synced_albums (artist_id, album_id, synced_at, synced_version) VALUES (?, ?, ?, ?)",
-                        (aid, cid, now, CURRENT_CATALOG_VERSION),
+                def _migrate_ov(cid: str, isrc: str, title: str, album_name: str, artist: str) -> str:
+                    tnorm = normalize_title(title)
+                    tv_ov = ""
+                    if tnorm and artist.strip() and artist_matches(sub_name, artist):
+                        tv_ov = override_by_tv.get((tnorm, track_version_flags(title, album_name)), "")
+                    return (
+                        override_by_isrc.get(isrc)
+                        or override_by_album_title.get((cid, tnorm))
+                        or tv_ov
+                        or override_by_album.get(cid)
+                        or ""
                     )
+
+                self._write_fetched_regions(
+                    conn,
+                    aid=aid,
+                    sub_name=sub_name,
+                    bundle=bundle,
+                    now=now,
+                    update_existing=False,
+                    cleanup_covered_supplements=False,
+                    override_fn=_migrate_ov,
+                )
         else:
             with self.db.write() as conn:
                 changed = conn.execute(
@@ -783,28 +1355,35 @@ class SubscriptionService:
 
         name = str(sub["name"] or "")
         old_sf_pref = str(sub["preferred_storefront"] or "")
-        sf = self._effective_storefront(old_sf_pref)
+        target_sfs = self._target_storefronts(old_sf_pref)
         lang = self._effective_lang()
         cat_ver = int(sub["catalog_version"] or 0) if "catalog_version" in sub.keys() else 0
 
-        if force:
-            already_synced: set[str] = set()
-        else:
-            with self.db.read() as conn:
-                already_synced = {
-                    str(r[0])
-                    for r in conn.execute(
-                        "SELECT album_id FROM synced_albums WHERE artist_id = ? AND synced_version >= ?",
-                        (aid, CURRENT_CATALOG_VERSION),
-                    ).fetchall()
-                }
+        synced_by_region: dict[str, set[str]] = {}
+        with self.db.read() as conn:
+            existing_storefronts = {
+                _storefront_from_ref_id(r[0])
+                for r in conn.execute("SELECT ref_id FROM subscription_items WHERE artist_id = ?", (aid,)).fetchall()
+            } - {""}
+            if not force:
+                for r in conn.execute(
+                    "SELECT storefront, album_id FROM synced_region_albums WHERE artist_id = ? AND synced_version >= ?",
+                    (aid, CURRENT_CATALOG_VERSION),
+                ).fetchall():
+                    synced_by_region.setdefault(str(r["storefront"]).upper(), set()).add(str(r["album_id"]))
 
-        all_albums, to_fetch, fetched, failed_count = self._fetch_catalog_for_artist(
-            aid, sf, lang, already_synced=already_synced
+        bundle = self._fetch_multi_region_catalog(
+            aid,
+            target_sfs,
+            lang,
+            synced_by_region=synced_by_region,
+            existing_storefronts=existing_storefronts,
         )
+        effective_primary = bundle["effective_primary"]
+        primary = bundle["primary"]
+        supplements = bundle["supplements"]
 
         now = int(time.time())
-        added = 0
         with self.db.write() as conn:
             fresh_sub = conn.execute("SELECT * FROM subscriptions WHERE artist_id = ?", (aid,)).fetchone()
             if not fresh_sub:
@@ -817,10 +1396,9 @@ class SubscriptionService:
                 return summary
 
             existing_rows = conn.execute(
-                "SELECT ref_id, album_id, manual_override FROM subscription_items WHERE artist_id = ?",
+                "SELECT album_id, manual_override FROM subscription_items WHERE artist_id = ?",
                 (aid,),
             ).fetchall()
-            existing_refs = {str(r["ref_id"]) for r in existing_rows}
             album_ov_sets: dict[str, set[str]] = {}
             for r in existing_rows:
                 albid = str(r["album_id"] or "")
@@ -832,124 +1410,35 @@ class SubscriptionService:
                 if len(ovs) == 1 and next(iter(ovs)) in ("allow", "skip")
             }
 
-            for alb in to_fetch:
-                cid = str(alb["album_id"])
-                if cid not in fetched:
-                    continue
-                is_single = 1 if alb.get("is_single") else 0
-                is_comp = 1 if alb.get("is_compilation") else 0
-                for tr in fetched[cid]:
-                    title = clean_one_line(tr.get("title"), 300)
-                    artist = clean_one_line(tr.get("artist"), 200)
-                    album_name = clean_one_line(tr.get("album") or alb.get("name"), 300)
-                    ref_id = str(tr.get("ref_id") or "").strip()
-                    if not title or not ref_id:
-                        continue
-                    isrc = clean_one_line(tr.get("isrc"), 32).upper()
-                    cats = ordered_filter_categories(
-                        classify_filter_categories(
-                            title=title,
-                            album=album_name,
-                            artist=artist,
-                            sub_artist_name=name,
-                            is_single=bool(is_single),
-                            is_compilation=bool(is_comp),
-                        )
-                    )
-                    genre = clean_one_line(tr.get("genre"), 80)
-                    release_date = str(tr.get("release_date") or alb.get("release_date") or "")
-                    cover_url = str(tr.get("cover_url") or alb.get("cover_url") or "")
-                    view_url = str(tr.get("view_url") or "")
+            added = self._write_fetched_regions(
+                conn,
+                aid=aid,
+                sub_name=name,
+                bundle=bundle,
+                now=now,
+                update_existing=True,
+                cleanup_covered_supplements=True,
+                override_fn=lambda cid, _isrc, _title, _album, _artist: inherited_album_ov.get(cid, ""),
+            )
 
-                    if ref_id in existing_refs:
-                        # Backfill album metadata without touching state (imported/queued) or manual_override.
-                        conn.execute(
-                            """
-                            UPDATE subscription_items
-                            SET is_single = ?, is_compilation = ?, album_id = ?, album = ?,
-                                isrc = COALESCE(NULLIF(isrc, ''), ?),
-                                genre = COALESCE(NULLIF(genre, ''), ?),
-                                release_date = COALESCE(NULLIF(release_date, ''), ?),
-                                cover_url = COALESCE(NULLIF(cover_url, ''), ?),
-                                view_url = COALESCE(NULLIF(view_url, ''), ?),
-                                filter_categories_json = ?,
-                                updated_at = ?
-                            WHERE artist_id = ? AND ref_id = ?
-                            """,
-                            (
-                                is_single,
-                                is_comp,
-                                cid,
-                                album_name,
-                                isrc,
-                                genre,
-                                release_date,
-                                cover_url,
-                                view_url,
-                                json.dumps(cats, ensure_ascii=False),
-                                now,
-                                aid,
-                                ref_id,
-                            ),
-                        )
-                        continue
-
-                    existing_refs.add(ref_id)
-                    init_ov = inherited_album_ov.get(cid, "")
-                    conn.execute(
-                        """
-                        INSERT INTO subscription_items (
-                            ref_id, artist_id, apple_song_id, isrc, title, artist, album, album_id,
-                            genre, release_date, is_single, is_compilation, filter_categories_json,
-                            manual_override, is_duplicate, duplicate_of, duration_ms, track_no, disc_no,
-                            audio_traits_json, cover_url, view_url, state, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-                        """,
-                        (
-                            ref_id,
-                            aid,
-                            str(tr.get("apple_song_id") or ""),
-                            isrc,
-                            title,
-                            artist,
-                            album_name,
-                            cid,
-                            genre,
-                            release_date,
-                            is_single,
-                            is_comp,
-                            json.dumps(cats, ensure_ascii=False),
-                            init_ov,
-                            int(tr.get("duration_ms") or 0),
-                            int(tr.get("track_no") or 0),
-                            int(tr.get("disc_no") or 1),
-                            json.dumps(tr.get("audio_traits") or [], ensure_ascii=False),
-                            cover_url,
-                            view_url,
-                            now,
-                            now,
-                        ),
-                    )
-                    added += 1
-
-                conn.execute(
-                    "INSERT OR REPLACE INTO synced_albums (artist_id, album_id, synced_at, synced_version) VALUES (?, ?, ?, ?)",
-                    (aid, cid, now, CURRENT_CATALOG_VERSION),
-                )
-
-            new_cat_ver = CURRENT_CATALOG_VERSION if failed_count == 0 else cat_ver
+            new_cat_ver = CURRENT_CATALOG_VERSION if primary["failed_count"] == 0 else cat_ver
             conn.execute(
-                "UPDATE subscriptions SET last_sync_at = ?, last_error = '', catalog_version = ?, updated_at = ? WHERE artist_id = ?",
-                (now, new_cat_ver, now, aid),
+                "UPDATE subscriptions SET last_sync_at = ?, last_error = '', sync_warning = ?, catalog_version = ?, updated_at = ? WHERE artist_id = ?",
+                (now, bundle["sync_warning"], new_cat_ver, now, aid),
             )
 
         self._prune_and_reconcile(aid)
         summary = self._get_subscription_summary(aid)
-        summary["albums_total"] = len(all_albums)
-        summary["albums_fetched"] = len(fetched)
-        summary["albums_failed"] = failed_count
+        albums_total = len(primary["all_albums"]) + sum(len(s["all_albums"]) for s in supplements)
+        albums_fetched = len(primary["fetched"]) + sum(len(s["fetched"]) for s in supplements)
+        albums_failed = int(primary["failed_count"]) + sum(int(s["failed_count"]) for s in supplements)
+        summary["albums_total"] = albums_total
+        summary["albums_fetched"] = albums_fetched
+        summary["albums_failed"] = albums_failed
         summary["new_tracks"] = added
-        summary["storefront"] = sf
+        summary["storefront"] = effective_primary
+        if bundle["warnings"]:
+            summary["warnings"] = list(bundle["warnings"])
         return summary
 
     def run_auto_sync(self, stop: threading.Event) -> None:
@@ -998,6 +1487,13 @@ class SubscriptionService:
         with self.db.read() as conn:
             sub = conn.execute("SELECT * FROM subscriptions WHERE artist_id = ?", (aid,)).fetchone()
             rules = _resolve_filter_rules_from_row(sub) if sub else dict(DEFAULT_FILTER_RULES)
+            sub_pref = normalize_storefront(sub["preferred_storefront"]) if sub else ""
+            target_sfs = self._target_storefronts(sub_pref)
+            present_sfs = {
+                _storefront_from_ref_id(r[0])
+                for r in conn.execute("SELECT ref_id FROM subscription_items WHERE artist_id = ?", (aid,)).fetchall()
+            } - {""}
+            effective_primary_sf = sub_pref or next((sf for sf in target_sfs if sf in present_sfs), target_sfs[0])
             total = int(conn.execute(f"SELECT COUNT(*) FROM subscription_items {where}", args).fetchone()[0])
             rows = conn.execute(
                 f"SELECT * FROM subscription_items {where} "
@@ -1024,11 +1520,15 @@ class SubscriptionService:
             cats = _parse_cats_json(r["filter_categories_json"])
             blocking = [c for c in cats if not rules.get(c, False)]
             dup_of = str(r["duplicate_of"] or "")
+            item_sf = _storefront_from_ref_id(r["ref_id"]) or effective_primary_sf
+            is_supplement = bool(not sub_pref and item_sf and item_sf != effective_primary_sf)
             out.append(
                 {
                     "ref_id": r["ref_id"],
                     "artist_id": r["artist_id"],
                     "apple_song_id": r["apple_song_id"],
+                    "storefront": item_sf,
+                    "is_supplement": is_supplement,
                     "isrc": r["isrc"],
                     "title": r["title"],
                     "artist": r["artist"],
@@ -1084,11 +1584,7 @@ class SubscriptionService:
         for r in rows:
             ref = str(r["ref_id"])
             row_aid = str(r["artist_id"])
-            sf = ""
-            parts = ref.split(":")
-            if len(parts) == 3 and parts[0] == "am":
-                sf = parts[1]
-            sf = sf or str(r["sub_sf"] or "") or self.pool.default_storefront()
+            sf = _storefront_from_ref_id(ref) or normalize_storefront(r["sub_sf"]) or self.pool.default_storefront()
             try:
                 traits = json.loads(r["audio_traits_json"] or "[]")
                 if not isinstance(traits, list):
