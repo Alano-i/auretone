@@ -2,7 +2,7 @@
  * Auretone Apple Music-style WebUI SPA controller.
  */
 
-import { AuretonePlayer, fmtDurationMs } from "/static/player.js?v=0.7.2";
+import { AuretonePlayer, fmtDurationMs } from "/static/player.js?v=0.7.3";
 
 const state = {
   user: null,
