@@ -16,7 +16,7 @@ from backend.app import create_app
 from backend.config import AuretoneConfig
 
 ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_VERSION = "0.7.7"
+EXPECTED_VERSION = "0.7.8"
 
 
 def _read(rel: str) -> str:
