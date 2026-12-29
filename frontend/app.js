@@ -280,7 +280,7 @@ async function toggleFavorite(trackId) {
       btn.textContent = nowLoved ? "♥" : "♡";
       btn.classList.toggle("loved", nowLoved);
     });
-    if (state.view === "favorites") renderView();
+    if (state.view === "favorites") renderView({ scrollTop: $("mainCanvas").scrollTop });
   } catch (err) {
     toast(err.message, "err");
   }
@@ -591,7 +591,7 @@ function toggleQuickTheme() {
   const next = isEffectiveDarkTheme() ? "light" : "dark";
   applyTheme(next);
   toast(`已切换为${next === "dark" ? "深色" : "浅色"}主题`, "ok");
-  if (state.view === "more") renderView();
+  if (state.view === "more") renderView({ scrollTop: $("mainCanvas").scrollTop });
 }
 
 function openAccountModal() {
@@ -671,6 +671,7 @@ function renderMobileTabBar({ animate = true } = {}) {
   if (_prevMobileTabLayout !== layoutKey) {
     grid.querySelectorAll(".m-tab-btn").forEach((el) => el.remove());
     tabs.forEach((tab) => grid.appendChild(createMobileTabButton(tab)));
+    pillFill.classList.remove("stretching"); // or it would play again as soon as the hidden bar is shown
   }
   grid.querySelectorAll(".m-tab-btn").forEach((btn, idx) => {
     const isActive = idx === activeIdx;
@@ -832,7 +833,32 @@ function syncMobileTopChrome() {
   });
 }
 
-function resetMobileSessionState() {
+/** Stop what the open page still has running: its poll timer and whatever it registered itself. */
+function stopView() {
+  if (state.jobsTimer) {
+    clearTimeout(state.jobsTimer);
+    state.jobsTimer = null;
+  }
+  if (state.viewCleanup) {
+    try { state.viewCleanup(); } catch (_) {}
+    state.viewCleanup = null;
+  }
+}
+
+/** On the way in and out, so that nothing of one account is left running or visible for the next one. */
+function resetSessionState() {
+  stopView();
+  renderSeq += 1; // a page that is still loading must not finish
+  viewReady = false;
+  $("viewRoot").replaceWith($("viewRoot").cloneNode(false));
+  state.view = "home";
+  state.viewParam = null;
+  state.favorites = new Set();
+  discoverCache.clear();
+  discoverQueued.clear();
+  accountChecks.clear();
+  _prevMobileTabIdx = 0;
+  _prevMobileTabLayout = "";
   state.activeJobsCount = 0;
   state.libSearchOpen = false;
   state.libSearchQuery = "";
@@ -846,7 +872,7 @@ function resetMobileSessionState() {
 }
 
 function showAuthGate(needsSetup) {
-  resetMobileSessionState();
+  resetSessionState();
   $("appShell").classList.add("hidden");
   $("safeTopScrim")?.classList.add("hidden");
   $("mobileMiniPlayer")?.classList.add("hidden");
@@ -859,7 +885,7 @@ function showAuthGate(needsSetup) {
 }
 
 function enterApp(user) {
-  resetMobileSessionState();
+  resetSessionState();
   state.user = user;
   $("authGate").classList.add("hidden");
   $("appShell").classList.remove("hidden");
@@ -881,7 +907,6 @@ function enterApp(user) {
 
   loadFavorites();
   if (isAdmin) pollJobBadge();
-  renderMobileTabBar({ animate: false });
   navigate(resolveInitialView());
 }
 
@@ -907,14 +932,7 @@ function navigate(view, param = null, { isBack = false, scrollTop = null } = {})
   state.mobileLibSearchBridge = null;
   rememberPwaView(view);
 
-  if (state.jobsTimer) {
-    clearTimeout(state.jobsTimer);
-    state.jobsTimer = null;
-  }
-  if (state.viewCleanup) {
-    try { state.viewCleanup(); } catch (_) {}
-    state.viewCleanup = null;
-  }
+  stopView();
   document.querySelectorAll(".nav-item").forEach((b) => {
     b.classList.toggle("active", b.dataset.view === view || (view === "albumDetail" && b.dataset.view === "albums") || (view === "artistDetail" && b.dataset.view === "artists"));
   });
@@ -1089,9 +1107,8 @@ async function renderArtists(root) {
   const load = async (q = "") => {
     const curReq = ++reqSeq;
     const res = await apiFetch(`/api/library/artists?limit=200&q=${encodeURIComponent(q)}`);
-    if (curReq !== reqSeq) return;
+    if (curReq !== reqSeq || !root.isConnected) return;
     const box = $("artistGrid");
-    if (!box) return;
     box.innerHTML = "";
     if (!res.items.length) {
       box.innerHTML = `<div class="empty-state">未找到匹配艺人</div>`;
@@ -1164,7 +1181,7 @@ async function renderAlbums(root) {
   const load = async (q = "") => {
     const curReq = ++reqSeq;
     const res = await apiFetch(`/api/library/albums?limit=200&q=${encodeURIComponent(q)}`);
-    if (curReq !== reqSeq || !$("albumGrid")) return;
+    if (curReq !== reqSeq || !root.isConnected) return;
     renderAlbumCards($("albumGrid"), res.items);
   };
   const cancelAlbumDebounce = bindDebouncedSearch($("albumSearchInput"), load);
@@ -1228,7 +1245,7 @@ async function renderTracks(root) {
   const load = async () => {
     const curReq = ++reqSeq;
     const res = await apiFetch(`/api/library/tracks?limit=200&q=${encodeURIComponent(q)}&quality_tier=${encodeURIComponent(tier)}`);
-    if (curReq !== reqSeq || !$("allTracksList")) return;
+    if (curReq !== reqSeq || !root.isConnected) return;
     currentItems = res.items;
     $("trackCountLabel").textContent = `共 ${res.total} 首（当前显示 ${res.items.length} 首）`;
     renderTrackList($("allTracksList"), res.items);
@@ -2505,6 +2522,7 @@ async function renderSubscriptions(root) {
 
   function renderSubList() {
     clearSubTimers();
+    if (!root.isConnected) return; // a slow sync may finish after another page was opened
     syncSearchResultButtons();
     const heading = $("subListHeading");
     if (heading) heading.textContent = `已订阅歌手（${subs.length}）`;
@@ -4847,6 +4865,7 @@ async function renderSettings(root) {
   });
 
   function renderTokenList(tokens) {
+    if (!root.isConnected) return; // another page was opened meanwhile
     const tBox = $("tokListBox");
     tBox.innerHTML = "";
     if (!tokens.length) {
@@ -5353,6 +5372,7 @@ function bindGlobalEvents() {
         },
       });
       state.user = res.user;
+      $("accountModal").dispatchEvent(new Event("saved"));
       $("subUser").textContent = res.user.username;
       $("userDisplayName").textContent = res.user.display_name || res.user.username;
       $("userAvatar").textContent = userInitial();
@@ -5486,16 +5506,19 @@ function bindGlobalEvents() {
 /** The press must begin on the backdrop too: selecting text in a field may well end outside the sheet. */
 function bindBackdropDismiss(el, closer) {
   let pressedOutside = false;
-  let edited = false;
+  const edited = new Set(); // fields; those of a form that was folded away again do not count
   el.addEventListener("pointerdown", (ev) => { pressedOutside = ev.target === el; });
-  el.addEventListener("input", () => { edited = true; });
+  el.addEventListener("input", (ev) => {
+    if (ev.target.getAttribute("role") !== "switch") edited.add(ev.target); // a switch takes effect by itself
+  });
+  el.addEventListener("saved", () => edited.clear());
   el.addEventListener("click", (ev) => {
     if (ev.target !== el || !pressedOutside || !isMobileViewport()) return;
-    if (edited) toast("有未保存的修改，请点「取消」或「×」关闭", "warn");
+    if ([...edited].some((field) => !field.closest(".hidden"))) toast("有未保存的修改，要放弃请点右上角「✕」", "warn");
     else closer();
   });
   new MutationObserver(() => {
-    if (el.classList.contains("hidden")) edited = false;
+    if (el.classList.contains("hidden")) edited.clear();
   }).observe(el, { attributes: true, attributeFilter: ["class"] });
 }
 

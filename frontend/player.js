@@ -474,7 +474,7 @@ export class AuretonePlayer {
     const track = this.queue[this.index];
     if (!track) return;
     this.currentTrack = track;
-    track.up_next = false;
+    for (let i = 0; i <= this.index; i += 1) this.queue[i].up_next = false; // played, or skipped by jumping past it
     this.pendingSeek = null;
     this.audio.src = this._sourceUrl(track);
     this.audio.play().catch((err) => { if (err.name === "NotAllowedError") this.onAutoplayBlocked(); });
@@ -525,7 +525,7 @@ export class AuretonePlayer {
   next(auto = false) {
     if (!this.queue.length) return;
     if (this.shuffle && this.queue.length > 1) {
-      let nextIdx = this.queue.findIndex((t, i) => t.up_next && i !== this.index); // asked for, so not left to chance
+      let nextIdx = this.queue.findIndex((t) => t.up_next); // asked for, so not left to chance
       if (nextIdx < 0) nextIdx = this.index;
       while (nextIdx === this.index) nextIdx = Math.floor(Math.random() * this.queue.length);
       this.index = nextIdx;

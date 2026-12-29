@@ -138,3 +138,40 @@ def test_play_next_without_shuffle_keeps_the_order(tmp_path: Path) -> None:
         assert.deepEqual(heard, ["x", "t2", "t3", "t4"]);
         """,
     )
+
+
+def test_play_next_marks_do_not_outlive_a_jump_past_them(tmp_path: Path) -> None:
+    run_js(
+        tmp_path,
+        PLAYER_STUB
+        + """
+        const jump = (p, i) => { p.index = i; p._loadCurrent(); }; // what a click in the queue does
+        const late = (id) => ({ id, title: id, artist: "A" });
+        for (let round = 0; round < 30; round += 1) {
+          const p = player();
+          p.playList(songs(40), 0);
+          p.toggleShuffle();
+          p.playNext(late("t39"));
+          jump(p, 20);
+          p.playNext(late("fresh"));
+          p.next();
+          assert.equal(p.currentTrack.id, "fresh"); // not the one that was skipped earlier
+
+          jump(p, 5);
+          p.playNext(late("t39"));
+          jump(p, 30);
+          p.playNext(late("t39"));
+          assert.equal(p.queue.filter((t) => t.up_next).length, 1); // so it cannot be played twice in a row
+          p.next();
+          assert.equal(p.currentTrack.id, "t39");
+        }
+
+        // Skipped while playing in order: turning shuffle on later must not bring it back.
+        const p = player();
+        p.playList(songs(10), 0);
+        p.playNext(late("old"));
+        jump(p, 6);
+        p.toggleShuffle();
+        assert.ok(p.queue.every((t) => !t.up_next));
+        """,
+    )
