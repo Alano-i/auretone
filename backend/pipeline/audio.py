@@ -33,6 +33,7 @@ _LRC_STAMP_STRIP_RE = re.compile(r"\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]")
 _HK_VARIANT_TABLE = str.maketrans({"衞": "卫", "粧": "妆", "邨": "村", "滙": "汇", "峯": "峰", "羣": "群", "裏": "里", "線": "线", "麪": "面"})
 _OPENCC_LOCK = threading.Lock()
 _OPENCC_TW2S: OpenCC | None = None
+_OPENCC_T2S: OpenCC | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -130,6 +131,25 @@ def _get_opencc_tw2s() -> OpenCC:
                 converter.convert("")  # it loads its dictionaries on first use, which is not thread-safe
                 _OPENCC_TW2S = converter
     return _OPENCC_TW2S
+
+
+def _get_opencc_t2s() -> OpenCC:
+    global _OPENCC_T2S
+    if _OPENCC_T2S is None:
+        with _OPENCC_LOCK:
+            if _OPENCC_T2S is None:
+                converter = OpenCC("t2s")
+                converter.convert("")  # it loads its dictionaries on first use, which is not thread-safe
+                _OPENCC_T2S = converter
+    return _OPENCC_T2S
+
+
+def simplify_text_t2s(raw: object) -> str:
+    """Convert Traditional Chinese text to Simplified Chinese using OpenCC t2s (thread-safe)."""
+    text = str(raw or "")
+    if not text:
+        return ""
+    return _get_opencc_t2s().convert(text.translate(_HK_VARIANT_TABLE))
 
 
 def simplify_chinese_lyrics(raw: str) -> str:

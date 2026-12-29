@@ -289,6 +289,73 @@ CREATE TABLE IF NOT EXISTS deleted_recordings (
 CREATE INDEX IF NOT EXISTS idx_deleted_recordings_isrc ON deleted_recordings(isrc);
 CREATE INDEX IF NOT EXISTS idx_deleted_recordings_apple_id ON deleted_recordings(apple_song_id);
 CREATE INDEX IF NOT EXISTS idx_deleted_recordings_title_artist ON deleted_recordings(title_norm, artist_norm);
+
+CREATE TABLE IF NOT EXISTS playlist_imports (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('playlist', 'chart', 'text')),
+    provider TEXT NOT NULL CHECK (provider IN ('netease', 'qq', 'text')),
+    source_url TEXT NOT NULL DEFAULT '',
+    source_key TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    cover_url TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'matching' CHECK (status IN ('matching', 'paused', 'ready', 'downloading', 'done')),
+    warning TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 100,
+    auto_enqueue INTEGER NOT NULL DEFAULT 0,
+    playlist_id TEXT DEFAULT NULL REFERENCES user_playlists(id) ON DELETE SET NULL,
+    created_by_user_id TEXT NOT NULL DEFAULT '',
+    confirmed_by_user_id TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_playlist_imports_status ON playlist_imports(status, priority, created_at);
+CREATE INDEX IF NOT EXISTS idx_playlist_imports_source_key ON playlist_imports(source_key);
+
+CREATE TABLE IF NOT EXISTS playlist_import_items (
+    import_id TEXT NOT NULL REFERENCES playlist_imports(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    song_json TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN (
+        'pending', 'in_library', 'matched', 'review', 'not_found', 'queued', 'downloaded', 'failed', 'skipped'
+    )),
+    prev_state TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    track_id TEXT DEFAULT NULL REFERENCES tracks(id) ON DELETE SET NULL,
+    match_json TEXT NOT NULL DEFAULT '',
+    candidates_json TEXT NOT NULL DEFAULT '[]',
+    job_id TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    playlist_synced INTEGER NOT NULL DEFAULT 0,
+    force_rematch INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (import_id, position)
+);
+CREATE INDEX IF NOT EXISTS idx_import_items_state ON playlist_import_items(import_id, state);
+CREATE INDEX IF NOT EXISTS idx_import_items_job ON playlist_import_items(job_id);
+CREATE INDEX IF NOT EXISTS idx_import_items_track ON playlist_import_items(track_id);
+
+CREATE TABLE IF NOT EXISTS playlist_match_cache (
+    cache_key TEXT PRIMARY KEY,
+    outcome TEXT NOT NULL CHECK (outcome IN ('matched', 'review', 'not_found')),
+    match_json TEXT NOT NULL DEFAULT '',
+    candidates_json TEXT NOT NULL DEFAULT '[]',
+    reason TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_match_cache_expires ON playlist_match_cache(expires_at);
+
+CREATE TABLE IF NOT EXISTS external_charts (
+    provider TEXT NOT NULL CHECK (provider IN ('netease', 'qq')),
+    chart_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    cover_url TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    songs_json TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (provider, chart_id)
+);
 """
 
 
@@ -523,7 +590,7 @@ class Database:
         with self.write() as conn:
             if not conn.execute("SELECT 1 FROM tracks WHERE id = ?", (new_track_id,)).fetchone():
                 return  # nothing to take over the user data; a scan prunes the old row if its file is gone
-            for table in ("user_favorites", "user_play_history", "user_playlist_items", "region_upgrade_checks"):
+            for table in ("user_favorites", "user_play_history", "user_playlist_items", "region_upgrade_checks", "playlist_import_items"):
                 conn.execute(f"UPDATE OR IGNORE {table} SET track_id = ? WHERE track_id = ?", (new_track_id, old_track_id))
             conn.execute("DELETE FROM tracks WHERE id = ?", (old_track_id,))
 

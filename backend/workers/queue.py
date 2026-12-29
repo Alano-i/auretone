@@ -108,6 +108,7 @@ class JobQueueWorker:
         self.region_upgrade: Callable[[threading.Event], None] | None = None
         self._region_upgrade_thread: threading.Thread | None = None
         self.reconcile_subscription: Callable[[str | None], int] | None = None
+        self.on_job_finished: Callable[[str, str, dict[str, Any], dict[str, Any], str], None] | None = None
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -1885,15 +1886,28 @@ class JobQueueWorker:
 
     def _mark_succeeded(self, job_id: str, account_id: str, result: dict[str, Any]) -> None:
         now = int(time.time())
+        payload: dict[str, Any] = {}
         with self.db.write() as conn:
+            row = conn.execute("SELECT payload_json FROM jobs WHERE id = ?", (job_id,)).fetchone()
             conn.execute(
                 "UPDATE jobs SET status = 'succeeded', account_id = ?, result_json = ?, error = '', finished_at = ?, updated_at = ? "
                 "WHERE id = ?",
                 (account_id, json.dumps(result, ensure_ascii=False), now, now, job_id),
             )
+            if row:
+                try:
+                    payload = json.loads(row["payload_json"] or "{}")
+                except Exception:
+                    payload = {}
+        if self.on_job_finished:
+            try:
+                self.on_job_finished(job_id, "succeeded", payload, result, "")
+            except Exception:
+                logger.exception("on_job_finished hook failed for succeeded job %s", job_id)
 
     def _mark_failed(self, job_id: str, error: str) -> None:
         now = int(time.time())
+        payload: dict[str, Any] = {}
         with self.db.write() as conn:
             row = conn.execute("SELECT payload_json FROM jobs WHERE id = ?", (job_id,)).fetchone()
             conn.execute(
@@ -1941,6 +1955,11 @@ class JobQueueWorker:
                                 now,
                             ),
                         )
+        if self.on_job_finished:
+            try:
+                self.on_job_finished(job_id, "failed", payload, {}, error)
+            except Exception:
+                logger.exception("on_job_finished hook failed for failed job %s", job_id)
 
     # ---- background loop -------------------------------------------------
 
