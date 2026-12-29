@@ -27,7 +27,7 @@ from backend.apple.storefronts import normalize_storefront
 from backend.config import AuretoneConfig
 from backend.db import Database
 from backend.pipeline.faststream import FastStream, FastStreams, Key, recording_keys
-from backend.pipeline.filters import normalize_artist_token
+from backend.pipeline.filters import is_various_artists
 from backend.pipeline.lyrics import resolve_music_file
 from backend.pipeline.matcher import match_library_tracks, song_keys
 from backend.pipeline.playcontext import CONTEXT_KINDS, PlayContext, PlayContexts, RecentKeys
@@ -53,8 +53,6 @@ ALBUM_OPEN_FAIL_TTL_SECS = 1800.0  # failed album-open downloads do not retry on
 AUTOCOMPLETE_TTL_SECS = 1800.0
 SCROBBLING_CLIENTS_MAX = 1000
 BACKGROUND_PREFETCH_SOURCES = ("prefetch", "album_open")
-VARIOUS_ARTISTS = {normalize_artist_token(n) for n in ("Various Artists", "Various", "V.A.", "V/A", "VA", "合辑", "合輯", "ヴァリアス・アーティスト")}
-VARIOUS_ARTISTS_WORDS = ("群星", "眾星", "variousartists")
 
 
 class OnDemandError(Exception):
@@ -72,11 +70,6 @@ class Playback:
     track: dict[str, Any] | None = None
     stream: FastStream | None = None
     fetched: bool = False
-
-
-def is_various_artists(name: object) -> bool:
-    norm = normalize_artist_token(name)
-    return norm in VARIOUS_ARTISTS or any(word in norm for word in VARIOUS_ARTISTS_WORDS)
 
 
 def _first_album_song(songs: list[dict[str, Any]]) -> dict[str, Any] | None:

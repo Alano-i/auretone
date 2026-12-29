@@ -170,6 +170,15 @@ def normalize_artist_token(raw: object) -> str:
     return ARTIST_NORM_RE.sub("", text.strip().lower())
 
 
+VARIOUS_ARTISTS = {normalize_artist_token(n) for n in ("Various Artists", "Various", "V.A.", "V/A", "VA", "合辑", "合輯", "ヴァリアス・アーティスト")}
+VARIOUS_ARTISTS_WORDS = ("群星", "眾星", "variousartists")
+
+
+def is_various_artists(name: object) -> bool:
+    norm = normalize_artist_token(name)
+    return norm in VARIOUS_ARTISTS or any(word in norm for word in VARIOUS_ARTISTS_WORDS)
+
+
 def _has_live_tour(low: str) -> bool:
     if not _TOUR_RE.search(low):
         return False

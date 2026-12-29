@@ -566,6 +566,7 @@ class Database:
     def _deleted_recording_identity(item: dict[str, Any]) -> tuple[str, str, str, tuple[str, ...], str]:
         from backend.pipeline.filters import (
             clean_one_line,
+            is_various_artists,
             normalize_artist_token,
             normalize_title,
             track_version_flags,
@@ -581,6 +582,8 @@ class Database:
             tok = normalize_artist_token(raw_art)
             if tok and tok not in artist_norms:
                 artist_norms.append(tok)
+        # "Various Artists" names no one: it would miss the song's own album and hit other compilations.
+        artist_norms = [tok for tok in artist_norms if not is_various_artists(tok)] or artist_norms
         vflags = ",".join("1" if b else "0" for b in track_version_flags(title_raw, album_raw))
         return isrc, apple_id, title_norm, tuple(artist_norms), vflags
 

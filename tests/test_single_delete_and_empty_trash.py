@@ -487,3 +487,49 @@ def test_batch_download_restores_deleted_songs_without_regrouping_subscriptions_
         assert grouped == []  # nothing is skipped any more, so nothing has to be compared
     finally:
         srv.close()
+
+
+def test_partly_failed_batch_and_compilation_deletes_still_block_redownload(tmp_path: Path, monkeypatch) -> None:
+    from backend.pipeline import audit as audit_mod
+
+    srv = MockCatalogServer()
+    try:
+        cfg, app = _make_runtime(tmp_path, srv.base)
+        rt = app.state.rt
+        for title in ("合集歌曲甲", "合集歌曲乙"):
+            f = cfg.music_dir / "Q" / "群星" / "合集" / f"测试艺人 - {title}.flac"
+            _make_flac(f, bit_depth=16, sample_rate=44100, duration=0.3)
+            write_tags_and_cover(f, meta={"title": title, "artists": ["测试艺人"], "album": "合集", "album_artist": "群星"})
+        rt.scanner.scan()
+
+        def _library() -> dict[str, str]:
+            return {r["title"]: r["id"] for r in rt.db.connect().execute("SELECT id, title FROM tracks").fetchall()}
+
+        before = _library()
+        assert len(before) == 2
+        real_move = audit_mod.move_file_to_trash
+        calls: list[str] = []
+
+        def _fail_second(path, *args, **kwargs):
+            calls.append(path.name)
+            if len(calls) == 2:
+                raise OSError("disk full")
+            return real_move(path, *args, **kwargs)
+
+        monkeypatch.setattr(audit_mod, "move_file_to_trash", _fail_second)
+        with TestClient(app) as cli:
+            assert cli.post("/api/auth/login", json={"username": "admin", "password": "admin-password"}).status_code == 200
+            assert cli.post("/api/audit/trash", json={"track_ids": list(before.values())}).status_code == 500
+        assert len(calls) == 2
+        (kept,) = _library()
+        (gone,) = set(before) - {kept}
+
+        # The song was only filed under a compilation, yet its own album must not bring it back ...
+        own_album = {"title": gone, "artist": "测试艺人", "album_artist": "测试艺人", "album": "原专辑"}
+        assert rt.db.is_recording_deleted(own_album)
+        # ... while another singer's song of the same name on some compilation is a different recording.
+        assert not rt.db.is_recording_deleted({"title": gone, "artist": "别的歌手", "album_artist": "群星", "album": "别的合集"})
+        assert not rt.db.is_recording_deleted({"title": kept, "artist": "测试艺人", "album_artist": "群星", "album": "合集"})
+        assert rt.db.clear_deleted_recording(own_album) == 1
+    finally:
+        srv.close()

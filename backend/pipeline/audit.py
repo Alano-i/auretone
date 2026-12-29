@@ -641,39 +641,39 @@ class LibraryAuditService:
             rows = [dict(r) for r in conn.execute(f"SELECT * FROM tracks WHERE id IN ({placeholders})", clean_ids).fetchall()]
 
         removed_rows: list[dict[str, Any]] = []
-        try:
-            for r in rows:
-                fpath = (music_root / r["file_path"]).resolve()
-                if not fpath.is_relative_to(music_root):
-                    continue
-                if fpath.is_file():
+        failure: OSError | None = None
+        for r in rows:
+            fpath = (music_root / r["file_path"]).resolve()
+            if not fpath.is_relative_to(music_root):
+                continue
+            if fpath.is_file():
+                try:
                     sz = fpath.stat().st_size
-                    try:
-                        moved = move_file_to_trash(fpath, self.cfg.trash_dir, music_root, tag=r["id"][-6:])
-                    except OSError as exc:
-                        raise AuditError("trash_write_failed", str(exc), 500) from exc
-                    if moved:
-                        freed_bytes += sz
-                        trash_paths.append(moved.name)
-                removed_rows.append(r)
-                trashed += 1
-        finally:
-            if removed_rows:
-                now = int(time.time())
-                removed_ids = [r["id"] for r in removed_rows]
-                with self.db.write() as conn:
-                    for rid in removed_ids:
-                        conn.execute("DELETE FROM tracks WHERE id = ?", (rid,))
-                        # Cancel any queued replacement jobs targeting this deleted track.
-                        conn.execute(
-                            """
-                            UPDATE jobs
-                            SET status = 'cancelled', error = '目标曲目已删除', updated_at = ?
-                            WHERE status = 'queued'
-                              AND json_extract(payload_json, '$.replace_track_id') = ?
-                            """,
-                            (now, rid),
-                        )
+                    moved = move_file_to_trash(fpath, self.cfg.trash_dir, music_root, tag=r["id"][-6:])
+                except OSError as exc:
+                    failure = exc  # the songs already moved still need the bookkeeping below
+                    break
+                if moved:
+                    freed_bytes += sz
+                    trash_paths.append(moved.name)
+            removed_rows.append(r)
+            trashed += 1
+
+        if removed_rows:
+            now = int(time.time())
+            with self.db.write() as conn:
+                for r in removed_rows:
+                    conn.execute("DELETE FROM tracks WHERE id = ?", (r["id"],))
+                    # Cancel any queued replacement jobs targeting this deleted track.
+                    conn.execute(
+                        """
+                        UPDATE jobs
+                        SET status = 'cancelled', error = '目标曲目已删除', updated_at = ?
+                        WHERE status = 'queued'
+                          AND json_extract(payload_json, '$.replace_track_id') = ?
+                        """,
+                        (now, r["id"]),
+                    )
 
         # Suppress automatic re-downloads ONLY when no copy of the same recording remains in the library
         # (so duplicate cleanup keeping a higher-res copy never marks the recording as deleted).
@@ -704,6 +704,8 @@ class LibraryAuditService:
                 except Exception:
                     logger.debug("Reconciling subscription %s after trash_tracks failed", aid)
 
+        if failure is not None:
+            raise AuditError("trash_write_failed", str(failure), 500) from failure
         return {
             "trashed": trashed,
             "freed_bytes": freed_bytes,
