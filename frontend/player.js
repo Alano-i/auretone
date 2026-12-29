@@ -432,7 +432,7 @@ export class AuretonePlayer {
     for (let i = this.queue.length - 1; i > this.index; i -= 1) {
       if (this.queue[i].id === track.id) this.queue.splice(i, 1);
     }
-    this.queue.splice(this.index + 1, 0, { ...track });
+    this.queue.splice(this.index + 1, 0, { ...track, up_next: true });
     this._renderQueueDrawer();
   }
 
@@ -474,6 +474,7 @@ export class AuretonePlayer {
     const track = this.queue[this.index];
     if (!track) return;
     this.currentTrack = track;
+    track.up_next = false;
     this.pendingSeek = null;
     this.audio.src = this._sourceUrl(track);
     this.audio.play().catch((err) => { if (err.name === "NotAllowedError") this.onAutoplayBlocked(); });
@@ -524,7 +525,8 @@ export class AuretonePlayer {
   next(auto = false) {
     if (!this.queue.length) return;
     if (this.shuffle && this.queue.length > 1) {
-      let nextIdx = this.index;
+      let nextIdx = this.queue.findIndex((t, i) => t.up_next && i !== this.index); // asked for, so not left to chance
+      if (nextIdx < 0) nextIdx = this.index;
       while (nextIdx === this.index) nextIdx = Math.floor(Math.random() * this.queue.length);
       this.index = nextIdx;
       this._loadCurrent();

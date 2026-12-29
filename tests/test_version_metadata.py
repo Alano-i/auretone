@@ -34,7 +34,7 @@ def test_backend_and_pyproject_versions_match() -> None:
     assert tomllib.loads(_read("pyproject.toml"))["project"]["version"] == EXPECTED_VERSION
 
 
-@pytest.mark.parametrize(("rel", "count"), [("frontend/index.html", 2), ("frontend/app.js", 1)])
+@pytest.mark.parametrize(("rel", "count"), [("frontend/index.html", 2), ("frontend/app.js", 2)])
 def test_static_cache_busters_match_version(rel: str, count: int) -> None:
     assert re.findall(r"\?v=([\w.\-]+)", _read(rel)) == [EXPECTED_VERSION] * count
 

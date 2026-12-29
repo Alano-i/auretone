@@ -2,13 +2,13 @@
  * Auretone Apple Music-style WebUI SPA controller.
  */
 
+import { DETAIL_VIEWS, NavTrail, viewLabel } from "/static/nav.js?v=0.7.7";
 import { AuretonePlayer, fmtDurationMs } from "/static/player.js?v=0.7.7";
 
 const state = {
   user: null,
   view: "home",
   viewParam: null,
-  parentView: null,
   favorites: new Set(),
   settings: {},
   health: null,
@@ -41,8 +41,10 @@ const MOBILE_ICONS = {
 const LIBRARY_VIEWS = new Set(["albums", "artists", "tracks", "favorites"]);
 const PWA_RESTORABLE_VIEWS = new Set(["home", "albums", "artists", "tracks", "favorites", "discover", "subscriptions", "more"]);
 const PWA_VIEW_STORAGE_KEY = "auretone_pwa_view";
-const viewScrollPositions = new Map();
-let isRestoringScroll = false;
+const navTrail = new NavTrail();
+const viewScrollPositions = new Map(); // of the main pages, taken when they are left
+let renderSeq = 0;
+let viewReady = false; // false while a page is loading, when its scroll position means nothing
 
 function isMobileViewport() {
   return typeof window !== "undefined" && typeof window.matchMedia === "function"
@@ -288,7 +290,7 @@ function qualityPillHtml(t) {
   if (t.quality_tier === "HIRES") {
     const sr = t.sample_rate ? `${(t.sample_rate / 1000).toFixed(t.sample_rate % 1000 ? 1 : 0)}kHz` : "";
     const bd = t.bit_depth ? `${t.bit_depth}bit` : "";
-    return `<span class="pill hires">Hi-Res ${esc([bd, sr].filter(Boolean).join("/"))}</span>`;
+    return `<span class="pill hires">Hi-Res<span class="pill-spec"> ${esc([bd, sr].filter(Boolean).join("/"))}</span></span>`;
   }
   if (t.quality_tier === "LOSSLESS") {
     return `<span class="pill lossless">${esc((t.codec || "FLAC").toUpperCase())}</span>`;
@@ -633,6 +635,23 @@ function getMobileVisibleTabs() {
   return tabs;
 }
 
+function createMobileTabButton(tab) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "m-tab-btn";
+  btn.dataset.mTab = tab.id;
+  btn.innerHTML = `
+    <span class="m-tab-ico" aria-hidden="true">${tab.icon}<span class="m-tab-badge hidden"></span></span>
+    <span class="m-tab-lbl">${esc(tab.label)}</span>
+  `;
+  btn.addEventListener("click", () => {
+    const targetView = tab.id === "albums" && LIBRARY_VIEWS.has(state.view) ? state.view : tab.id;
+    if (state.view === targetView) $("mainCanvas").scrollTo({ top: 0, behavior: "smooth" });
+    else navigate(tab.id);
+  });
+  return btn;
+}
+
 function renderMobileTabBar({ animate = true } = {}) {
   const wrap = $("mobileTabBar");
   const grid = $("mobileTabbarGrid");
@@ -647,32 +666,24 @@ function renderMobileTabBar({ animate = true } = {}) {
   let activeIdx = tabs.findIndex((t) => t.match.includes(state.view));
   if (activeIdx < 0) activeIdx = 0;
 
-  grid.querySelectorAll(".m-tab-btn").forEach((el) => el.remove());
-  tabs.forEach((tab, idx) => {
+  // Buttons are only rebuilt when the tabs change: the badge is refreshed every 2 seconds during downloads,
+  // and replacing a button between touch and release would swallow the tap.
+  if (_prevMobileTabLayout !== layoutKey) {
+    grid.querySelectorAll(".m-tab-btn").forEach((el) => el.remove());
+    tabs.forEach((tab) => grid.appendChild(createMobileTabButton(tab)));
+  }
+  grid.querySelectorAll(".m-tab-btn").forEach((btn, idx) => {
     const isActive = idx === activeIdx;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `m-tab-btn${isActive ? " active" : ""}`;
-    btn.dataset.mTab = tab.id;
+    btn.classList.toggle("active", isActive);
     if (isActive) btn.setAttribute("aria-current", "page");
-    if (animate && isActive && _prevMobileTabIdx !== activeIdx && _prevMobileTabLayout === layoutKey) {
-      btn.classList.add("bouncing");
+    else btn.removeAttribute("aria-current");
+    if (animate) {
+      btn.classList.toggle("bouncing", isActive && _prevMobileTabIdx !== activeIdx && _prevMobileTabLayout === layoutKey);
     }
-    const badgeHtml = tab.badge > 0 ? `<span class="m-tab-badge">${tab.badge}</span>` : "";
-    btn.innerHTML = `
-      <span class="m-tab-ico" aria-hidden="true">${tab.icon}${badgeHtml}</span>
-      <span class="m-tab-lbl">${esc(tab.label)}</span>
-    `;
-    btn.addEventListener("click", () => {
-      const targetView = tab.id === "albums" && LIBRARY_VIEWS.has(state.view) ? state.view : tab.id;
-      if (state.view === targetView) {
-        const canvas = $("mainCanvas");
-        if (canvas) canvas.scrollTo({ top: 0, behavior: "smooth" });
-        return;
-      }
-      navigate(tab.id);
-    });
-    grid.appendChild(btn);
+    const badge = btn.querySelector(".m-tab-badge");
+    const count = tabs[idx].badge || 0;
+    badge.textContent = String(count);
+    badge.classList.toggle("hidden", count === 0);
   });
 
   if (!animate || _prevMobileTabLayout !== layoutKey) {
@@ -806,26 +817,18 @@ function syncMobileTopChrome() {
   const bar = $("mobileTopChrome");
   if (!bar || !state.user) return;
 
-  const subBackMap = {
-    albumDetail: () => ({ label: state.parentView === "home" ? "首页" : (state.parentView === "artistDetail" ? "艺人" : "专辑"), target: state.parentView || "albums", param: state.parentParam || null }),
-    artistDetail: () => ({ label: state.parentView === "home" ? "首页" : "艺人", target: state.parentView || "artists", param: null }),
-    audit: () => ({ label: "更多", target: "more", param: null }),
-    jobs: () => ({ label: "更多", target: "more", param: null }),
-    settings: () => ({ label: "更多", target: "more", param: null }),
-  };
-
-  const backResolver = subBackMap[state.view];
-  if (!backResolver) {
+  const target = navTrail.target(state.view);
+  if (!target) {
     bar.classList.add("hidden");
     bar.innerHTML = "";
     return;
   }
 
   bar.classList.remove("hidden");
-  bar.innerHTML = `<button id="mSubBackBtn" class="m-back-pill" type="button">‹ ${esc(backResolver().label)}</button>`;
+  bar.innerHTML = `<button id="mSubBackBtn" class="m-back-pill" type="button">‹ ${esc(viewLabel(target.view))}</button>`;
   $("mSubBackBtn").addEventListener("click", () => {
-    const dest = backResolver();
-    navigate(dest.target, dest.param, { isBack: true });
+    const page = navTrail.back(state.view);
+    navigate(page.view, page.param, { isBack: true, scrollTop: page.scrollTop });
   });
 }
 
@@ -833,10 +836,10 @@ function resetMobileSessionState() {
   state.activeJobsCount = 0;
   state.libSearchOpen = false;
   state.libSearchQuery = "";
-  state.parentView = null;
-  state.parentParam = null;
   state.mobileLibSearchBridge = null;
+  navTrail.clear();
   viewScrollPositions.clear();
+  auditCount = null;
   if ($("mobileLibHead")) $("mobileLibHead").innerHTML = "";
   if ($("mobileTopChrome")) $("mobileTopChrome").innerHTML = "";
   $("mobileTrackSheet")?.classList.add("hidden");
@@ -895,13 +898,10 @@ async function pollJobBadge() {
   } catch (_) {}
 }
 
-function navigate(view, param = null, { isBack = false } = {}) {
-  const prevView = state.view;
-  const prevParam = state.viewParam;
-  if ((view === "albumDetail" || view === "artistDetail") && !isBack && prevView !== view) {
-    state.parentView = prevView;
-    state.parentParam = prevParam;
-  }
+function navigate(view, param = null, { isBack = false, scrollTop = null } = {}) {
+  const left = { view: state.view, param: state.viewParam, scrollTop: viewReady ? $("mainCanvas").scrollTop : 0 };
+  if (viewReady && !DETAIL_VIEWS.has(left.view)) viewScrollPositions.set(left.view, left.scrollTop);
+  if (!isBack) navTrail.leave(left, { view, param });
   state.view = view;
   state.viewParam = param;
   state.mobileLibSearchBridge = null;
@@ -921,15 +921,19 @@ function navigate(view, param = null, { isBack = false } = {}) {
   renderMobileTabBar({ animate: true });
   syncMobileLibHeader();
   syncMobileTopChrome();
-  renderView({ restoreScroll: isBack || LIBRARY_VIEWS.has(view) });
+  const remembered = isBack || LIBRARY_VIEWS.has(view) ? viewScrollPositions.get(view) : 0;
+  renderView({ scrollTop: scrollTop ?? remembered ?? 0 });
 }
 
-async function renderView({ restoreScroll = false } = {}) {
-  const root = $("viewRoot");
+async function renderView({ scrollTop = 0 } = {}) {
+  const seq = ++renderSeq;
+  viewReady = false;
+  // A page that is still loading keeps the old element, so it cannot overwrite the one opened after it.
+  const root = $("viewRoot").cloneNode(false);
+  $("viewRoot").replaceWith(root);
   const canvas = $("mainCanvas");
   delete root.dataset.mSettingsSec;
   root.innerHTML = `<div class="empty-state">加载中…</div>`;
-  const targetView = state.view;
   try {
     if (state.view === "home") await renderHome(root);
     else if (state.view === "artists") await renderArtists(root);
@@ -947,15 +951,13 @@ async function renderView({ restoreScroll = false } = {}) {
   } catch (err) {
     root.innerHTML = `<div class="card"><div class="callout">${esc(err.message)}</div></div>`;
   }
-  if (canvas && state.view === targetView) {
-    isRestoringScroll = true;
-    const targetTop = restoreScroll ? (viewScrollPositions.get(targetView) || 0) : 0;
-    canvas.scrollTop = targetTop;
-    requestAnimationFrame(() => {
-      canvas.scrollTop = targetTop;
-      isRestoringScroll = false;
-    });
-  }
+  if (seq !== renderSeq) return;
+  canvas.scrollTop = scrollTop;
+  requestAnimationFrame(() => {
+    if (seq !== renderSeq) return;
+    canvas.scrollTop = scrollTop;
+    viewReady = true;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -968,6 +970,7 @@ async function renderHome(root) {
     apiFetch("/api/library/albums?limit=12"),
     apiFetch("/api/me/history?limit=8"),
   ]);
+  if (!root.isConnected) return; // another page was opened meanwhile
   const s = statsRes.stats;
   const hires = (s.quality_tiers && s.quality_tiers.HIRES) || 0;
   const lossless = (s.quality_tiers && s.quality_tiers.LOSSLESS) || 0;
@@ -1123,6 +1126,7 @@ async function renderArtistDetail(root, artist) {
     apiFetch(`/api/library/albums?album_artist=${encodeURIComponent(artist.name)}&limit=100`),
     apiFetch(`/api/library/tracks?album_artist=${encodeURIComponent(artist.name)}&limit=200`),
   ]);
+  if (!root.isConnected) return; // another page was opened meanwhile
   root.innerHTML = `
     <div class="hero">
       <div class="hero-cover" style="border-radius:50%;">${artist.cover_url ? `<img src="${artist.cover_url}" alt="" />` : esc(artist.name.slice(0, 1))}</div>
@@ -1177,6 +1181,7 @@ async function renderAlbums(root) {
 
 async function renderAlbumDetail(root, alb) {
   const res = await apiFetch(`/api/library/tracks?album_artist=${encodeURIComponent(alb.album_artist)}&album=${encodeURIComponent(alb.album)}&limit=200`);
+  if (!root.isConnected) return; // another page was opened meanwhile
   const tracks = res.items;
   const hasHires = tracks.some((t) => t.quality_tier === "HIRES");
   root.innerHTML = `
@@ -1253,6 +1258,7 @@ async function renderTracks(root) {
 
 async function renderFavorites(root) {
   const res = await apiFetch("/api/me/favorites");
+  if (!root.isConnected) return; // another page was opened meanwhile
   const allFavs = res.items || [];
   root.innerHTML = `
     <div class="page-head">
@@ -1998,6 +2004,7 @@ function groupItemsByAlbum(items) {
 
 async function renderSubscriptions(root) {
   const res = await apiFetch("/api/subscriptions");
+  if (!root.isConnected) return; // another page was opened meanwhile
   let subs = Array.isArray(res.items) ? res.items : [];
   let autoStorefronts = Array.isArray(res.auto_storefronts) && res.auto_storefronts.length ? res.auto_storefronts : ["US"];
   const subTimers = [];
@@ -2900,7 +2907,9 @@ async function renderAudit(root) {
   let metaResult = ""; // outcome of the last backfill, kept visible after the toast is gone
 
   const draw = () => {
+    if (!root.isConnected) return; // another page was opened meanwhile
     const sm = report.summary;
+    rememberAuditCount(sm);
     const sc = sm.source_counts || {};
     const appleCnt = (sc.apple_native || 0) + (sc.apple_like || 0);
     const ru = report.region_upgrade || {};
@@ -3452,6 +3461,7 @@ async function renderJobs(root) {
   };
   const draw = async () => {
     const [sumRes, listRes] = await Promise.all([apiFetch("/api/jobs/summary"), apiFetch("/api/jobs?limit=120")]);
+    if (!root.isConnected) return; // another page was opened meanwhile
     const sm = sumRes.summary;
     const active = sm.queued + sm.running;
     state.activeJobsCount = active;
@@ -3971,6 +3981,7 @@ async function renderSettings(root) {
     apiFetch("/api/users"),
     apiFetch("/api/api-tokens"),
   ]);
+  if (!root.isConnected) return; // another page was opened meanwhile
   const s = setRes.settings;
   state.settings = s;
   const initSec = (state.viewParam && state.viewParam.section) || "accounts";
@@ -5010,23 +5021,31 @@ async function renderMore(root) {
         if (btn.isConnected) btn.disabled = false;
       }
     });
-    apiFetch("/api/audit/report?limit=1&meta_limit=1")
-      .then((rep) => {
-        const badge = $("moreAuditBadge");
-        if (!badge || !rep || !rep.summary) return;
-        const sm = rep.summary;
-        const pendingTotal =
-          Number(sm.upgrade_candidates_count || 0)
-          + Number(sm.duplicate_groups_count || 0)
-          + Number(sm.path_mismatch_count || 0)
-          + Number(sm.missing_metadata_count || 0);
-        if (pendingTotal > 0) {
-          badge.textContent = `${pendingTotal} 项可优化`;
-          badge.classList.remove("hidden");
-        }
-      })
-      .catch(() => {});
+    showAuditBadge();
   }
+}
+
+const AUDIT_COUNT_TTL_MS = 10 * 60 * 1000;
+let auditCount = null; // { total, at }: counting goes through the whole library, so not on every visit
+
+function rememberAuditCount(summary) {
+  const total = ["upgrade_candidates_count", "duplicate_groups_count", "path_mismatch_count", "missing_metadata_count"]
+    .reduce((sum, key) => sum + Number(summary[key] || 0), 0);
+  auditCount = { total, at: Date.now() };
+}
+
+async function showAuditBadge() {
+  if (!auditCount || Date.now() - auditCount.at > AUDIT_COUNT_TTL_MS) {
+    try {
+      rememberAuditCount((await apiFetch("/api/audit/report?limit=1&meta_limit=1")).summary);
+    } catch (_) {
+      return;
+    }
+  }
+  const badge = $("moreAuditBadge");
+  if (!badge || !auditCount) return;
+  badge.textContent = `${auditCount.total} 项可优化`;
+  badge.classList.toggle("hidden", auditCount.total === 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -5384,7 +5403,7 @@ function bindGlobalEvents() {
       });
       toast(res.moved ? "标签已写回源文件并同步归正磁盘目录" : "标签已原位写回源文件", "ok");
       $("trackEditModal").classList.add("hidden");
-      renderView();
+      renderView({ scrollTop: $("mainCanvas").scrollTop });
     } catch (err) {
       msg.textContent = err.message;
     } finally {
@@ -5453,17 +5472,7 @@ function bindGlobalEvents() {
     }
   });
 
-  // Persist scroll positions per primary view & allow tapping backdrop to dismiss bottom sheets
-  const mainCanvas = $("mainCanvas");
-  if (mainCanvas) {
-    mainCanvas.addEventListener("scroll", () => {
-      if (isRestoringScroll) return;
-      if (PWA_RESTORABLE_VIEWS.has(state.view)) {
-        viewScrollPositions.set(state.view, mainCanvas.scrollTop);
-      }
-    }, { passive: true });
-  }
-
+  // Phones: tapping beside a bottom sheet dismisses it, unless that would lose something typed into it.
   [
     ["accountModal", closeAccountModal],
     ["trackEditModal", () => $("trackEditModal").classList.add("hidden")],
@@ -5471,14 +5480,23 @@ function bindGlobalEvents() {
     ["emptyTrashModal", closeEmptyTrashModal],
     ["accEditModal", closeAccountEditor],
     ["mobileTrackSheet", () => $("mobileTrackSheet").classList.add("hidden")],
-  ].forEach(([id, closer]) => {
-    const el = $(id);
-    if (el) {
-      el.addEventListener("click", (ev) => {
-        if (ev.target === el) closer();
-      });
-    }
+  ].forEach(([id, closer]) => bindBackdropDismiss($(id), closer));
+}
+
+/** The press must begin on the backdrop too: selecting text in a field may well end outside the sheet. */
+function bindBackdropDismiss(el, closer) {
+  let pressedOutside = false;
+  let edited = false;
+  el.addEventListener("pointerdown", (ev) => { pressedOutside = ev.target === el; });
+  el.addEventListener("input", () => { edited = true; });
+  el.addEventListener("click", (ev) => {
+    if (ev.target !== el || !pressedOutside || !isMobileViewport()) return;
+    if (edited) toast("有未保存的修改，请点「取消」或「×」关闭", "warn");
+    else closer();
   });
+  new MutationObserver(() => {
+    if (el.classList.contains("hidden")) edited = false;
+  }).observe(el, { attributes: true, attributeFilter: ["class"] });
 }
 
 async function boot() {

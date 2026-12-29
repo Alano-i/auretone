@@ -220,7 +220,7 @@ class ParseUrlRequest(BaseModel):
     url: str
 
 
-_FRONTEND_FINGERPRINT_FILES = ("index.html", "styles.css", "app.js", "player.js", "manifest.webmanifest")
+_FRONTEND_FINGERPRINT_FILES = ("index.html", "styles.css", "app.js", "nav.js", "player.js", "manifest.webmanifest")
 
 
 class _FrontendAssetCache:

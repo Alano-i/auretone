@@ -1973,6 +1973,8 @@ input[type="range"] { accent-color: var(--accent); cursor: pointer; }
 
 @media (max-width: 860px) {
   * { -webkit-tap-highlight-color: transparent; }
+  html { touch-action: manipulation; } /* pinch zoom stays, quick taps on "next" do not zoom */
+  .track-row .pill-spec { display: none; } /* leaves the room to the song title; the track sheet shows it */
 
   /* Prevent iOS Safari auto-zoom on input focus */
   input[type="text"],
