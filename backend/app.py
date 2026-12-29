@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import re
@@ -217,6 +218,94 @@ class SubscriptionOverridesRequest(BaseModel):
 
 class ParseUrlRequest(BaseModel):
     url: str
+
+
+_FRONTEND_FINGERPRINT_FILES = ("index.html", "styles.css", "app.js", "player.js", "manifest.webmanifest")
+
+
+class _FrontendAssetCache:
+    """In-memory cache of fingerprinted index.html and app.js, auto-invalidated on file mtime/size changes."""
+
+    def __init__(self, frontend_dir: Path) -> None:
+        self._dir = frontend_dir
+        self._sig: tuple[tuple[str, int, int], ...] | None = None
+        self.stamp: str = __version__
+        self.index_html: str | None = None
+        self.app_js_bytes: bytes | None = None
+
+    def refresh(self) -> None:
+        if not self._dir.is_dir():
+            return
+        cur_sig: list[tuple[str, int, int]] = []
+        for rel in _FRONTEND_FINGERPRINT_FILES:
+            fp = self._dir / rel
+            if fp.is_file():
+                st = fp.stat()
+                cur_sig.append((rel, st.st_mtime_ns, st.st_size))
+        sig_tuple = tuple(cur_sig)
+        if sig_tuple == self._sig:
+            return
+
+        digest = hashlib.sha256()
+        for rel, _, _ in sig_tuple:
+            digest.update(rel.encode("utf-8"))
+            digest.update((self._dir / rel).read_bytes())
+        stamp = f"{__version__}.{digest.hexdigest()[:8]}"
+
+        idx_file = self._dir / "index.html"
+        index_html = (
+            idx_file.read_text(encoding="utf-8").replace(f"?v={__version__}", f"?v={stamp}")
+            if idx_file.is_file()
+            else None
+        )
+        app_file = self._dir / "app.js"
+        app_js_bytes = (
+            app_file.read_text(encoding="utf-8").replace(f"?v={__version__}", f"?v={stamp}").encode("utf-8")
+            if app_file.is_file()
+            else None
+        )
+
+        self._sig = sig_tuple
+        self.stamp = stamp
+        self.index_html = index_html
+        self.app_js_bytes = app_js_bytes
+
+
+class _RevalidatingStaticFiles(StaticFiles):
+    """Ensure browsers and iOS standalone PWAs revalidate HTML/CSS/JS via ETag and content fingerprint."""
+
+    def __init__(self, *, directory: str, asset_cache: _FrontendAssetCache) -> None:
+        super().__init__(directory=directory)
+        self._asset_cache = asset_cache
+
+    async def get_response(self, path: str, scope: Any) -> Response:
+        if path == "app.js":
+            self._asset_cache.refresh()
+            payload = self._asset_cache.app_js_bytes
+            if payload is not None:
+                etag = f'"{self._asset_cache.stamp}"'
+                headers = {
+                    "Cache-Control": "no-cache",
+                    "ETag": etag,
+                    "Content-Length": str(len(payload)),
+                }
+                inm = ""
+                for k, v in scope.get("headers") or ():
+                    if k.lower() == b"if-none-match":
+                        inm = v.decode("latin-1")
+                        break
+                if inm and (etag in inm or f"W/{etag}" in inm or inm.strip() == "*"):
+                    return Response(status_code=304, headers={"Cache-Control": "no-cache", "ETag": etag})
+                method = str(scope.get("method") or "GET").upper()
+                return Response(
+                    content=b"" if method == "HEAD" else payload,
+                    media_type="text/javascript; charset=utf-8",
+                    headers=headers,
+                )
+        resp = await super().get_response(path, scope)
+        if resp.status_code == 200 and path.endswith((".js", ".css", ".html", ".webmanifest")):
+            resp.headers.setdefault("Cache-Control", "no-cache")
+        return resp
 
 
 class CreateApiTokenRequest(BaseModel):
@@ -1681,8 +1770,14 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
 
     # ---- Frontend Static Assets & SPA Entry ------------------------------
 
+    asset_cache = _FrontendAssetCache(FRONTEND_DIR)
+    asset_cache.refresh()
     if FRONTEND_DIR.is_dir():
-        app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+        app.mount(
+            "/static",
+            _RevalidatingStaticFiles(directory=str(FRONTEND_DIR), asset_cache=asset_cache),
+            name="static",
+        )
 
     # Browsers and iOS probe these well-known root paths directly; serving the
     # manifest from the root also keeps it alongside its scope of "/".
@@ -1697,13 +1792,24 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
 
     @app.get("/manifest.webmanifest", include_in_schema=False)
     def serve_manifest():
-        return FileResponse(FRONTEND_DIR / "manifest.webmanifest", media_type="application/manifest+json")
+        return FileResponse(
+            FRONTEND_DIR / "manifest.webmanifest",
+            media_type="application/manifest+json",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @app.get("/", include_in_schema=False)
     def serve_index():
-        idx = FRONTEND_DIR / "index.html"
-        if idx.is_file():
-            return FileResponse(idx, media_type="text/html; charset=utf-8")
+        asset_cache.refresh()
+        if asset_cache.index_html is not None:
+            return HTMLResponse(
+                asset_cache.index_html,
+                headers={
+                    "Cache-Control": "no-cache, no-store, must-revalidate",
+                    "Pragma": "no-cache",
+                    "Expires": "0",
+                },
+            )
         return HTMLResponse("<h1>Auretone API Ready</h1>")
 
     return app

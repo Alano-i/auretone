@@ -8,11 +8,156 @@ const state = {
   user: null,
   view: "home",
   viewParam: null,
+  parentView: null,
   favorites: new Set(),
   settings: {},
   health: null,
   jobsTimer: null,
+  activeJobsCount: 0,
+  libSearchOpen: false,
+  libSearchQuery: "",
+  mobileLibSearchBridge: null,
 };
+
+const MOBILE_ICONS = {
+  home: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V19a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9.5"/></svg>',
+  library: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="4" height="16" rx="1"/><rect x="10" y="4" width="4" height="16" rx="1"/><path d="m17 4 4 16"/></svg>',
+  discover: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>',
+  subs: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>',
+  more: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/></svg>',
+  user: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>',
+  search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+  audit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>',
+  jobs: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+  apple: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
+  sliders: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>',
+  theme: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>',
+  scan: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-6.22-8.56"/><polyline points="21 3 21 9 15 9"/></svg>',
+  close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>',
+  clearFill: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm3.54 12.12a1 1 0 0 1-1.42 1.42L12 13.41l-2.12 2.13a1 1 0 0 1-1.42-1.42L10.59 12 8.46 9.88a1 1 0 0 1 1.42-1.42L12 10.59l2.12-2.13a1 1 0 0 1 1.42 1.42L13.41 12l2.13 2.12Z"/></svg>',
+  chevronRight: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>',
+};
+
+const LIBRARY_VIEWS = new Set(["albums", "artists", "tracks", "favorites"]);
+const PWA_RESTORABLE_VIEWS = new Set(["home", "albums", "artists", "tracks", "favorites", "discover", "subscriptions", "more"]);
+const PWA_VIEW_STORAGE_KEY = "auretone_pwa_view";
+const viewScrollPositions = new Map();
+let isRestoringScroll = false;
+
+function isMobileViewport() {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia("(max-width: 860px)").matches
+    : false;
+}
+
+function isStandalonePwa() {
+  if (typeof window === "undefined") return false;
+  return Boolean(
+    (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches)
+    || window.navigator.standalone
+  );
+}
+
+function rememberPwaView(view) {
+  if (!isStandalonePwa() || !PWA_RESTORABLE_VIEWS.has(view)) return;
+  try { localStorage.setItem(PWA_VIEW_STORAGE_KEY, view); } catch (_) {}
+}
+
+function resolveInitialView() {
+  if (!isStandalonePwa()) return "home";
+  try {
+    const saved = localStorage.getItem(PWA_VIEW_STORAGE_KEY) || "";
+    if (!PWA_RESTORABLE_VIEWS.has(saved)) return "home";
+    if (saved === "subscriptions" && !isAdminUser()) return "home";
+    if (saved === "discover" && !canOndemand()) return "home";
+    return saved;
+  } catch (_) {
+    return "home";
+  }
+}
+
+/**
+ * PodSuite-dev dual-edge spring SegmentedTabs physics (LEAD [620, 40], TRAIL [170, 19]).
+ * Drives --seg-left and --seg-right without triggering DOM layout reflows.
+ */
+const _segSprings = new WeakMap();
+function bindSegmentedSprings(container, activeIdx) {
+  if (!container) return;
+  const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let rec = _segSprings.get(container);
+  if (!rec || reduced) {
+    if (rec && rec.raf) cancelAnimationFrame(rec.raf);
+    rec = {
+      left: { x: activeIdx, v: 0, target: activeIdx, k: 620, c: 40 },
+      right: { x: activeIdx + 1, v: 0, target: activeIdx + 1, k: 170, c: 19 },
+      lastIdx: activeIdx,
+      raf: 0,
+    };
+    _segSprings.set(container, rec);
+    container.style.setProperty("--seg-left", String(activeIdx));
+    container.style.setProperty("--seg-right", String(activeIdx + 1));
+    return;
+  }
+  if (rec.lastIdx === activeIdx) return;
+  const forward = activeIdx > rec.lastIdx;
+  rec.lastIdx = activeIdx;
+  if (forward) {
+    rec.right.k = 620; rec.right.c = 40;
+    rec.left.k = 170; rec.left.c = 19;
+  } else {
+    rec.left.k = 620; rec.left.c = 40;
+    rec.right.k = 170; rec.right.c = 19;
+  }
+  rec.left.target = activeIdx;
+  rec.right.target = activeIdx + 1;
+
+  if (rec.raf) cancelAnimationFrame(rec.raf);
+  let lastTs = performance.now();
+  const tick = (now) => {
+    const dt = Math.min(Math.max(0, now - lastTs) / 1000, 1 / 30) / 4;
+    lastTs = now;
+    for (let step = 0; step < 4; step += 1) {
+      rec.left.v += (-rec.left.k * (rec.left.x - rec.left.target) - rec.left.c * rec.left.v) * dt;
+      rec.left.x += rec.left.v * dt;
+      rec.right.v += (-rec.right.k * (rec.right.x - rec.right.target) - rec.right.c * rec.right.v) * dt;
+      rec.right.x += rec.right.v * dt;
+    }
+    container.style.setProperty("--seg-left", rec.left.x.toFixed(4));
+    container.style.setProperty("--seg-right", Math.max(rec.left.x + 0.12, rec.right.x).toFixed(4));
+    const settledL = Math.abs(rec.left.x - rec.left.target) < 0.002 && Math.abs(rec.left.v) < 0.02;
+    const settledR = Math.abs(rec.right.x - rec.right.target) < 0.002 && Math.abs(rec.right.v) < 0.02;
+    if (settledL && settledR) {
+      rec.left.x = rec.left.target; rec.left.v = 0;
+      rec.right.x = rec.right.target; rec.right.v = 0;
+      rec.raf = 0;
+      container.style.setProperty("--seg-left", String(rec.left.x));
+      container.style.setProperty("--seg-right", String(rec.right.x));
+      return;
+    }
+    rec.raf = requestAnimationFrame(tick);
+  };
+  rec.raf = requestAnimationFrame(tick);
+}
+
+/**
+ * PodSuite-dev visualViewport keyboard detector: hides bottom floating chrome when soft keyboard
+ * shrinks the viewport by >= 100px while ignoring pinch-zoom (>1.05) and overscroll bounce.
+ */
+function installMobileKeyboardGuard() {
+  const vv = typeof window !== "undefined" ? window.visualViewport : null;
+  if (!vv) return;
+  const update = () => {
+    const layoutH = window.innerHeight || document.documentElement.clientHeight || 0;
+    const scale = Number.isFinite(vv.scale) && vv.scale > 0 ? vv.scale : 1;
+    const visibleH = vv.height * scale;
+    const diff = Math.max(0, layoutH - visibleH);
+    const keyboardOpen = isMobileViewport() && scale <= 1.05 && diff >= 100;
+    document.documentElement.classList.toggle("mobile-keyboard-open", keyboardOpen);
+  };
+  vv.addEventListener("resize", update);
+  vv.addEventListener("scroll", update);
+  window.addEventListener("focusout", () => setTimeout(update, 80));
+}
 
 function $(id) { return document.getElementById(id); }
 
@@ -213,6 +358,69 @@ function openTrackDeleteModal(track, { container = null, tracks = null } = {}) {
     .catch(() => {});
 }
 
+function openMobileTrackActionSheet(track, onDelete) {
+  const backdrop = $("mobileTrackSheet");
+  const card = $("mobileTrackSheetCard");
+  if (!backdrop || !card) return;
+  const isAdmin = isAdminUser();
+  const loved = state.favorites.has(track.id);
+  const subParts = [track.artist, track.album].filter(Boolean).join(" · ");
+  card.innerHTML = `
+    <div class="m-action-head">
+      <div class="m-action-cover">${track.cover_url ? `<img src="${esc(track.cover_url)}" alt="" />` : "♫"}</div>
+      <div class="m-action-meta">
+        <div class="m-action-title">${esc(track.title)}</div>
+        <div class="m-action-sub">${esc(subParts || "无损曲库")}</div>
+      </div>
+      ${qualityPillHtml(track)}
+    </div>
+    <div class="m-action-list">
+      <button type="button" class="m-action-item" data-mt-act="play"><span>立即播放并展开播放器</span><span>▶</span></button>
+      <button type="button" class="m-action-item" data-mt-act="next"><span>下一首播放</span><span>⇪</span></button>
+      <button type="button" class="m-action-item" data-mt-act="fav"><span>${loved ? "取消我的收藏" : "加入我的收藏"}</span><span>${loved ? "♡" : "♥"}</span></button>
+      ${track.album ? `<button type="button" class="m-action-item" data-mt-act="album"><span>前往专辑「${esc(track.album)}」</span><span>◉</span></button>` : ""}
+      ${(track.album_artist || track.artist) ? `<button type="button" class="m-action-item" data-mt-act="artist"><span>前往艺人「${esc(track.album_artist || track.artist)}」</span><span>♪</span></button>` : ""}
+      ${isAdmin ? `
+        <button type="button" class="m-action-item" data-mt-act="edit"><span>编辑标签与路径</span><span>✎</span></button>
+        <button type="button" class="m-action-item danger" data-mt-act="delete"><span>删除曲目（移入回收站）</span><span>🗑</span></button>
+      ` : ""}
+    </div>
+  `;
+  backdrop.classList.remove("hidden");
+  const close = () => backdrop.classList.add("hidden");
+  card.querySelectorAll("[data-mt-act]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const act = btn.dataset.mtAct;
+      close();
+      if (act === "play") {
+        player.playNow(track);
+        player.openMobilePlayerSheet("cover");
+      } else if (act === "next") {
+        player.playNext(track);
+        toast(`已排至下一首：${track.title}`, "ok");
+      } else if (act === "fav") {
+        toggleFavorite(track.id);
+      } else if (act === "album") {
+        navigate("albumDetail", {
+          album: track.album,
+          album_artist: track.album_artist || track.artist || "",
+          cover_url: track.cover_url || "",
+          release_date: track.release_date || "",
+        });
+      } else if (act === "artist") {
+        navigate("artistDetail", {
+          name: track.album_artist || track.artist,
+          cover_url: track.cover_url || "",
+        });
+      } else if (act === "edit") {
+        openTrackEditModal(track);
+      } else if (act === "delete") {
+        onDelete();
+      }
+    });
+  });
+}
+
 function renderTrackList(container, tracks, { showAlbum = true, context = "playlist" } = {}) {
   container.innerHTML = "";
   if (!tracks.length) {
@@ -242,8 +450,8 @@ function renderTrackList(container, tracks, { showAlbum = true, context = "playl
         ${isAdmin ? `
           <button class="icon-btn tr-admin-inline" data-edit-track type="button" title="编辑标签与路径" aria-label="编辑标签与路径">✎</button>
           <button class="icon-btn tr-admin-inline tr-del-btn" data-delete-track type="button" title="删除曲目" aria-label="删除曲目">🗑</button>
-          <button class="icon-btn tr-more-btn" data-track-more type="button" title="更多操作" aria-label="更多操作">⋯</button>
         ` : ""}
+        <button class="icon-btn tr-more-btn" data-track-more type="button" title="更多操作" aria-label="更多操作">⋯</button>
       </div>
       <div class="tr-dur">${fmtDurationMs(t.duration_ms)}</div>
     `;
@@ -267,7 +475,8 @@ function renderTrackList(container, tracks, { showAlbum = true, context = "playl
       const moreBtn = ev.target.closest("[data-track-more]");
       if (moreBtn) {
         ev.stopPropagation();
-        openTrackMoreMenu(moreBtn, t, triggerDelete);
+        if (isMobileViewport()) openMobileTrackActionSheet(t, triggerDelete);
+        else openTrackMoreMenu(moreBtn, t, triggerDelete);
         return;
       }
       const liveIdx = tracks.findIndex((x) => x.id === t.id);
@@ -315,6 +524,7 @@ function applyVersionInfo(placeholder) {
   // Only present while the settings view is mounted.
   setInfoValue("sysAuretoneVersion", version || placeholder, !version);
   setInfoValue("sysHiroVersion", hiroOk ? h.hiro_version : h ? "不可用（未检测到可运行的 Hiro）" : placeholder, !hiroOk);
+  if (state.user) syncMobileTopChrome();
 }
 
 async function loadVersionInfo() {
@@ -359,15 +569,286 @@ async function loadTrashInfo() {
 function applyTheme(mode) {
   if (mode === "light" || mode === "dark") {
     document.documentElement.setAttribute("data-theme", mode);
+    document.documentElement.style.colorScheme = mode;
     localStorage.setItem("auretone_theme", mode);
   } else {
     document.documentElement.removeAttribute("data-theme");
+    document.documentElement.style.colorScheme = "";
     localStorage.removeItem("auretone_theme");
   }
 }
 
+function isEffectiveDarkTheme() {
+  const attr = document.documentElement.getAttribute("data-theme");
+  if (attr === "dark") return true;
+  if (attr === "light") return false;
+  return Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+}
+
+function toggleQuickTheme() {
+  const next = isEffectiveDarkTheme() ? "light" : "dark";
+  applyTheme(next);
+  toast(`已切换为${next === "dark" ? "深色" : "浅色"}主题`, "ok");
+  if (state.view === "more") renderView();
+}
+
+function openAccountModal() {
+  if (!state.user) return;
+  $("meUsername").value = state.user.username;
+  $("meDisplayName").value = state.user.display_name || "";
+  $("meCurrentPass").value = "";
+  $("meNewPass").value = "";
+  $("meMsg").textContent = "";
+  $("accountModal").classList.remove("hidden");
+  loadSubsonicCredential();
+}
+
+// ---------------------------------------------------------------------------
+// Mobile Liquid-Glass TabBar & Persistent Library Segmented Header
+// ---------------------------------------------------------------------------
+
+let _prevMobileTabIdx = 0;
+let _prevMobileTabLayout = "";
+
+function getMobileVisibleTabs() {
+  const tabs = [
+    { id: "home", label: "首页", icon: MOBILE_ICONS.home, match: ["home"] },
+    { id: "albums", label: "曲库", icon: MOBILE_ICONS.library, match: ["albums", "artists", "tracks", "favorites", "albumDetail", "artistDetail"] },
+  ];
+  if (canOndemand()) {
+    tabs.push({ id: "discover", label: "发现", icon: MOBILE_ICONS.discover, match: ["discover"] });
+  }
+  if (isAdminUser()) {
+    tabs.push({ id: "subscriptions", label: "订阅", icon: MOBILE_ICONS.subs, match: ["subscriptions"] });
+    tabs.push({
+      id: "more",
+      label: "更多",
+      icon: MOBILE_ICONS.more,
+      match: ["more", "audit", "jobs", "settings"],
+      badge: state.activeJobsCount,
+    });
+  } else {
+    tabs.push({ id: "more", label: "我的", icon: MOBILE_ICONS.user, match: ["more"] });
+  }
+  return tabs;
+}
+
+function renderMobileTabBar({ animate = true } = {}) {
+  const wrap = $("mobileTabBar");
+  const grid = $("mobileTabbarGrid");
+  const pill = $("mobileActivePill");
+  const pillFill = $("mobileActivePillFill");
+  if (!wrap || !grid || !pill || !pillFill || !state.user) return;
+
+  const tabs = getMobileVisibleTabs();
+  const layoutKey = tabs.map((t) => t.id).join("|");
+  grid.style.setProperty("--tab-count", String(tabs.length));
+
+  let activeIdx = tabs.findIndex((t) => t.match.includes(state.view));
+  if (activeIdx < 0) activeIdx = 0;
+
+  grid.querySelectorAll(".m-tab-btn").forEach((el) => el.remove());
+  tabs.forEach((tab, idx) => {
+    const isActive = idx === activeIdx;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `m-tab-btn${isActive ? " active" : ""}`;
+    btn.dataset.mTab = tab.id;
+    if (isActive) btn.setAttribute("aria-current", "page");
+    if (animate && isActive && _prevMobileTabIdx !== activeIdx && _prevMobileTabLayout === layoutKey) {
+      btn.classList.add("bouncing");
+    }
+    const badgeHtml = tab.badge > 0 ? `<span class="m-tab-badge">${tab.badge}</span>` : "";
+    btn.innerHTML = `
+      <span class="m-tab-ico" aria-hidden="true">${tab.icon}${badgeHtml}</span>
+      <span class="m-tab-lbl">${esc(tab.label)}</span>
+    `;
+    btn.addEventListener("click", () => {
+      const targetView = tab.id === "albums" && LIBRARY_VIEWS.has(state.view) ? state.view : tab.id;
+      if (state.view === targetView) {
+        const canvas = $("mainCanvas");
+        if (canvas) canvas.scrollTo({ top: 0, behavior: "smooth" });
+        return;
+      }
+      navigate(tab.id);
+    });
+    grid.appendChild(btn);
+  });
+
+  if (!animate || _prevMobileTabLayout !== layoutKey) {
+    pill.style.transition = "none";
+    grid.style.setProperty("--active-tab-index", String(activeIdx));
+    void pill.offsetWidth;
+    pill.style.transition = "";
+  } else {
+    const dist = Math.max(1, Math.abs(activeIdx - _prevMobileTabIdx));
+    const cellW = pill.offsetWidth || 68;
+    const ratio = Math.min(1, 67 / (dist * cellW));
+    pill.style.transitionTimingFunction = `cubic-bezier(0.34, ${(1 + 0.4 * ratio).toFixed(3)}, 0.64, 1)`;
+    grid.style.setProperty("--active-tab-index", String(activeIdx));
+    if (activeIdx !== _prevMobileTabIdx) {
+      pillFill.classList.remove("stretching");
+      void pillFill.offsetWidth;
+      pillFill.classList.add("stretching");
+    }
+  }
+  _prevMobileTabIdx = activeIdx;
+  _prevMobileTabLayout = layoutKey;
+}
+
+function userInitial() {
+  if (!state.user) return "U";
+  return (state.user.display_name || state.user.username || "U").slice(0, 1).toUpperCase();
+}
+
+function syncMobileLibHeader() {
+  const libHead = $("mobileLibHead");
+  const canvas = $("mainCanvas");
+  if (!libHead || !canvas) return;
+  const inLib = LIBRARY_VIEWS.has(state.view);
+  canvas.classList.toggle("is-lib-view", inLib);
+  libHead.classList.toggle("hidden", !inLib);
+  if (!inLib) return;
+
+  const segDefs = [
+    ["albums", "专辑"],
+    ["artists", "艺人"],
+    ["tracks", "歌曲"],
+    ["favorites", "收藏"],
+  ];
+  const activeIdx = Math.max(0, segDefs.findIndex(([id]) => id === state.view));
+
+  if (!libHead.querySelector("#mLibSegTabs")) {
+    libHead.innerHTML = `
+      <div id="mLibTopSlot"></div>
+      <div id="mLibSegTabs" class="seg-tabs" style="--seg-count:4;" role="tablist" aria-label="资料库分区">
+        <span class="seg-pill" aria-hidden="true"></span>
+        ${segDefs.map(([id, lbl]) => `<button class="seg-btn" data-m-lib-seg="${id}" role="tab" type="button">${lbl}</button>`).join("")}
+      </div>
+    `;
+    libHead.querySelectorAll("[data-m-lib-seg]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextView = btn.dataset.mLibSeg;
+        if (nextView !== state.view) navigate(nextView);
+      });
+    });
+  }
+
+  const segContainer = $("mLibSegTabs");
+  segContainer.querySelectorAll("[data-m-lib-seg]").forEach((btn, idx) => {
+    const active = idx === activeIdx;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  });
+  bindSegmentedSprings(segContainer, activeIdx);
+
+  const topSlot = $("mLibTopSlot");
+  const placeholders = {
+    albums: "搜索专辑或艺人（支持拼音）…",
+    artists: "筛选艺人（支持拼音如 zjl）…",
+    tracks: "搜歌名、艺人或拼音首字母（如 qhc）…",
+    favorites: "在我的收藏中搜索…",
+  };
+  if (state.libSearchOpen) {
+    const existingInput = $("mLibSearchInput");
+    if (!existingInput) {
+      topSlot.innerHTML = `
+        <div class="mobile-lib-topbar is-searching">
+          <label class="m-capsule-input">
+            <span class="m-search-prefix" aria-hidden="true">${MOBILE_ICONS.search}</span>
+            <input id="mLibSearchInput" type="search" autocomplete="off" value="${esc(state.libSearchQuery)}" placeholder="${esc(placeholders[state.view] || "搜索曲库…")}" />
+            <button id="mLibClearBtn" class="m-capsule-clear ${state.libSearchQuery ? "" : "hidden"}" type="button" aria-label="清空搜索">${MOBILE_ICONS.clearFill}</button>
+          </label>
+          <button id="mLibCloseSearchBtn" class="m-circle-btn" type="button" aria-label="关闭搜索">${MOBILE_ICONS.close}</button>
+        </div>
+      `;
+      const inp = $("mLibSearchInput");
+      const clr = $("mLibClearBtn");
+      inp.addEventListener("input", () => {
+        state.libSearchQuery = inp.value;
+        clr.classList.toggle("hidden", !inp.value);
+        if (state.mobileLibSearchBridge) state.mobileLibSearchBridge(inp.value);
+      });
+      clr.addEventListener("click", () => {
+        state.libSearchQuery = "";
+        inp.value = "";
+        clr.classList.add("hidden");
+        if (state.mobileLibSearchBridge) state.mobileLibSearchBridge("");
+        inp.focus();
+      });
+      $("mLibCloseSearchBtn").addEventListener("click", () => {
+        state.libSearchOpen = false;
+        state.libSearchQuery = "";
+        if (state.mobileLibSearchBridge) state.mobileLibSearchBridge("");
+        syncMobileLibHeader();
+      });
+    } else {
+      existingInput.placeholder = placeholders[state.view] || "搜索曲库…";
+    }
+  } else {
+    topSlot.innerHTML = `
+      <div class="mobile-lib-topbar">
+        <h1 class="mobile-lib-title">资料库</h1>
+        <div class="mobile-chrome-actions">
+          <button id="mLibOpenSearchBtn" class="m-circle-btn" type="button" aria-label="搜索资料库" title="搜索">${MOBILE_ICONS.search}</button>
+        </div>
+      </div>
+    `;
+    $("mLibOpenSearchBtn").addEventListener("click", () => {
+      state.libSearchOpen = true;
+      syncMobileLibHeader();
+      setTimeout(() => $("mLibSearchInput")?.focus(), 20);
+    });
+  }
+}
+
+function syncMobileTopChrome() {
+  const bar = $("mobileTopChrome");
+  if (!bar || !state.user) return;
+
+  const subBackMap = {
+    albumDetail: () => ({ label: state.parentView === "home" ? "首页" : (state.parentView === "artistDetail" ? "艺人" : "专辑"), target: state.parentView || "albums", param: state.parentParam || null }),
+    artistDetail: () => ({ label: state.parentView === "home" ? "首页" : "艺人", target: state.parentView || "artists", param: null }),
+    audit: () => ({ label: "更多", target: "more", param: null }),
+    jobs: () => ({ label: "更多", target: "more", param: null }),
+    settings: () => ({ label: "更多", target: "more", param: null }),
+  };
+
+  const backResolver = subBackMap[state.view];
+  if (!backResolver) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+
+  bar.classList.remove("hidden");
+  bar.innerHTML = `<button id="mSubBackBtn" class="m-back-pill" type="button">‹ ${esc(backResolver().label)}</button>`;
+  $("mSubBackBtn").addEventListener("click", () => {
+    const dest = backResolver();
+    navigate(dest.target, dest.param, { isBack: true });
+  });
+}
+
+function resetMobileSessionState() {
+  state.activeJobsCount = 0;
+  state.libSearchOpen = false;
+  state.libSearchQuery = "";
+  state.parentView = null;
+  state.parentParam = null;
+  state.mobileLibSearchBridge = null;
+  viewScrollPositions.clear();
+  if ($("mobileLibHead")) $("mobileLibHead").innerHTML = "";
+  if ($("mobileTopChrome")) $("mobileTopChrome").innerHTML = "";
+  $("mobileTrackSheet")?.classList.add("hidden");
+}
+
 function showAuthGate(needsSetup) {
+  resetMobileSessionState();
   $("appShell").classList.add("hidden");
+  $("safeTopScrim")?.classList.add("hidden");
+  $("mobileMiniPlayer")?.classList.add("hidden");
+  $("mobileTabBar")?.classList.add("hidden");
+  player.closeMobilePlayerSheet();
   $("authGate").classList.remove("hidden");
   $("setupForm").classList.toggle("hidden", !needsSetup);
   $("loginForm").classList.toggle("hidden", needsSetup);
@@ -375,12 +856,21 @@ function showAuthGate(needsSetup) {
 }
 
 function enterApp(user) {
+  resetMobileSessionState();
   state.user = user;
   $("authGate").classList.add("hidden");
   $("appShell").classList.remove("hidden");
+  $("safeTopScrim")?.classList.remove("hidden");
+  $("mobileMiniPlayer")?.classList.remove("hidden");
+  $("mobileTabBar")?.classList.remove("hidden");
   $("userDisplayName").textContent = user.display_name || user.username;
   $("userRoleLabel").textContent = user.role === "admin" ? "管理员" : "成员";
-  $("userAvatar").textContent = (user.display_name || user.username || "U").slice(0, 1).toUpperCase();
+  $("userAvatar").textContent = userInitial();
+  const badge = $("jobsBadge");
+  if (badge) {
+    badge.textContent = "0";
+    badge.classList.add("hidden");
+  }
 
   const isAdmin = user.role === "admin";
   document.querySelectorAll(".admin-only").forEach((el) => el.classList.toggle("hidden", !isAdmin));
@@ -388,7 +878,8 @@ function enterApp(user) {
 
   loadFavorites();
   if (isAdmin) pollJobBadge();
-  navigate("home");
+  renderMobileTabBar({ animate: false });
+  navigate(resolveInitialView());
 }
 
 async function pollJobBadge() {
@@ -396,15 +887,26 @@ async function pollJobBadge() {
   try {
     const res = await apiFetch("/api/jobs/summary");
     const active = (res.summary.queued || 0) + (res.summary.running || 0);
+    state.activeJobsCount = active;
     const badge = $("jobsBadge");
     badge.textContent = String(active);
     badge.classList.toggle("hidden", active === 0);
+    renderMobileTabBar({ animate: false });
   } catch (_) {}
 }
 
-function navigate(view, param = null) {
+function navigate(view, param = null, { isBack = false } = {}) {
+  const prevView = state.view;
+  const prevParam = state.viewParam;
+  if ((view === "albumDetail" || view === "artistDetail") && !isBack && prevView !== view) {
+    state.parentView = prevView;
+    state.parentParam = prevParam;
+  }
   state.view = view;
   state.viewParam = param;
+  state.mobileLibSearchBridge = null;
+  rememberPwaView(view);
+
   if (state.jobsTimer) {
     clearTimeout(state.jobsTimer);
     state.jobsTimer = null;
@@ -416,12 +918,18 @@ function navigate(view, param = null) {
   document.querySelectorAll(".nav-item").forEach((b) => {
     b.classList.toggle("active", b.dataset.view === view || (view === "albumDetail" && b.dataset.view === "albums") || (view === "artistDetail" && b.dataset.view === "artists"));
   });
-  renderView();
+  renderMobileTabBar({ animate: true });
+  syncMobileLibHeader();
+  syncMobileTopChrome();
+  renderView({ restoreScroll: isBack || LIBRARY_VIEWS.has(view) });
 }
 
-async function renderView() {
+async function renderView({ restoreScroll = false } = {}) {
   const root = $("viewRoot");
+  const canvas = $("mainCanvas");
+  delete root.dataset.mSettingsSec;
   root.innerHTML = `<div class="empty-state">加载中…</div>`;
+  const targetView = state.view;
   try {
     if (state.view === "home") await renderHome(root);
     else if (state.view === "artists") await renderArtists(root);
@@ -435,8 +943,18 @@ async function renderView() {
     else if (state.view === "audit") await renderAudit(root);
     else if (state.view === "jobs") await renderJobs(root);
     else if (state.view === "settings") await renderSettings(root);
+    else if (state.view === "more") await renderMore(root);
   } catch (err) {
     root.innerHTML = `<div class="card"><div class="callout">${esc(err.message)}</div></div>`;
+  }
+  if (canvas && state.view === targetView) {
+    isRestoringScroll = true;
+    const targetTop = restoreScroll ? (viewScrollPositions.get(targetView) || 0) : 0;
+    canvas.scrollTop = targetTop;
+    requestAnimationFrame(() => {
+      canvas.scrollTop = targetTop;
+      isRestoringScroll = false;
+    });
   }
 }
 
@@ -474,7 +992,7 @@ async function renderHome(root) {
     </div>
     <section id="homeHistorySec" class="${histRes.items.length ? "" : "hidden"}">
       <div class="section-head"><h2 class="section-title">最近播放</h2></div>
-      <div class="card"><div id="homeHistoryList" class="track-list"></div></div>
+      <div class="card m-flat-card"><div id="homeHistoryList" class="track-list"></div></div>
     </section>
     <section>
       <div class="section-head">
@@ -588,8 +1106,16 @@ async function renderArtists(root) {
       box.appendChild(card);
     });
   };
-  bindDebouncedSearch($("artistSearchInput"), load);
-  await load();
+  const cancelArtistDebounce = bindDebouncedSearch($("artistSearchInput"), load);
+  state.mobileLibSearchBridge = (val) => {
+    cancelArtistDebounce();
+    const inp = $("artistSearchInput");
+    if (inp) inp.value = val;
+    load(val);
+  };
+  const initQ = state.libSearchOpen ? state.libSearchQuery : "";
+  if (initQ && $("artistSearchInput")) $("artistSearchInput").value = initQ;
+  await load(initQ);
 }
 
 async function renderArtistDetail(root, artist) {
@@ -637,8 +1163,16 @@ async function renderAlbums(root) {
     if (curReq !== reqSeq || !$("albumGrid")) return;
     renderAlbumCards($("albumGrid"), res.items);
   };
-  bindDebouncedSearch($("albumSearchInput"), load);
-  await load();
+  const cancelAlbumDebounce = bindDebouncedSearch($("albumSearchInput"), load);
+  state.mobileLibSearchBridge = (val) => {
+    cancelAlbumDebounce();
+    const inp = $("albumSearchInput");
+    if (inp) inp.value = val;
+    load(val);
+  };
+  const initQ = state.libSearchOpen ? state.libSearchQuery : "";
+  if (initQ && $("albumSearchInput")) $("albumSearchInput").value = initQ;
+  await load(initQ);
 }
 
 async function renderAlbumDetail(root, alb) {
@@ -665,18 +1199,18 @@ async function renderAlbumDetail(root, alb) {
 
 async function renderTracks(root) {
   let tier = "";
-  let q = "";
+  let q = state.libSearchOpen ? state.libSearchQuery : "";
   root.innerHTML = `
     <div class="page-head">
       <h1 class="page-title">全部歌曲</h1>
       <div class="toolbar">
-        <input type="text" id="trackSearch" placeholder="搜索歌名 / 艺人 / 专辑（支持拼音如 qhc）…" style="width:280px;" />
+        <input type="text" id="trackSearch" value="${esc(q)}" placeholder="搜索歌名 / 艺人 / 专辑（支持拼音如 qhc）…" style="width:280px;" />
         <button class="btn btn-sm btn-primary" data-tier="" type="button">全部</button>
         <button class="btn btn-sm" data-tier="HIRES" type="button">24-bit Hi-Res</button>
         <button class="btn btn-sm" data-tier="LOSSLESS" type="button">无损</button>
       </div>
     </div>
-    <div class="card">
+    <div class="card m-flat-card">
       <div class="card-head">
         <span class="page-sub" id="trackCountLabel">—</span>
         <button class="btn btn-sm btn-primary" id="playFilteredBtn" type="button">▶ 播放当前列表</button>
@@ -697,10 +1231,17 @@ async function renderTracks(root) {
   const cancelTrackDebounce = bindDebouncedSearch($("trackSearch"), () => load(), {
     onImmediateInput: (val) => { q = val; },
   });
+  state.mobileLibSearchBridge = (val) => {
+    cancelTrackDebounce();
+    q = val;
+    const inp = $("trackSearch");
+    if (inp) inp.value = val;
+    load();
+  };
   root.querySelectorAll("[data-tier]").forEach((btn) => {
     btn.addEventListener("click", () => {
       cancelTrackDebounce();
-      q = $("trackSearch").value;
+      q = state.libSearchOpen ? state.libSearchQuery : $("trackSearch").value;
       tier = btn.dataset.tier;
       root.querySelectorAll("[data-tier]").forEach((b) => b.classList.toggle("btn-primary", b === btn));
       load();
@@ -712,18 +1253,29 @@ async function renderTracks(root) {
 
 async function renderFavorites(root) {
   const res = await apiFetch("/api/me/favorites");
+  const allFavs = res.items || [];
   root.innerHTML = `
     <div class="page-head">
       <div>
         <h1 class="page-title">我的收藏</h1>
-        <p class="page-sub">当前账号（${esc(state.user.display_name)}）专属收藏 · 共 ${res.items.length} 首</p>
+        <p class="page-sub" id="favSubCount">当前账号（${esc(state.user.display_name)}）专属收藏 · 共 ${allFavs.length} 首</p>
       </div>
-      ${res.items.length ? `<button class="btn btn-primary" id="playFavAll" type="button">▶ 播放全部收藏</button>` : ""}
+      ${allFavs.length ? `<button class="btn btn-primary" id="playFavAll" type="button">▶ 播放全部收藏</button>` : ""}
     </div>
-    <div class="card"><div id="favTrackList" class="track-list"></div></div>
+    <div class="card m-flat-card"><div id="favTrackList" class="track-list"></div></div>
   `;
-  if (res.items.length) $("playFavAll").addEventListener("click", () => player.playList(res.items, 0));
-  renderTrackList($("favTrackList"), res.items);
+  let filteredFavs = allFavs;
+  const applyFavFilter = (rawQ) => {
+    const kw = String(rawQ || "").trim().toLowerCase();
+    filteredFavs = !kw
+      ? allFavs
+      : allFavs.filter((t) => [t.title, t.artist, t.album, t.search_pinyin].some((f) => String(f || "").toLowerCase().includes(kw)));
+    const box = $("favTrackList");
+    if (box) renderTrackList(box, filteredFavs);
+  };
+  state.mobileLibSearchBridge = applyFavFilter;
+  if (allFavs.length) $("playFavAll").addEventListener("click", () => player.playList(filteredFavs.length ? filteredFavs : allFavs, 0));
+  applyFavFilter(state.libSearchOpen ? state.libSearchQuery : "");
 }
 
 // ---------------------------------------------------------------------------
@@ -988,7 +1540,7 @@ async function renderDiscover(root) {
       </div>
     </div>
 
-    <div class="card">
+    <div class="card m-flat-card">
       <div class="card-head"><h3 class="card-title">粘贴 Apple Music 链接导入</h3></div>
       <div class="toolbar">
         <input type="text" id="urlInput" class="grow" placeholder="https://music.apple.com/us/album/... 或 playlist / artist / song 链接" />
@@ -997,7 +1549,7 @@ async function renderDiscover(root) {
       <div id="urlPreviewBox"></div>
     </div>
 
-    <div class="card">
+    <div class="card m-flat-card">
       <div class="card-head"><h3 class="card-title">搜索 Apple Music</h3></div>
       <div class="toolbar">
         <input type="text" id="appleSearchInput" class="grow" placeholder="搜歌名、歌手或歌单，例如 周杰伦 七里香" />
@@ -1014,7 +1566,7 @@ async function renderDiscover(root) {
       <div id="appleSearchResults"></div>
     </div>
 
-    <section class="card" id="discoverHub" aria-label="官方榜单与精选歌单广场">
+    <section class="card m-flat-card" id="discoverHub" aria-label="官方榜单与精选歌单广场">
       <div class="card-head">
         <h3 class="card-title">官方榜单 &amp; 精选歌单广场</h3>
         <label class="discover-region">逛榜地区 <select id="discoverSfSelect"></select></label>
@@ -1495,7 +2047,7 @@ async function renderSubscriptions(root) {
       <button class="btn btn-primary" id="enqAllSubsBtn" type="button">全部待下载后台入队</button>
     </div>
 
-    <div class="card">
+    <div class="card m-flat-card">
       <div class="card-head"><h3 class="card-title">新增歌手订阅</h3></div>
       <div class="toolbar">
         <input type="text" id="subArtistQuery" class="grow" placeholder="搜索歌手，例如 周杰伦 / 林俊杰 / 陈奕迅" />
@@ -1527,7 +2079,7 @@ async function renderSubscriptions(root) {
       <div id="subSearchResults" style="display:flex;flex-direction:column;gap:6px;"></div>
     </div>
 
-    <div class="card">
+    <div class="card m-flat-card">
       <div class="card-head"><h3 class="card-title" id="subListHeading">已订阅歌手（${subs.length}）</h3></div>
       <div id="subListBox" style="display:flex;flex-direction:column;gap:10px;"></div>
     </div>
@@ -2411,11 +2963,19 @@ async function renderAudit(root) {
         ` : ""}
       </div>
 
-      <div class="tabs-bar">
+      <div class="tabs-bar d-only">
         <button class="btn btn-sm ${activeTab === "upgrade" ? "btn-primary" : ""}" data-atab="upgrade" type="button">① 来源体检与 Apple 洗版 (${sm.upgrade_candidates_count})</button>
         <button class="btn btn-sm ${activeTab === "duplicates" ? "btn-primary" : ""}" data-atab="duplicates" type="button">② 同曲去重留高配 (${sm.duplicate_groups_count})</button>
         <button class="btn btn-sm ${activeTab === "paths" ? "btn-primary" : ""}" data-atab="paths" type="button">③ 路径待归正 (${sm.path_mismatch_count})</button>
         <button class="btn btn-sm ${activeTab === "metadata" ? "btn-primary" : ""}" data-atab="metadata" type="button">④ 元数据缺失 (${sm.missing_metadata_count})</button>
+      </div>
+
+      <div id="auditMobileSeg" class="seg-tabs m-only" style="--seg-count:4;" role="tablist" aria-label="体检分类">
+        <span class="seg-pill" aria-hidden="true"></span>
+        <button class="seg-btn ${activeTab === "upgrade" ? "active" : ""}" data-atab="upgrade" role="tab" type="button">洗版 (${sm.upgrade_candidates_count})</button>
+        <button class="seg-btn ${activeTab === "duplicates" ? "active" : ""}" data-atab="duplicates" role="tab" type="button">去重 (${sm.duplicate_groups_count})</button>
+        <button class="seg-btn ${activeTab === "paths" ? "active" : ""}" data-atab="paths" role="tab" type="button">归正 (${sm.path_mismatch_count})</button>
+        <button class="seg-btn ${activeTab === "metadata" ? "active" : ""}" data-atab="metadata" role="tab" type="button">缺项 (${sm.missing_metadata_count})</button>
       </div>
 
       <div id="auditTabBody"></div>
@@ -2432,6 +2992,8 @@ async function renderAudit(root) {
         draw();
       })
     );
+    const auditTabsOrder = ["upgrade", "duplicates", "paths", "metadata"];
+    bindSegmentedSprings($("auditMobileSeg"), Math.max(0, auditTabsOrder.indexOf(activeTab)));
     root.querySelectorAll("[data-atab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         activeTab = btn.dataset.atab;
@@ -2892,9 +3454,11 @@ async function renderJobs(root) {
     const [sumRes, listRes] = await Promise.all([apiFetch("/api/jobs/summary"), apiFetch("/api/jobs?limit=120")]);
     const sm = sumRes.summary;
     const active = sm.queued + sm.running;
+    state.activeJobsCount = active;
     pollDelay = active > 0 ? 2000 : 8000;
     $("jobsBadge").textContent = String(active);
     $("jobsBadge").classList.toggle("hidden", active === 0);
+    renderMobileTabBar({ animate: false });
 
     root.innerHTML = `
       <div class="page-head">
@@ -3409,11 +3973,21 @@ async function renderSettings(root) {
   ]);
   const s = setRes.settings;
   state.settings = s;
+  const initSec = (state.viewParam && state.viewParam.section) || "accounts";
+  root.dataset.mSettingsSec = initSec;
+  const settingsSecOrder = ["accounts", "policy", "users"];
 
   root.innerHTML = `
     <div class="page-head"><h1 class="page-title">设置、多区账号池与用户管理</h1></div>
 
-    <div class="card">
+    <div id="settingsMobileSeg" class="seg-tabs m-only" style="--seg-count:3;" role="tablist" aria-label="设置分区">
+      <span class="seg-pill" aria-hidden="true"></span>
+      <button class="seg-btn ${initSec === "accounts" ? "active" : ""}" data-m-set-sec="accounts" role="tab" type="button">多区账号池</button>
+      <button class="seg-btn ${initSec === "policy" ? "active" : ""}" data-m-set-sec="policy" role="tab" type="button">策略与系统</button>
+      <button class="seg-btn ${initSec === "users" ? "active" : ""}" data-m-set-sec="users" role="tab" type="button">成员与令牌</button>
+    </div>
+
+    <div class="card" data-settings-group="accounts">
       <div class="card-head">
         <h3 class="card-title">多区 Apple Music 账号池（<span id="accCount">0</span>）</h3>
         <div class="row-actions">
@@ -3441,7 +4015,7 @@ async function renderSettings(root) {
       <div id="accListBox" class="acc-list"></div>
     </div>
 
-    <div class="card">
+    <div class="card" data-settings-group="policy">
       <div class="card-head">
         <h3 class="card-title">下载、格式与元数据策略</h3>
         <div class="row-actions">
@@ -3530,7 +4104,7 @@ async function renderSettings(root) {
       <div><button class="btn btn-primary" id="saveSettingsBtn" type="button">保存全局配置</button></div>
     </div>
 
-    <div class="card" id="fastPlayCard">
+    <div class="card" id="fastPlayCard" data-settings-group="policy">
       <div class="card-head"><h3 class="card-title">在线点播提速与专辑自动补全</h3></div>
       <div class="field fastplay-toggle">
         <label class="switch switch-title">
@@ -3569,7 +4143,7 @@ async function renderSettings(root) {
       <div><button class="btn btn-primary" id="saveFastPlayBtn" type="button">保存点播配置</button></div>
     </div>
 
-    <div class="card" id="publicUrlCard">
+    <div class="card" id="publicUrlCard" data-settings-group="users">
       <div class="card-head"><h3 class="card-title">对外访问地址</h3></div>
       <form id="publicUrlForm" class="auth-form" autocomplete="off">
         <label class="field">
@@ -3585,7 +4159,7 @@ async function renderSettings(root) {
       </form>
     </div>
 
-    <div class="card" id="usersManageCard">
+    <div class="card" id="usersManageCard" data-settings-group="users">
       <div class="card-head"><h3 class="card-title">多用户管理（<span id="userCount">${usrRes.users.length}</span>）</h3></div>
       <form id="createUserForm" class="user-create-form" autocomplete="off">
         <div class="user-create-grid">
@@ -3624,7 +4198,7 @@ async function renderSettings(root) {
       <div id="userListBox" class="user-list"></div>
     </div>
 
-    <div class="card">
+    <div class="card" data-settings-group="users">
       <div class="card-head"><h3 class="card-title">外部 API 令牌（Bot 巡检 / 建库接入 · ${(tokRes.tokens || []).filter((t) => !t.is_revoked).length} 有效）</h3></div>
       <div class="callout info">
         支持两档最小权限令牌：<span class="code-inline">at_ro_</span>（只读巡检，仅限 GET）与 <span class="code-inline">at_rw_</span>（受控建库读写：可搜歌、订阅、入队下载、重试与扫盘，但永久禁止碰用户、令牌、多区账号池与全局设置）。明文仅签发瞬间展示一次。
@@ -3641,7 +4215,7 @@ async function renderSettings(root) {
       <div id="tokListBox" style="display:flex;flex-direction:column;gap:8px;"></div>
     </div>
 
-    <div class="card">
+    <div class="card" data-settings-group="policy">
       <div class="card-head"><h3 class="card-title">系统与版本</h3></div>
       <dl class="info-list">
         <div class="info-row"><dt>Auretone 版本</dt><dd id="sysAuretoneVersion"></dd></div>
@@ -3659,6 +4233,18 @@ async function renderSettings(root) {
   `;
   loadVersionInfo();
   loadTrashInfo();
+
+  const setSegEl = $("settingsMobileSeg");
+  bindSegmentedSprings(setSegEl, Math.max(0, settingsSecOrder.indexOf(initSec)));
+  setSegEl.querySelectorAll("[data-m-set-sec]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sec = btn.dataset.mSetSec;
+      root.dataset.mSettingsSec = sec;
+      const idx = Math.max(0, settingsSecOrder.indexOf(sec));
+      setSegEl.querySelectorAll(".seg-btn").forEach((b, i) => b.classList.toggle("active", i === idx));
+      bindSegmentedSprings(setSegEl, idx);
+    });
+  });
 
   $("emptyTrashBtn").addEventListener("click", () => {
     const info = state.trashInfo;
@@ -4288,6 +4874,162 @@ async function renderSettings(root) {
 }
 
 // ---------------------------------------------------------------------------
+// Views: Mobile "More / My" Hub (PodSuite-dev Grouped Entry Style)
+// ---------------------------------------------------------------------------
+
+async function renderMore(root) {
+  const isAdmin = isAdminUser();
+  const darkNow = isEffectiveDarkTheme();
+  const ver = state.health && state.health.version ? `v${state.health.version}` : "";
+  const disp = state.user ? (state.user.display_name || state.user.username) : "用户";
+  const uname = state.user ? state.user.username : "";
+
+  root.innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">${isAdmin ? "更多" : "我的"}</h1>
+        <p class="page-sub">${isAdmin ? "曲库体检、后台任务、多区账号与个人安全" : "个人账号安全与 OpenSubsonic 播放器接入"}</p>
+      </div>
+    </div>
+
+    <div class="more-page">
+      <div class="more-group-card">
+        <button class="more-item" id="moreAccountBtn" type="button">
+          <span class="more-ico" aria-hidden="true">${MOBILE_ICONS.user}</span>
+          <span class="more-copy">
+            <span class="more-title">
+              <span>${esc(disp)}</span>
+              <span class="code-inline">@${esc(uname)}</span>
+              <span class="pill ${isAdmin ? "hires" : "neutral"}">${isAdmin ? "管理员" : "成员"}</span>
+            </span>
+            <span class="more-desc">修改密码 · 查看 OpenSubsonic / Arpeggi 专用口令</span>
+          </span>
+          <span class="more-chev" aria-hidden="true">${MOBILE_ICONS.chevronRight}</span>
+        </button>
+
+        <button class="more-item" id="moreThemeBtn" type="button">
+          <span class="more-ico" aria-hidden="true">${MOBILE_ICONS.theme}</span>
+          <span class="more-copy">
+            <span class="more-title">外观主题</span>
+            <span class="more-desc">当前：${darkNow ? "深色模式（OLED 暗黑毛玻璃）" : "浅色模式（Apple Music 雾白）"}</span>
+          </span>
+          <span class="more-chev" aria-hidden="true">${MOBILE_ICONS.chevronRight}</span>
+        </button>
+      </div>
+
+      ${isAdmin ? `
+        <div class="more-group-card">
+          <button class="more-item" data-more-nav="audit" type="button">
+            <span class="more-ico" aria-hidden="true">${MOBILE_ICONS.audit}</span>
+            <span class="more-copy">
+              <span class="more-title">
+                <span>曲库体检中心</span>
+                <span id="moreAuditBadge" class="pill warn hidden"></span>
+              </span>
+              <span class="more-desc">Apple 原版洗版 · 同曲去重 · 路径归正 · 缺失封面歌词回填</span>
+            </span>
+            <span class="more-chev" aria-hidden="true">${MOBILE_ICONS.chevronRight}</span>
+          </button>
+
+          <button class="more-item" data-more-nav="jobs" type="button">
+            <span class="more-ico" aria-hidden="true">${MOBILE_ICONS.jobs}</span>
+            <span class="more-copy">
+              <span class="more-title">
+                <span>后台下载任务</span>
+                ${state.activeJobsCount > 0 ? `<span class="pill ok">${state.activeJobsCount} 活跃</span>` : `<span class="pill neutral">空闲</span>`}
+              </span>
+              <span class="more-desc">查看实时下载封装进度、失败重试与已完成队列</span>
+            </span>
+            <span class="more-chev" aria-hidden="true">${MOBILE_ICONS.chevronRight}</span>
+          </button>
+
+          <button class="more-item" id="moreQuickScanBtn" type="button">
+            <span class="more-ico" aria-hidden="true">${MOBILE_ICONS.scan}</span>
+            <span class="more-copy">
+              <span class="more-title">增量扫描 /music 曲库</span>
+              <span class="more-desc">立即扫描新拷入的无损音频并刷新拼音检索索引</span>
+            </span>
+            <span class="more-chev" aria-hidden="true">${MOBILE_ICONS.chevronRight}</span>
+          </button>
+        </div>
+
+        <div class="more-group-card">
+          <button class="more-item" data-more-sec="accounts" type="button">
+            <span class="more-ico" aria-hidden="true">${MOBILE_ICONS.apple}</span>
+            <span class="more-copy">
+              <span class="more-title">多区 Apple Music 账号池</span>
+              <span class="more-desc">网页双重认证登录、优先级排序与会话存活检测</span>
+            </span>
+            <span class="more-chev" aria-hidden="true">${MOBILE_ICONS.chevronRight}</span>
+          </button>
+
+          <button class="more-item" data-more-sec="policy" type="button">
+            <span class="more-ico" aria-hidden="true">${MOBILE_ICONS.sliders}</span>
+            <span class="more-copy">
+              <span class="more-title">下载、格式与歌词策略</span>
+              <span class="more-desc">ALAC/FLAC 格式、歌词繁体转简体、在线点播提速与回收站</span>
+            </span>
+            <span class="more-chev" aria-hidden="true">${MOBILE_ICONS.chevronRight}</span>
+          </button>
+
+          <button class="more-item" data-more-sec="users" type="button">
+            <span class="more-ico" aria-hidden="true">${MOBILE_ICONS.user}</span>
+            <span class="more-copy">
+              <span class="more-title">家庭成员与 API 令牌</span>
+              <span class="more-desc">多用户权限、对外访问地址与外部自动化接入令牌</span>
+            </span>
+            <span class="more-chev" aria-hidden="true">${MOBILE_ICONS.chevronRight}</span>
+          </button>
+        </div>
+      ` : ""}
+
+      <div class="more-footer">Auretone ${esc(ver)} · Multi-Region Lossless Music</div>
+    </div>
+  `;
+
+  $("moreAccountBtn").addEventListener("click", openAccountModal);
+  $("moreThemeBtn").addEventListener("click", toggleQuickTheme);
+
+  if (isAdmin) {
+    root.querySelectorAll("[data-more-nav]").forEach((btn) => {
+      btn.addEventListener("click", () => navigate(btn.dataset.moreNav));
+    });
+    root.querySelectorAll("[data-more-sec]").forEach((btn) => {
+      btn.addEventListener("click", () => navigate("settings", { section: btn.dataset.moreSec }));
+    });
+    $("moreQuickScanBtn").addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      toast("正在增量扫描 /music 曲库…", "ok");
+      try {
+        const res = await apiFetch("/api/library/scan", { method: "POST" });
+        toast(`扫盘完成：新增/更新 ${res.scan.added_or_updated} 首，共 ${res.scan.scanned} 首`, "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        if (btn.isConnected) btn.disabled = false;
+      }
+    });
+    apiFetch("/api/audit/report?limit=1&meta_limit=1")
+      .then((rep) => {
+        const badge = $("moreAuditBadge");
+        if (!badge || !rep || !rep.summary) return;
+        const sm = rep.summary;
+        const pendingTotal =
+          Number(sm.upgrade_candidates_count || 0)
+          + Number(sm.duplicate_groups_count || 0)
+          + Number(sm.path_mismatch_count || 0)
+          + Number(sm.missing_metadata_count || 0);
+        if (pendingTotal > 0) {
+          badge.textContent = `${pendingTotal} 项可优化`;
+          badge.classList.remove("hidden");
+        }
+      })
+      .catch(() => {});
+  }
+}
+
+// ---------------------------------------------------------------------------
 // OpenSubsonic Client Access (account modal)
 // ---------------------------------------------------------------------------
 
@@ -4566,15 +5308,7 @@ function bindGlobalEvents() {
   });
 
   // Self-service account/username/password modal
-  $("accountModalBtn").addEventListener("click", () => {
-    $("meUsername").value = state.user.username;
-    $("meDisplayName").value = state.user.display_name || "";
-    $("meCurrentPass").value = "";
-    $("meNewPass").value = "";
-    $("meMsg").textContent = "";
-    $("accountModal").classList.remove("hidden");
-    loadSubsonicCredential();
-  });
+  $("accountModalBtn").addEventListener("click", openAccountModal);
   $("accountModalClose").addEventListener("click", closeAccountModal);
   bindSubsonicPanel();
   $("logoutBtn").addEventListener("click", async () => {
@@ -4602,7 +5336,9 @@ function bindGlobalEvents() {
       state.user = res.user;
       $("subUser").textContent = res.user.username;
       $("userDisplayName").textContent = res.user.display_name || res.user.username;
-      $("userAvatar").textContent = (res.user.display_name || res.user.username).slice(0, 1).toUpperCase();
+      $("userAvatar").textContent = userInitial();
+      syncMobileTopChrome();
+      syncMobileLibHeader();
       if (passwordChanged && subsonicSynced) {
         $("meCurrentPass").value = "";
         $("meNewPass").value = "";
@@ -4716,11 +5452,39 @@ function bindGlobalEvents() {
       btn.textContent = "确认清空";
     }
   });
+
+  // Persist scroll positions per primary view & allow tapping backdrop to dismiss bottom sheets
+  const mainCanvas = $("mainCanvas");
+  if (mainCanvas) {
+    mainCanvas.addEventListener("scroll", () => {
+      if (isRestoringScroll) return;
+      if (PWA_RESTORABLE_VIEWS.has(state.view)) {
+        viewScrollPositions.set(state.view, mainCanvas.scrollTop);
+      }
+    }, { passive: true });
+  }
+
+  [
+    ["accountModal", closeAccountModal],
+    ["trackEditModal", () => $("trackEditModal").classList.add("hidden")],
+    ["trackDeleteModal", closeDeleteModal],
+    ["emptyTrashModal", closeEmptyTrashModal],
+    ["accEditModal", closeAccountEditor],
+    ["mobileTrackSheet", () => $("mobileTrackSheet").classList.add("hidden")],
+  ].forEach(([id, closer]) => {
+    const el = $(id);
+    if (el) {
+      el.addEventListener("click", (ev) => {
+        if (ev.target === el) closer();
+      });
+    }
+  });
 }
 
 async function boot() {
   const savedTheme = localStorage.getItem("auretone_theme");
   if (savedTheme) applyTheme(savedTheme);
+  installMobileKeyboardGuard();
   bindGlobalEvents();
   loadVersionInfo();
   try {
