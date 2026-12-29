@@ -2565,7 +2565,8 @@ async function renderDiscover(root) {
         });
       }
 
-      const patchItem = async (payload, okMsg) => {
+      const patchItem = async (btn, payload, okMsg) => {
+        btn.disabled = true;
         try {
           const res = await apiFetch(
             `/api/playlist-imports/${encodeURIComponent(st.id)}/items/${encodeURIComponent(it.position)}`,
@@ -2589,6 +2590,7 @@ async function renderDiscover(root) {
           renderImportPreview();
           scheduleImportPoll();
         } catch (err) {
+          btn.disabled = false;
           toast(err.message, "err");
         }
       };
@@ -2596,15 +2598,13 @@ async function renderDiscover(root) {
       const skipBtn = card.querySelector('[data-act="skip"]');
       if (skipBtn) {
         skipBtn.addEventListener("click", () => {
-          skipBtn.disabled = true;
-          patchItem({ skip: true }, `已跳过「${song.title || "曲目"}」`);
+          patchItem(skipBtn, { skip: true }, `已跳过「${song.title || "曲目"}」`);
         });
       }
       const restoreBtn = card.querySelector('[data-act="restore"]');
       if (restoreBtn) {
         restoreBtn.addEventListener("click", () => {
-          restoreBtn.disabled = true;
-          patchItem({ skip: false }, `已恢复「${song.title || "曲目"}」`);
+          patchItem(restoreBtn, { skip: false }, `已恢复「${song.title || "曲目"}」`);
         });
       }
 
@@ -2643,8 +2643,7 @@ async function renderDiscover(root) {
               </div>
             `;
             cRow.querySelector("button").addEventListener("click", (e) => {
-              e.currentTarget.disabled = true;
-              patchItem({ song: cand }, `已选定「${cand.title}」`);
+              patchItem(e.currentTarget, { song: cand }, `已选定「${cand.title}」`);
             });
             candList.appendChild(cRow);
           });
@@ -2705,8 +2704,7 @@ async function renderDiscover(root) {
                 </div>
               `;
               row.querySelector("button").addEventListener("click", (e) => {
-                e.currentTarget.disabled = true;
-                patchItem({ song: cand }, `已选定「${cand.title}」`);
+                patchItem(e.currentTarget, { song: cand }, `已选定「${cand.title}」`);
               });
               resBox.appendChild(row);
             });
@@ -3291,8 +3289,10 @@ async function renderDiscover(root) {
       pollJobBadge();
       chartDetailCache.delete(`${provider}|${chartId}`);
       if (onDone) await onDone();
+      return true;
     } catch (err) {
       toast(err.message, "err");
+      return false;
     }
   };
 
@@ -3353,7 +3353,10 @@ async function renderDiscover(root) {
       dlBtn.addEventListener("click", async () => {
         dlBtn.disabled = true;
         dlBtn.textContent = "提交中…";
-        await triggerChartDownload(provider, chartId, [song.ref_id], onAfterDownload);
+        if (await triggerChartDownload(provider, chartId, [song.ref_id], onAfterDownload) === false) {
+          dlBtn.disabled = false;
+          dlBtn.textContent = "下载";
+        }
       });
     }
 
@@ -3386,6 +3389,7 @@ async function renderDiscover(root) {
     const importId = st.importId;
     if (!isAdmin || !importId) {
       st.bannerSlot.innerHTML = "";
+      delete st.bannerSlot.dataset.bannerMode;
       st.bannerSlot.classList.add("hidden");
       return;
     }
@@ -3620,8 +3624,9 @@ async function renderDiscover(root) {
           if (r.box && r.box.checked && r.song.ref_id) refIds.push(r.song.ref_id);
         });
         if (!refIds.length) return;
-        e.currentTarget.disabled = true;
-        await triggerChartDownload(provider, chartId, refIds, () => refreshOpenChart());
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        if (await triggerChartDownload(provider, chartId, refIds, () => refreshOpenChart()) === false) btn.disabled = false;
       });
       header.querySelector('[data-chart-act="dl-all"]')?.addEventListener("click", async (e) => {
         const curSongs = (openChartState && openChartState.data && Array.isArray(openChartState.data.songs))
@@ -3629,8 +3634,9 @@ async function renderDiscover(root) {
           : songs;
         const refIds = curSongs.filter(isChartSongDownloadable).map((s) => s.ref_id).filter(Boolean);
         if (!refIds.length) return;
-        e.currentTarget.disabled = true;
-        await triggerChartDownload(provider, chartId, refIds, () => refreshOpenChart());
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        if (await triggerChartDownload(provider, chartId, refIds, () => refreshOpenChart()) === false) btn.disabled = false;
       });
       syncOpenChartSelection();
     }

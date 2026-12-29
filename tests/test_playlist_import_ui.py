@@ -256,6 +256,7 @@ class MockAuretoneState:
         }
         self.requests: list[tuple[str, str, Any]] = []
         self.fail_qq_charts = True
+        self.fail_writes = False
         self.chart_import_ids: dict[tuple[str, str], str | None] = {
             ("netease", "19723756"): "imp-chart-ne",
             ("netease", "3779629"): None,
@@ -1076,6 +1077,9 @@ def _start_mock_server(mock: MockAuretoneState) -> tuple[ThreadingHTTPServer, in
                 return
 
             if path.startswith("/api/charts/") and path.endswith("/download"):
+                if mock.fail_writes:
+                    self._send_json(502, {"ok": False, "error": {"code": "upstream", "message": "暂时无法提交"}})
+                    return
                 parts = [unquote(p) for p in path[len("/api/charts/") : -len("/download")].split("/") if p]
                 provider, chart_id = parts[0], parts[1]
                 ref_ids = set(body.get("ref_ids") or [])
@@ -1095,6 +1099,9 @@ def _start_mock_server(mock: MockAuretoneState) -> tuple[ThreadingHTTPServer, in
             body = self._read_json()
             mock.requests.append(("PATCH", path, body))
             if path.startswith("/api/playlist-imports/") and "/items/" in path:
+                if mock.fail_writes:
+                    self._send_json(502, {"ok": False, "error": {"code": "upstream", "message": "暂时无法提交"}})
+                    return
                 rest = path[len("/api/playlist-imports/") :]
                 iid_s, pos_s = rest.split("/items/", 1)
                 iid = unquote(iid_s)
@@ -1758,6 +1765,41 @@ def test_review_fixes_incremental_poll_playlist_only_chart_poll_import_id_and_ex
             assert chart_diff_check["m4"] == "c4"
             assert chart_diff_check["r4Checked"] is True
             assert chart_diff_check["selBtn"] == "下载已选 (1)"
+
+        asyncio.run(browser.run(scenario))
+    finally:
+        browser.close()
+        srv.shutdown()
+
+
+@pytest.mark.skipif(CHROME is None, reason="Chrome/Chromium is not installed")
+def test_buttons_can_be_pressed_again_after_a_failed_request() -> None:
+    mock = MockAuretoneState(role="admin", can_ondemand=True)
+    mock.fail_writes = True
+    srv, port = _start_mock_server(mock)
+    browser = _CDPBrowser()
+    try:
+        async def scenario(send: Any, eval_js: Any, wait_for: Any) -> None:
+            await send("Page.navigate", {"url": f"http://127.0.0.1:{port}/"})
+            await wait_for("Boolean(document.getElementById('appShell') && !document.getElementById('appShell').classList.contains('hidden'))")
+            await eval_js("document.querySelector('[data-view=\"discover\"]').click()")
+            await wait_for("Boolean(document.querySelector('[data-source=\"netease\"]'))")
+            await eval_js("document.querySelector('[data-source=\"netease\"]').click()")
+            single = "document.querySelector('.chart-song-row [data-act=\"dl\"]')"
+            whole = "document.querySelector('[data-chart-act=\"dl-all\"]')"
+            await wait_for(f"Boolean({single})")
+            for button, label in ((single, "下载"), (whole, "整榜下载")):
+                await eval_js(f"{button}.click()")
+                assert await eval_js(f"{button}.disabled")
+                await wait_for(f"!{button}.disabled && {button}.textContent.startsWith('{label}')")
+
+            await wait_for("Boolean(document.querySelector('.import-task-pill'))")
+            await eval_js("document.querySelector('.import-task-pill').click()")
+            skip = "document.querySelector('.import-item [data-act=\"skip\"]')"
+            await wait_for(f"Boolean({skip})")
+            await eval_js(f"{skip}.click()")
+            assert await eval_js(f"{skip}.disabled")
+            await wait_for(f"!{skip}.disabled")
 
         asyncio.run(browser.run(scenario))
     finally:
