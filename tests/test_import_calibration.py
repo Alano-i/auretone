@@ -571,3 +571,38 @@ def test_local_library_match_respects_t2s_and_rejects_live_for_studio(tmp_path: 
     assert hits[0] is not None and hits[0]["id"] == "trk_1"
     # Local library only has Live version, so studio request must NOT match as in_library
     assert hits[1] is None
+
+
+def test_cn_artist_songs_keep_spelling_variants_for_review(tmp_path: Path) -> None:
+    """The CN copy has its own ISRC, so it is only reachable through the artist's CN songs."""
+    cfg = AuretoneConfig(data_dir=tmp_path / "d", music_dir=tmp_path / "m", start_worker=False)
+    db = Database(cfg.db_path)
+    amp = AmpCatalogClient(cfg)
+    name, singer, album = "到底要怎么样", "Lil Ghost小鬼", "从m到w的高速公路 - EP"
+
+    def fake_amp_get(path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        params = params or {}
+        if path == "/v1/catalog/tw/songs" and params.get("ids") == "8001":
+            return {"data": [_raw_amp_item("8001", name, singer, album, 210000, isrc="TW_GHOST", artist_ids=["99001"])]}
+        if path == "/v1/catalog/cn/artists/99001/songs":
+            return {
+                "data": [
+                    _raw_amp_item("8002", name, singer, album, 210000, isrc="CN_GHOST"),
+                    _raw_amp_item("8003", "另一首歌", singer, album, 210000, isrc="CN_OTHER"),
+                ]
+            }
+        return {"data": []}
+
+    amp._get_json = fake_amp_get  # type: ignore[method-assign]
+    hit = {"trackId": 8001, "trackName": name, "artistName": singer, "collectionName": album, "trackTimeMillis": 210000}
+    itunes = ItunesSearchClient(
+        min_interval_secs=0.0, http_get=lambda _u, _t: (200, json.dumps({"results": [hit]}).encode())
+    )
+    d = SongMatchEngine(db, amp, itunes=itunes).match_song(
+        {"title": name, "artists": ["Ghost (王琳凯)"], "album": "从M到W的高速公路", "duration_ms": 210_000},
+        storefronts=["CN"],
+        lang="zh-Hans-CN",
+    )
+    assert d.state == "review" and d.match is None
+    assert d.reason == "歌手写法不同，请确认"
+    assert [c["apple_song_id"] for c in d.candidates] == ["8002"]

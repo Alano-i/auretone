@@ -921,7 +921,7 @@ def test_apple_429_cooldown_marks_all_pending_imports_paused_and_auto_recovers(t
         assert listed_after[imp2]["status"] == "matching" and listed_after[imp2]["warning"] == ""
 
 
-def test_old_v1_not_found_cache_invalidated_while_v1_matched_kept(tmp_path: Path) -> None:
+def test_decisions_cached_under_older_rules_are_not_reused(tmp_path: Path) -> None:
     import hashlib
     from backend.imports.matcher import base_album, base_title, extract_version_tags, split_artist_tokens
 
@@ -938,8 +938,6 @@ def test_old_v1_not_found_cache_invalidated_while_v1_matched_kept(tmp_path: Path
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     ghost_song = {"title": "到底要怎么样", "artists": ["Ghost (王琳凯)"], "album": "从M到W的高速公路", "duration_ms": 210000}
-    matched_song = {"title": "晴天", "artists": ["周杰伦"], "album": "叶惠美", "duration_ms": 269000}
-    cached_hit = _catalog_song("7777", "晴天", "周杰伦", isrc="TW7777", duration_ms=269000)
 
     now = int(time.time())
     with rt.db.write() as conn:
@@ -947,11 +945,6 @@ def test_old_v1_not_found_cache_invalidated_while_v1_matched_kept(tmp_path: Path
             "INSERT INTO playlist_match_cache (cache_key, outcome, match_json, candidates_json, reason, created_at, expires_at) "
             "VALUES (?, 'not_found', '', '[]', '仅找到同名不同歌手曲目', ?, ?)",
             (_v1_key(ghost_song, ["CN"], "zh-Hans-CN"), now, now + 86400 * 7),
-        )
-        conn.execute(
-            "INSERT INTO playlist_match_cache (cache_key, outcome, match_json, candidates_json, reason, created_at, expires_at) "
-            "VALUES (?, 'matched', ?, '[]', '', ?, 0)",
-            (_v1_key(matched_song, ["CN"], "zh-Hans-CN"), json.dumps(cached_hit, ensure_ascii=False), now),
         )
 
     itunes_calls = {"n": 0}
@@ -969,12 +962,6 @@ def test_old_v1_not_found_cache_invalidated_while_v1_matched_kept(tmp_path: Path
         if "songs" in path else {"data": []}
     )
 
-    # Legacy v1 matched entry STILL serves from cache (0 iTunes calls)
-    d_cached = rt.imports.matcher.match_song(matched_song, storefronts=["CN"], lang="zh-Hans-CN")
-    assert d_cached.state == "matched" and d_cached.match["apple_song_id"] == "7777"
-    assert itunes_calls["n"] == 0
-
-    # Legacy v1 not_found entry MUST be invalidated -> re-queries and returns review!
     d_ghost = rt.imports.matcher.match_song(ghost_song, storefronts=["CN"], lang="zh-Hans-CN")
     assert itunes_calls["n"] >= 1
     assert d_ghost.state == "review"
