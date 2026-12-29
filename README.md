@@ -34,6 +34,13 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 # 浏览器打开 http://127.0.0.1:8780/ 首次初始化管理员即可体验
 ```
 
+也可以使用仓库根目录的 `Makefile` 快捷命令进行本地零缓存前端调试或测试部署：
+
+- `make dev`：按需初始化 `.venv`，启动后端热重载与前端静态资源禁用缓存（`no-store`）的本地开发预览服务，修改 `frontend/*` 后浏览器普通刷新即可生效。
+- `make test`：运行本地 `pytest` 自动化测试套件。
+- `make p-check` / `make p` / `make p-official`：配合 `.env`（参考 `.env.example` 配置 `PORTAINER_URL`、`PORTAINER_TOKEN`、`PORTAINER_ENV_NAME`、`STACK_NAME`）在局域网将本地代码交叉构建为测试镜像直传导入 Portainer（不推送任何公共镜像仓库）。
+  > **注意**：`make p` 会直接替换目标 Portainer Stack 中**正在运行的服务实例**（测试容器将接管该实例现有的数据库 `/data` 与曲库 `/music`），执行前会展示目标信息并要求输入 `yes` 确认（自动化场景可通过 `make p YES=1` 或 `--yes` 跳过），**请务必先备份数据目录**。首次替换时会自动在本地记录原有的镜像标签，测试结束后执行 `make p-official` 即可恢复到替换前的原镜像版本。
+
 ## 运行自动化测试
 
 ```bash
