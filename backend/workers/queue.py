@@ -790,12 +790,18 @@ class JobQueueWorker:
         if isrc:
             matches = self.amp.lookup_songs_by_isrc(isrc, target_sf, metadata_lang)
             if matches:
-                matches.sort(
-                    key=lambda m: (
-                        0 if "hi-res-lossless" in (m.get("audio_traits") or []) else (1 if "lossless" in (m.get("audio_traits") or []) else 2),
-                    )
-                )
-                chosen = matches[0]
+                from backend.pipeline.region_upgrade import UPGRADE_DURATION_TOLERANCE_MS, duration_diff_ms
+
+                def _rank(m: dict[str, Any]) -> tuple[int, int, int, int]:
+                    # One ISRC can also cover an edited or extended cut on a compilation: the length asked for comes
+                    # before quality. Among equally long ones, prefer higher quality and then the very same release.
+                    diff = duration_diff_ms(m.get("duration_ms"), payload.get("duration_ms"))
+                    off = 0 if diff is None or abs(diff) <= UPGRADE_DURATION_TOLERANCE_MS else abs(diff)
+                    traits = m.get("audio_traits") or []
+                    quality = 0 if "hi-res-lossless" in traits else (1 if "lossless" in traits else 2)
+                    return off, quality, 0 if str(m.get("apple_song_id") or "") == song_id else 1, abs(diff or 0)
+
+                chosen = min(matches, key=_rank)
                 if chosen.get("view_url"):
                     return str(chosen["view_url"]), chosen
 

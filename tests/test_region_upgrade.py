@@ -1862,3 +1862,47 @@ def test_preserve_identity_lyrics_replaced_only_on_duration_mismatch_with_new_ly
         assert "旧版本歌词" in probe_audio_file(f_same_new, cfg.music_dir)["embedded_lyrics"]
     finally:
         srv.close()
+
+
+def test_cross_region_download_picks_the_edition_with_the_requested_duration(tmp_path: Path, monkeypatch) -> None:
+    srv = MockCatalogServer()
+    try:
+        _cfg, app = _make_runtime(tmp_path, srv.base, with_us=False)
+        rt = app.state.rt
+        # Same ISRC in CN: an extended hi-res cut on a compilation, the original album release and a re-issue of it.
+        srv.register_song("CN", song_id="9001", isrc="TWEDT0000001", title="冻住", album="精选集", audio_traits=["hi-res-lossless", "lossless"], duration_ms=490_000)
+        srv.register_song("CN", song_id="9003", isrc="TWEDT0000001", title="冻住", album="再版", audio_traits=["lossless"], duration_ms=287_600)
+        srv.register_song("CN", song_id="9002", isrc="TWEDT0000001", title="冻住", album="原专辑", audio_traits=["lossless"], duration_ms=287_000)
+        wanted = {
+            "apple_song_id": "9002",
+            "isrc": "TWEDT0000001",
+            "title": "冻住",
+            "artist": "测试艺人",
+            "album": "原专辑",
+            "storefront": "US",
+            "view_url": "https://music.apple.com/us/album/test/100?i=9002",
+            "duration_ms": 287_138,
+        }
+
+        def _pick(**changes: Any) -> str:
+            url, song = rt.queue._resolve_target_for_storefront({**wanted, **changes}, "CN", "zh-Hans-CN")
+            assert song is not None and url.endswith(f"?i={song['apple_song_id']}")
+            return str(song["apple_song_id"])
+
+        assert _pick() == "9002"  # the very same release, although the longer cut has the higher quality
+        assert _pick(apple_song_id="5555", duration_ms=287_590) == "9003"  # otherwise the closest length
+        assert _pick(duration_ms=480_000) == "9001"  # nothing within tolerance: the least different one
+        assert _pick(duration_ms=0) == "9001"  # unknown length: quality decides, as before
+
+        urls: list[str] = []
+
+        def _capture(url: str, *_a: Any, **_k: Any) -> Any:
+            urls.append(url)
+            raise RuntimeError("stop here")
+
+        monkeypatch.setattr(rt.hiro, "download_track", _capture)
+        job_id = rt.queue.enqueue_batch([dict(wanted)], user_id="u")["job_ids"][0]
+        assert rt.queue.process_job(job_id)["ok"] is False
+        assert [u.rsplit("=", 1)[1] for u in urls] == ["9002"]
+    finally:
+        srv.close()
