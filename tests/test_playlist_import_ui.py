@@ -1778,6 +1778,11 @@ def test_buttons_can_be_pressed_again_after_a_failed_request() -> None:
     mock.fail_writes = True
     srv, port = _start_mock_server(mock)
     browser = _CDPBrowser()
+
+    def press(button: str) -> str:
+        """Click and read the state in one step: the failed answer may be back before a second call."""
+        return f"(() => {{ const b = {button}; b.click(); return b.disabled; }})()"
+
     try:
         async def scenario(send: Any, eval_js: Any, wait_for: Any) -> None:
             await send("Page.navigate", {"url": f"http://127.0.0.1:{port}/"})
@@ -1789,16 +1794,14 @@ def test_buttons_can_be_pressed_again_after_a_failed_request() -> None:
             whole = "document.querySelector('[data-chart-act=\"dl-all\"]')"
             await wait_for(f"Boolean({single})")
             for button, label in ((single, "下载"), (whole, "整榜下载")):
-                await eval_js(f"{button}.click()")
-                assert await eval_js(f"{button}.disabled")
+                assert await eval_js(press(button))
                 await wait_for(f"!{button}.disabled && {button}.textContent.startsWith('{label}')")
 
             await wait_for("Boolean(document.querySelector('.import-task-pill'))")
             await eval_js("document.querySelector('.import-task-pill').click()")
             skip = "document.querySelector('.import-item [data-act=\"skip\"]')"
             await wait_for(f"Boolean({skip})")
-            await eval_js(f"{skip}.click()")
-            assert await eval_js(f"{skip}.disabled")
+            assert await eval_js(press(skip))
             await wait_for(f"!{skip}.disabled")
 
         asyncio.run(browser.run(scenario))
