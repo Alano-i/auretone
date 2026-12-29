@@ -30,6 +30,9 @@ CANCELLED_PAUSE_SECS = 30 * 86400
 MAX_CONSECUTIVE_FAILURES = 3
 FAILURE_PAUSE_SECS = 30 * 86400
 RECENT_UPGRADES_LIMIT = 10
+UPGRADE_DURATION_TOLERANCE_MS = 1500
+MAX_SPEC_PROBE_CANDIDATES = 3
+READY_DURATION_VERIFIED_TAG = "时长一致"
 
 # Matches ALAC HLS audio group IDs such as audio-alac-stereo-44100-24 or audio-alac-stereo-96000-24
 ALAC_GROUP_RE = re.compile(r"audio-alac-[a-z0-9-]+?-(\d{4,6})-(\d{1,2})\b", re.IGNORECASE)
@@ -200,6 +203,20 @@ def fetch_song_audio_spec(
     return resolve_remote_spec(traits, m3u8_text)
 
 
+def duration_diff_ms(candidate_ms: int | None, local_ms: int | None) -> int | None:
+    """Return ``candidate_ms - local_ms`` when both durations are known (> 0), otherwise None."""
+    c = int(candidate_ms or 0)
+    l = int(local_ms or 0)
+    if c <= 0 or l <= 0:
+        return None
+    return c - l
+
+
+def format_duration_diff_secs(diff_ms: int) -> str:
+    """Format an absolute duration difference in milliseconds as seconds with 1 decimal place."""
+    return f"{abs(diff_ms) / 1000.0:.1f}"
+
+
 def _spec_sort_key(spec: AudioSpec) -> tuple[int, int, int, int]:
     return (
         1 if spec.is_lossless else 0,
@@ -207,6 +224,15 @@ def _spec_sort_key(spec: AudioSpec) -> tuple[int, int, int, int]:
         1 if spec.hi_res_lossless else 0,
         spec.sample_rate,
     )
+
+
+def _cand_trait_sort_key(cand: dict[str, Any], local_duration_ms: int) -> tuple[int, int, int]:
+    traits = {str(t).strip().lower() for t in (cand.get("audio_traits") or []) if t}
+    is_hires = 0 if ("hi-res-lossless" in traits or "hi_res_lossless" in traits) else 1
+    is_lossless = 0 if "lossless" in traits else 1
+    cand_dur = int(cand.get("duration_ms") or 0)
+    abs_diff = abs(cand_dur - local_duration_ms) if (local_duration_ms > 0 and cand_dur > 0) else 10**9
+    return (is_hires, is_lossless, abs_diff)
 
 
 def failure_backoff_secs(attempts: int) -> int:
@@ -262,18 +288,31 @@ class RegionUpgradeService:
             ).fetchall()
         return {str(r["tid"]) for r in rows if r["tid"]}
 
-    def _active_auto_upgrade_count(self, storefront: str) -> int:
+    def _active_auto_upgrade_count(self, storefront: str, *, include_unknown: bool = True) -> int:
         sf = normalize_storefront(storefront)
         with self.db.read() as conn:
-            row = conn.execute(
-                """
-                SELECT COUNT(*) FROM jobs
-                WHERE status IN ('queued', 'running')
-                  AND json_extract(payload_json, '$.source') = ?
-                  AND UPPER(COALESCE(json_extract(payload_json, '$.strict_storefront'), '')) = ?
-                """,
-                (AUTO_REGION_UPGRADE_SOURCE, sf),
-            ).fetchone()
+            if include_unknown:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM jobs
+                    WHERE status IN ('queued', 'running')
+                      AND json_extract(payload_json, '$.source') = ?
+                      AND UPPER(COALESCE(json_extract(payload_json, '$.strict_storefront'), '')) = ?
+                    """,
+                    (AUTO_REGION_UPGRADE_SOURCE, sf),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM jobs j
+                    LEFT JOIN tracks t ON t.id = json_extract(j.payload_json, '$.replace_track_id')
+                    WHERE j.status IN ('queued', 'running')
+                      AND json_extract(j.payload_json, '$.source') = ?
+                      AND UPPER(COALESCE(json_extract(j.payload_json, '$.strict_storefront'), '')) = ?
+                      AND (j.status = 'running' OR COALESCE(t.source_storefront, '') != '')
+                    """,
+                    (AUTO_REGION_UPGRADE_SOURCE, sf),
+                ).fetchone()
         return int(row[0]) if row else 0
 
     def _reconcile_orphan_queued(self, now: int) -> int:
@@ -296,15 +335,30 @@ class RegionUpgradeService:
                 )
         return len(orphans)
 
-    def _select_candidates_to_check(self, primary_sf: str, *, now: int, limit: int) -> list[dict[str, Any]]:
+    @staticmethod
+    def _track_scope_sql(include_unknown: bool) -> str:
+        if include_unknown:
+            return "((t.source_storefront != '' AND UPPER(t.source_storefront) != ?) OR (t.source_storefront = '' AND TRIM(t.isrc) != ''))"
+        return "(t.source_storefront != '' AND UPPER(t.source_storefront) != ?)"
+
+    def _select_candidates_to_check(
+        self,
+        primary_sf: str,
+        *,
+        now: int,
+        limit: int,
+        include_unknown: bool = False,
+    ) -> list[dict[str, Any]]:
         active_tids = self._active_upgrade_track_ids()
+        scope_sql = self._track_scope_sql(include_unknown)
+        verified_like = f"%{READY_DURATION_VERIFIED_TAG}%"
         with self.db.read() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT
                     t.id, t.title, t.artist, t.album, t.album_artist, t.isrc,
                     t.source_storefront, t.codec, t.bit_depth, t.sample_rate,
-                    t.quality_tier, t.mtime_ns, t.file_size,
+                    t.duration_ms, t.quality_tier, t.mtime_ns, t.file_size,
                     c.target_storefront AS c_target_sf,
                     c.status AS c_status,
                     c.file_mtime_ns AS c_mtime_ns,
@@ -313,23 +367,27 @@ class RegionUpgradeService:
                     c.attempts AS c_attempts
                 FROM tracks t
                 LEFT JOIN region_upgrade_checks c ON c.track_id = t.id
-                WHERE t.source_storefront != ''
-                  AND UPPER(t.source_storefront) != ?
+                WHERE {scope_sql}
                   AND (
                       c.track_id IS NULL
                       OR UPPER(c.target_storefront) != ?
                       OR (c.status = 'pending' AND (c.next_check_at <= ? OR c.file_mtime_ns != t.mtime_ns OR c.file_size != t.file_size))
                       OR (c.status = 'no_upgrade' AND (c.file_mtime_ns != t.mtime_ns OR c.file_size != t.file_size))
-                      OR (c.status = 'ready' AND (c.file_mtime_ns != t.mtime_ns OR c.file_size != t.file_size))
+                      OR (c.status = 'ready' AND (
+                          c.file_mtime_ns != t.mtime_ns
+                          OR c.file_size != t.file_size
+                          OR COALESCE(c.note, '') NOT LIKE ?
+                      ))
                       OR (c.status IN ('not_in_primary', 'error', 'cancelled') AND c.next_check_at <= ?)
                   )
                 ORDER BY
+                    CASE WHEN t.source_storefront != '' THEN 0 ELSE 1 END,
                     CASE WHEN c.track_id IS NULL THEN 0 ELSE 1 END,
                     COALESCE(c.checked_at, 0) ASC,
                     t.created_at DESC
                 LIMIT ?
                 """,
-                (primary_sf, primary_sf, now, now, limit + len(active_tids) + 10),
+                (primary_sf, primary_sf, now, verified_like, now, limit + len(active_tids) + 10),
             ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
@@ -432,6 +490,21 @@ class RegionUpgradeService:
             )
             return {"track_id": tid, "outcome": "no_upgrade"}
 
+        local_duration_ms = int(row.get("duration_ms") or 0)
+        if local_duration_ms <= 0:
+            self._upsert_check(
+                track_id=tid,
+                target_storefront=primary_sf,
+                status="no_upgrade",
+                file_mtime_ns=mtime_ns,
+                file_size=file_size,
+                checked_at=now,
+                next_check_at=0,
+                attempts=0,
+                note="本地曲目时长未知，未自动替换",
+            )
+            return {"track_id": tid, "outcome": "no_upgrade"}
+
         current_spec = spec_from_track(row)
         try:
             cands = self.amp.lookup_songs_by_isrc(isrc, primary_sf, lang)
@@ -450,28 +523,40 @@ class RegionUpgradeService:
                 )
                 return {"track_id": tid, "outcome": "not_in_primary"}
 
-            # Sort hi-res-lossless first, then lossless; inspect up to 3 editions to pick the highest spec
-            exact.sort(
-                key=lambda c: (
-                    0 if any(str(t).lower() in ("hi-res-lossless", "hi_res_lossless") for t in (c.get("audio_traits") or [])) else 1,
-                    0 if any(str(t).lower() == "lossless" for t in (c.get("audio_traits") or [])) else 1,
-                )
-            )
+            # Filter by duration tolerance BEFORE slicing to MAX_SPEC_PROBE_CANDIDATES so valid editions later in the
+            # list are never dropped behind mismatched-duration remasters.
+            matched_duration: list[dict[str, Any]] = []
+            mismatched_duration: list[dict[str, Any]] = []
+            unknown_duration: list[dict[str, Any]] = []
+            for cand in exact:
+                diff = duration_diff_ms(cand.get("duration_ms"), local_duration_ms)
+                if diff is None:
+                    unknown_duration.append(cand)
+                elif abs(diff) <= UPGRADE_DURATION_TOLERANCE_MS:
+                    matched_duration.append(cand)
+                else:
+                    mismatched_duration.append(cand)
+
+            matched_duration.sort(key=lambda c: _cand_trait_sort_key(c, local_duration_ms))
+            mismatched_duration.sort(key=lambda c: _cand_trait_sort_key(c, local_duration_ms))
+
             best_song: dict[str, Any] | None = None
             best_spec: AudioSpec | None = None
-            for cand in exact[:3]:
+            best_abs_diff = 10**9
+            probed_count = 0
+            for cand in matched_duration[:MAX_SPEC_PROBE_CANDIDATES]:
                 spec = fetch_song_audio_spec(self.amp, cand, primary_sf, lang, fallback_on_error=False)
-                if best_spec is None or _spec_sort_key(spec) > _spec_sort_key(best_spec):
+                probed_count += 1
+                abs_diff = abs(int(cand.get("duration_ms") or 0) - local_duration_ms)
+                if best_spec is None or (_spec_sort_key(spec), -abs_diff) > (_spec_sort_key(best_spec), -best_abs_diff):
                     best_song = cand
                     best_spec = spec
-                if is_strictly_higher(spec, current_spec) and spec.hi_res_lossless:
-                    break
+                    best_abs_diff = abs_diff
 
-            assert best_song is not None and best_spec is not None
             cur_label = format_audio_spec(current_spec, fallback_tier=str(row.get("quality_tier") or ""))
-            tgt_label = format_audio_spec(best_spec)
 
-            if is_strictly_higher(best_spec, current_spec):
+            if best_song is not None and best_spec is not None and is_strictly_higher(best_spec, current_spec):
+                tgt_label = format_audio_spec(best_spec)
                 self._upsert_check(
                     track_id=tid,
                     target_storefront=primary_sf,
@@ -484,23 +569,93 @@ class RegionUpgradeService:
                     checked_at=now,
                     next_check_at=0,
                     attempts=prev_attempts,
-                    note=f"{cur_label} → {tgt_label}",
+                    note=f"{cur_label} → {tgt_label}（{READY_DURATION_VERIFIED_TAG}）",
                 )
                 return {"track_id": tid, "outcome": "ready"}
+
+            # No strictly higher duration-matched edition. Check bounded mismatched-duration candidates to give a
+            # precise reason when a higher-spec edition exists only under a different duration.
+            higher_mismatch_song: dict[str, Any] | None = None
+            higher_mismatch_spec: AudioSpec | None = None
+            higher_mismatch_diff = 0
+            if mismatched_duration:
+                mismatch_budget = max(1, MAX_SPEC_PROBE_CANDIDATES - probed_count)
+                for cand in mismatched_duration[:mismatch_budget]:
+                    spec = fetch_song_audio_spec(self.amp, cand, primary_sf, lang, fallback_on_error=True)
+                    if is_strictly_higher(spec, current_spec):
+                        diff = int(cand.get("duration_ms") or 0) - local_duration_ms
+                        if higher_mismatch_spec is None or (
+                            _spec_sort_key(spec),
+                            -abs(diff),
+                        ) > (_spec_sort_key(higher_mismatch_spec), -abs(higher_mismatch_diff)):
+                            higher_mismatch_song = cand
+                            higher_mismatch_spec = spec
+                            higher_mismatch_diff = diff
+
+            if higher_mismatch_song is not None and higher_mismatch_spec is not None:
+                diff_secs = format_duration_diff_secs(higher_mismatch_diff)
+                self._upsert_check(
+                    track_id=tid,
+                    target_storefront=primary_sf,
+                    status="no_upgrade",
+                    primary_song_id=str(higher_mismatch_song.get("apple_song_id") or ""),
+                    primary_view_url=str(higher_mismatch_song.get("view_url") or ""),
+                    primary_spec=higher_mismatch_spec,
+                    file_mtime_ns=mtime_ns,
+                    file_size=file_size,
+                    checked_at=now,
+                    next_check_at=0,
+                    attempts=0,
+                    note=f"{primary_sf} 区更高规格的版本时长不同（差 {diff_secs} 秒），未自动替换",
+                )
+                return {"track_id": tid, "outcome": "no_upgrade"}
+
+            if best_song is not None and best_spec is not None:
+                tgt_label = format_audio_spec(best_spec)
+                self._upsert_check(
+                    track_id=tid,
+                    target_storefront=primary_sf,
+                    status="no_upgrade",
+                    primary_song_id=str(best_song.get("apple_song_id") or ""),
+                    primary_view_url=str(best_song.get("view_url") or ""),
+                    primary_spec=best_spec,
+                    file_mtime_ns=mtime_ns,
+                    file_size=file_size,
+                    checked_at=now,
+                    next_check_at=0,
+                    attempts=0,
+                    note=f"规格未更高（{cur_label} vs {tgt_label}）",
+                )
+                return {"track_id": tid, "outcome": "no_upgrade"}
+
+            if mismatched_duration:
+                closest = min(mismatched_duration, key=lambda c: abs(int(c.get("duration_ms") or 0) - local_duration_ms))
+                diff_secs = format_duration_diff_secs(int(closest.get("duration_ms") or 0) - local_duration_ms)
+                self._upsert_check(
+                    track_id=tid,
+                    target_storefront=primary_sf,
+                    status="no_upgrade",
+                    primary_song_id=str(closest.get("apple_song_id") or ""),
+                    primary_view_url=str(closest.get("view_url") or ""),
+                    file_mtime_ns=mtime_ns,
+                    file_size=file_size,
+                    checked_at=now,
+                    next_check_at=0,
+                    attempts=0,
+                    note=f"{primary_sf} 区同 ISRC 版本时长不同（差 {diff_secs} 秒），未自动替换",
+                )
+                return {"track_id": tid, "outcome": "no_upgrade"}
 
             self._upsert_check(
                 track_id=tid,
                 target_storefront=primary_sf,
                 status="no_upgrade",
-                primary_song_id=str(best_song.get("apple_song_id") or ""),
-                primary_view_url=str(best_song.get("view_url") or ""),
-                primary_spec=best_spec,
                 file_mtime_ns=mtime_ns,
                 file_size=file_size,
                 checked_at=now,
                 next_check_at=0,
                 attempts=0,
-                note=f"规格未更高（{cur_label} vs {tgt_label}）",
+                note=f"{primary_sf} 区候选版本缺少时长信息，未自动替换",
             )
             return {"track_id": tid, "outcome": "no_upgrade"}
         except Exception as exc:
@@ -526,30 +681,35 @@ class RegionUpgradeService:
             return 0
         if self.has_foreground_jobs():
             return 0
+        include_unknown = bool(settings.get("auto_region_upgrade_unknown_source", False))
         reserve = int(settings.get("auto_quota_reserve") or 0)
         primary_rem = self.pool.remaining_quota_for_storefront(primary_sf)
-        active_upgrades = self._active_auto_upgrade_count(primary_sf)
+        active_upgrades = self._active_auto_upgrade_count(primary_sf, include_unknown=include_unknown)
         budget = max(0, primary_rem - reserve - active_upgrades)
         if budget <= 0:
             return 0
 
         active_tids = self._active_upgrade_track_ids()
+        scope_sql = self._track_scope_sql(include_unknown)
         with self.db.read() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT
                     t.id, t.title, t.artist, t.album, t.album_artist, t.isrc,
-                    t.source_storefront, t.mtime_ns, t.file_size,
+                    t.source_storefront, t.duration_ms, t.mtime_ns, t.file_size,
                     c.primary_song_id, c.primary_view_url,
                     c.primary_hi_res, c.primary_is_lossless,
-                    c.file_mtime_ns AS c_mtime_ns, c.file_size AS c_file_size
+                    c.file_mtime_ns AS c_mtime_ns, c.file_size AS c_file_size,
+                    c.note AS c_note
                 FROM region_upgrade_checks c
                 JOIN tracks t ON t.id = c.track_id
                 WHERE c.status = 'ready'
                   AND UPPER(c.target_storefront) = ?
-                  AND t.source_storefront != ''
-                  AND UPPER(t.source_storefront) != ?
-                ORDER BY c.checked_at ASC, c.track_id ASC
+                  AND {scope_sql}
+                ORDER BY
+                    CASE WHEN t.source_storefront != '' THEN 0 ELSE 1 END,
+                    c.checked_at ASC,
+                    c.track_id ASC
                 LIMIT ?
                 """,
                 (primary_sf, primary_sf, budget + len(active_tids) + 10),
@@ -558,11 +718,19 @@ class RegionUpgradeService:
         payloads: list[dict[str, Any]] = []
         chosen_tids: list[str] = []
         stale_tids: list[str] = []
+        unknown_dur_rows: list[tuple[str, int, int]] = []
         for r in rows:
             tid = str(r["id"])
             if tid in active_tids:
                 continue
-            if int(r["mtime_ns"] or 0) != int(r["c_mtime_ns"] or 0) or int(r["file_size"] or 0) != int(r["c_file_size"] or 0):
+            if int(r["duration_ms"] or 0) <= 0:
+                unknown_dur_rows.append((tid, int(r["mtime_ns"] or 0), int(r["file_size"] or 0)))
+                continue
+            if (
+                int(r["mtime_ns"] or 0) != int(r["c_mtime_ns"] or 0)
+                or int(r["file_size"] or 0) != int(r["c_file_size"] or 0)
+                or READY_DURATION_VERIFIED_TAG not in str(r["c_note"] or "")
+            ):
                 stale_tids.append(tid)
                 continue
             song_id = str(r["primary_song_id"] or "").strip()
@@ -582,6 +750,7 @@ class RegionUpgradeService:
                     "strict_storefront": primary_sf,
                     "preserve_existing_identity": True,
                     "require_higher_quality": True,
+                    "duration_verified": True,
                     "apple_song_id": song_id,
                     "isrc": str(r["isrc"] or ""),
                     "title": str(r["title"] or ""),
@@ -596,13 +765,22 @@ class RegionUpgradeService:
             if len(payloads) >= budget:
                 break
 
-        if stale_tids:
+        if stale_tids or unknown_dur_rows:
             now = int(time.time())
             with self.db.write() as conn:
-                conn.executemany(
-                    "UPDATE region_upgrade_checks SET status = 'pending', updated_at = ? WHERE track_id = ?",
-                    [(now, tid) for tid in stale_tids],
-                )
+                if stale_tids:
+                    conn.executemany(
+                        "UPDATE region_upgrade_checks SET status = 'pending', next_check_at = 0, updated_at = ? "
+                        "WHERE track_id = ? AND status = 'ready'",
+                        [(now, tid) for tid in stale_tids],
+                    )
+                if unknown_dur_rows:
+                    conn.executemany(
+                        "UPDATE region_upgrade_checks SET status = 'no_upgrade', file_mtime_ns = ?, file_size = ?, "
+                        "next_check_at = 0, attempts = 0, note = '本地曲目时长未知，未自动替换', updated_at = ? "
+                        "WHERE track_id = ? AND status = 'ready'",
+                        [(mt, sz, now, tid) for tid, mt, sz in unknown_dur_rows],
+                    )
 
         if not payloads:
             return 0
@@ -639,10 +817,13 @@ class RegionUpgradeService:
                 return {"ran": False, "reason": "no_primary_storefront"}
 
             lang = str(settings.get("metadata_lang") or "zh-Hans-CN")
+            include_unknown = bool(settings.get("auto_region_upgrade_unknown_source", False))
             now = int(time.time())
             self._reconcile_orphan_queued(now)
             limit = max(1, min(REGION_UPGRADE_BATCH_SIZE, int(batch_size)))
-            candidates = self._select_candidates_to_check(primary_sf, now=now, limit=limit)
+            candidates = self._select_candidates_to_check(
+                primary_sf, now=now, limit=limit, include_unknown=include_unknown
+            )
 
             checked = 0
             outcomes: dict[str, int] = {}
@@ -679,6 +860,7 @@ class RegionUpgradeService:
         """Aggregate counts and recent upgrade history for the Library Audit UI."""
         settings = self.queue.current_settings()
         enabled = bool(settings.get("auto_region_upgrade", True))
+        include_unknown = bool(settings.get("auto_region_upgrade_unknown_source", False))
         reserve = int(settings.get("auto_quota_reserve") or 0)
         primary_sf = self.pool.primary_storefront()
         primary_rem = self.pool.remaining_quota_for_storefront(primary_sf) if primary_sf else 0
@@ -693,17 +875,17 @@ class RegionUpgradeService:
         recent: list[dict[str, Any]] = []
 
         active_tids = self._active_upgrade_track_ids()
+        scope_sql = self._track_scope_sql(include_unknown)
         with self.db.read() as conn:
             if primary_sf:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT
                         t.id, t.mtime_ns, t.file_size,
-                        c.target_storefront, c.status, c.file_mtime_ns, c.file_size AS c_file_size
+                        c.target_storefront, c.status, c.file_mtime_ns, c.file_size AS c_file_size, c.note
                     FROM tracks t
                     LEFT JOIN region_upgrade_checks c ON c.track_id = t.id
-                    WHERE t.source_storefront != ''
-                      AND UPPER(t.source_storefront) != ?
+                    WHERE {scope_sql}
                     """,
                     (primary_sf,),
                 ).fetchall()
@@ -713,7 +895,14 @@ class RegionUpgradeService:
                     if not c_st or c_sf != primary_sf:
                         counts["pending"] += 1
                     elif c_st == "ready":
-                        counts["waiting"] += 1
+                        if (
+                            int(r["mtime_ns"] or 0) != int(r["file_mtime_ns"] or 0)
+                            or int(r["file_size"] or 0) != int(r["c_file_size"] or 0)
+                            or READY_DURATION_VERIFIED_TAG not in str(r["note"] or "")
+                        ):
+                            counts["pending"] += 1
+                        else:
+                            counts["waiting"] += 1
                     elif c_st == "queued":
                         if str(r["id"]) in active_tids:
                             counts["waiting"] += 1
@@ -781,6 +970,7 @@ class RegionUpgradeService:
 
         return {
             "enabled": enabled,
+            "include_unknown_source": include_unknown,
             "primary_storefront": primary_sf,
             "primary_remaining_quota": primary_rem,
             "quota_reserve": reserve,

@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+
+def _env_optional_path(name: str) -> Path | None:
+    raw = (os.environ.get(name) or "").strip()
+    return Path(raw).expanduser().resolve() if raw else None
 
 
 def _env_int(name: str, default: int, lo: int, hi: int) -> int:
@@ -34,6 +42,7 @@ def _env_bool(name: str, default: bool) -> bool:
 class AuretoneConfig:
     data_dir: Path = field(default_factory=lambda: Path(os.environ.get("AURETONE_DATA_DIR") or "./data").expanduser().resolve())
     music_dir: Path = field(default_factory=lambda: Path(os.environ.get("AURETONE_MUSIC_DIR") or "./music").expanduser().resolve())
+    trash_dir: Path | None = field(default_factory=lambda: _env_optional_path("AURETONE_TRASH_DIR"))
     bind: str = field(default_factory=lambda: os.environ.get("AURETONE_BIND") or "0.0.0.0")
     port: int = field(default_factory=lambda: _env_int("AURETONE_PORT", 8780, 1, 65535))
 
@@ -72,6 +81,20 @@ class AuretoneConfig:
     start_worker: bool = field(default_factory=lambda: _env_bool("AURETONE_START_WORKER", True))
 
     def __post_init__(self) -> None:
+        self.data_dir = Path(self.data_dir).expanduser().resolve()
+        self.music_dir = Path(self.music_dir).expanduser().resolve()
+        if self.trash_dir is None or not str(self.trash_dir).strip():
+            self.trash_dir = (self.data_dir / "trash").resolve()
+        else:
+            self.trash_dir = Path(self.trash_dir).expanduser().resolve()
+        if self.trash_dir == self.music_dir:
+            raise ValueError(
+                f"回收站目录（{self.trash_dir}）不能与曲库目录（{self.music_dir}）相同，请检查 AURETONE_TRASH_DIR 配置"
+            )
+        if self.music_dir.is_relative_to(self.trash_dir):
+            raise ValueError(
+                f"回收站目录（{self.trash_dir}）不能包含曲库目录（{self.music_dir}），请检查 AURETONE_TRASH_DIR 配置"
+            )
         if self.default_output_format not in ("flac", "alac"):
             self.default_output_format = "flac"
         if self.default_throttle_max_secs < self.default_throttle_min_secs:
@@ -93,14 +116,19 @@ class AuretoneConfig:
     def covers_dir(self) -> Path:
         return self.data_dir / "covers"
 
-    @property
-    def trash_dir(self) -> Path:
-        return self.data_dir / "trash"
-
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.music_dir.mkdir(parents=True, exist_ok=True)
         self.accounts_dir.mkdir(parents=True, exist_ok=True)
         self.staging_dir.mkdir(parents=True, exist_ok=True)
         self.covers_dir.mkdir(parents=True, exist_ok=True)
-        self.trash_dir.mkdir(parents=True, exist_ok=True)
+        from backend.pipeline.trash import probe_trash_writable
+
+        assert self.trash_dir is not None
+        ok, err = probe_trash_writable(self.trash_dir, create=True)
+        if not ok:
+            logger.warning(
+                "回收站目录不可写（%s）：%s；涉及备份到回收站的音质替换与去重操作将中止并保留原文件",
+                self.trash_dir,
+                err,
+            )

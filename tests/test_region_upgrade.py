@@ -42,11 +42,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # ---------------------------------------------------------------------------
 
 
-def _make_flac(path: Path, *, bit_depth: int = 16, sample_rate: int = 44100) -> None:
+def _make_flac(path: Path, *, bit_depth: int = 16, sample_rate: int = 44100, duration: float = 0.2) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={sample_rate}:duration=0.2",
+        "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={sample_rate}:duration={duration}",
     ]
     if bit_depth >= 24:
         cmd.extend(["-sample_fmt", "s32", "-bits_per_raw_sample", "24"])
@@ -56,11 +56,11 @@ def _make_flac(path: Path, *, bit_depth: int = 16, sample_rate: int = 44100) -> 
     subprocess.run(cmd, check=True)
 
 
-def _make_alac(path: Path, *, bit_depth: int = 24, sample_rate: int = 44100) -> None:
+def _make_alac(path: Path, *, bit_depth: int = 24, sample_rate: int = 44100, duration: float = 0.2) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "lavfi", "-i", f"sine=frequency=520:sample_rate={sample_rate}:duration=0.2",
+        "-f", "lavfi", "-i", f"sine=frequency=520:sample_rate={sample_rate}:duration={duration}",
     ]
     if bit_depth >= 24:
         cmd.extend(["-sample_fmt", "s32p"])
@@ -123,6 +123,7 @@ class MockCatalogServer:
         audio_traits: list[str] | None = None,
         hls_groups: list[str] | None = None,
         hls_url_override: str | None = None,
+        duration_ms: int = 200,
     ) -> str:
         cc = storefront.lower()
         traits = list(audio_traits if audio_traits is not None else ["lossless"])
@@ -137,7 +138,7 @@ class MockCatalogServer:
                 "isrc": isrc,
                 "trackNumber": 1,
                 "discNumber": 1,
-                "durationInMillis": 210000,
+                "durationInMillis": duration_ms,
                 "releaseDate": "2023-05-01",
                 "genreNames": ["Pop"],
                 "audioTraits": traits,
@@ -1394,3 +1395,468 @@ def test_v073_db_upgrade_and_rollback_compatibility(tmp_path: Path) -> None:
     # FK cascade in SQLite automatically cleaned up region_upgrade_checks!
     with new_db.read() as conn:
         assert conn.execute("SELECT COUNT(*) FROM region_upgrade_checks").fetchone()[0] == 0
+
+
+# ---------------------------------------------------------------------------
+# 11. Requirement A: auto_region_upgrade_unknown_source toggle, priority, deferral & status_summary
+# ---------------------------------------------------------------------------
+
+
+def test_unknown_source_toggle_priority_deferral_and_status_summary(tmp_path: Path, monkeypatch) -> None:
+    srv = MockCatalogServer()
+    try:
+        cfg, app = _make_runtime(tmp_path, srv.base, us_limit=51)
+        rt = app.state.rt
+        # US remaining = 51, default reserve = 50 -> budget = 1
+
+        # Track 1: unknown source WITH ISRC
+        f_unk1 = cfg.music_dir / "T" / "测试艺人" / "老库" / "测试艺人 - 未知来源1.flac"
+        # Track 2: unknown source WITHOUT ISRC (never eligible even when switch is ON)
+        f_unk_noisrc = cfg.music_dir / "T" / "测试艺人" / "老库" / "测试艺人 - 未知无ISRC.flac"
+        # Track 3: explicit CN source WITH ISRC (must always take priority over unknown source)
+        f_cn = cfg.music_dir / "T" / "测试艺人" / "老库" / "测试艺人 - 明确国区.flac"
+
+        for f, title, isrc, sf in (
+            (f_unk1, "未知来源1", "USUNK0000001", ""),
+            (f_unk_noisrc, "未知无ISRC", "", ""),
+            (f_cn, "明确国区", "USCN00000001", "CN"),
+        ):
+            _make_flac(f, bit_depth=16, sample_rate=44100, duration=0.5)
+            meta = {"title": title, "artists": ["测试艺人"], "album": "老库", "album_artist": "测试艺人"}
+            if isrc:
+                meta["isrc"] = isrc
+            if sf:
+                meta["source_storefront"] = sf
+            write_tags_and_cover(f, meta=meta)
+
+        srv.register_song("US", song_id="7001", isrc="USUNK0000001", title="未知来源1", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"], duration_ms=500)
+        srv.register_song("US", song_id="7002", isrc="USCN00000001", title="明确国区", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"], duration_ms=500)
+
+        src_24 = tmp_path / "src24_500ms.m4a"
+        _make_alac(src_24, bit_depth=24, sample_rate=44100, duration=0.5)
+        monkeypatch.setenv("FAKE_HIRO_AUDIO_FILE", str(src_24))
+
+        rt.scanner.scan()
+
+        with TestClient(app) as client, TestClient(app) as member_cli:
+            assert client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"}).status_code == 200
+            assert client.post("/api/users", json={"username": "bob", "password": "bob-password", "role": "member", "can_web_login": True}).status_code == 200
+            assert member_cli.post("/api/auth/login", json={"username": "bob", "password": "bob-password"}).status_code == 200
+
+            # 1) Default is False; unknown-source tracks excluded from status_summary & run_once
+            settings = client.get("/api/settings").json()["settings"]
+            assert settings["auto_region_upgrade_unknown_source"] is False
+            assert member_cli.patch("/api/settings", json={"auto_region_upgrade_unknown_source": True}).status_code == 403
+            assert rt.region_upgrade.status_summary()["counts"]["pending"] == 1  # ONLY 明确国区
+
+            # 2) Turn ON via settings API -> unknown WITH ISRC counted (still excluding no-ISRC)
+            upd = client.patch("/api/settings", json={"auto_region_upgrade_unknown_source": True})
+            assert upd.status_code == 200
+            assert upd.json()["settings"]["auto_region_upgrade_unknown_source"] is True
+            assert rt.region_upgrade.status_summary()["counts"]["pending"] == 2  # 明确国区 + 未知来源1
+
+            # 3) Batch size = 1: explicit CN track MUST be checked BEFORE unknown-source track
+            c1 = rt.region_upgrade.run_once(batch_size=1)
+            assert c1["checked"] == 1
+            assert c1["enqueued"] == 1
+            jobs = rt.queue.list_jobs(status="queued")
+            assert len(jobs) == 1
+            assert jobs[0]["payload"]["title"] == "明确国区"
+
+            # Finish CN upgrade (increase US limit so next budget is 1)
+            us_acc = next(a for a in rt.pool.list_accounts() if a["storefront"] == "US")
+            with rt.db.write() as conn:
+                conn.execute("UPDATE accounts SET daily_limit = 52 WHERE id = ?", (us_acc["id"],))
+            res_cn = rt.queue.process_job(jobs[0]["id"])
+            assert res_cn["ok"] is True and res_cn["action"] == "upgraded"
+
+            # 4) Next cycle checks & enqueues unknown-source track (still ignoring no-ISRC track!)
+            c2 = rt.region_upgrade.run_once()
+            assert c2["checked"] == 1
+            assert c2["enqueued"] == 1
+            unk_jobs = rt.queue.list_jobs(status="queued")
+            assert len(unk_jobs) == 1 and unk_jobs[0]["payload"]["title"] == "未知来源1"
+            unk_job_id = unk_jobs[0]["id"]
+
+            # 5) Turn switch OFF while unknown-source job is already queued -> defers, 0 attempts, 0 quota!
+            assert client.patch("/api/settings", json={"auto_region_upgrade_unknown_source": False}).status_code == 200
+            assert rt.region_upgrade.status_summary()["counts"]["waiting"] == 0
+            assert rt.region_upgrade.status_summary()["counts"]["pending"] == 0
+
+            rem_before = rt.pool.remaining_quota_for_storefront("US")
+            assert rt.queue._claim_queued(unk_job_id) is False
+            res_def = rt.queue.process_job(unk_job_id)
+            assert res_def.get("deferred") is True
+            assert res_def.get("reason") == "auto_region_upgrade_unknown_source_disabled"
+            assert rt.pool.remaining_quota_for_storefront("US") == rem_before
+            j_after = next(j for j in rt.queue.list_jobs() if j["id"] == unk_job_id)
+            assert j_after["status"] == "queued" and j_after["attempts"] == 0
+            assert j_after["scheduled_at"] > int(time.time())
+
+            # 6) Turn switch back ON -> unknown-source track completes full upgrade!
+            assert client.patch("/api/settings", json={"auto_region_upgrade_unknown_source": True}).status_code == 200
+            with rt.db.write() as conn:
+                conn.execute("UPDATE jobs SET scheduled_at = 0 WHERE id = ?", (unk_job_id,))
+            res_unk = rt.queue.process_job(unk_job_id)
+            assert res_unk["ok"] is True and res_unk["action"] == "upgraded"
+            assert res_unk["bit_depth"] == 24
+            assert res_unk["source_storefront"] == "US"
+            assert probe_audio_file(f_unk1, cfg.music_dir)["bit_depth"] == 24
+            assert probe_audio_file(f_unk1, cfg.music_dir)["source_storefront"] == "US"
+    finally:
+        srv.close()
+
+
+# ---------------------------------------------------------------------------
+# 12. Requirement B: duration-guarded version selection, 4th+ candidate, unknown duration, legacy ready/queued protection
+# ---------------------------------------------------------------------------
+
+
+def test_auto_upgrade_duration_selection_multi_edition_and_fourth_candidate(tmp_path: Path) -> None:
+    srv = MockCatalogServer()
+    try:
+        cfg, app = _make_runtime(tmp_path, srv.base)
+        rt = app.state.rt
+
+        # Track A: local 5000ms (5s). US has:
+        #  - #1: 24/96 hi-res, duration 10000ms (+5s, MISMATCH)
+        #  - #2: 24/44.1 lossless, duration 5800ms (+0.8s, MATCH)
+        #  - #3: 24/44.1 lossless, duration 5100ms (+0.1s, MATCH CLOSER -> MUST WIN!)
+        f_a = cfg.music_dir / "T" / "测试艺人" / "多版本" / "测试艺人 - 选同时长最近.flac"
+        # Track B: local 5000ms. US ONLY has higher spec in mismatched duration (8700ms, diff 3.7s) -> no_upgrade with reason
+        f_b = cfg.music_dir / "T" / "测试艺人" / "多版本" / "测试艺人 - 仅不同时长高配.flac"
+        # Track C: local 5000ms. US has 3 mismatched hi-res editions first, then 4th is matching 24/44.1 -> MUST pick 4th!
+        f_c = cfg.music_dir / "T" / "测试艺人" / "多版本" / "测试艺人 - 第四候选匹配.flac"
+        # Track D: candidate missing duration (durationInMillis=0) -> no_upgrade with reason
+        f_d = cfg.music_dir / "T" / "测试艺人" / "多版本" / "测试艺人 - 候选无时长.flac"
+        # Track E: local duration unknown (DB duration_ms=0) -> no_upgrade with reason
+        f_e = cfg.music_dir / "T" / "测试艺人" / "多版本" / "测试艺人 - 本地无时长.flac"
+
+        for f, title, isrc in (
+            (f_a, "选同时长最近", "USDUR0000001"),
+            (f_b, "仅不同时长高配", "USDUR0000002"),
+            (f_c, "第四候选匹配", "USDUR0000003"),
+            (f_d, "候选无时长", "USDUR0000004"),
+            (f_e, "本地无时长", "USDUR0000005"),
+        ):
+            _make_flac(f, bit_depth=16, sample_rate=44100, duration=5.0)
+            write_tags_and_cover(f, meta={"title": title, "artists": ["测试艺人"], "album": "多版本", "album_artist": "测试艺人", "isrc": isrc, "source_storefront": "CN"})
+
+        # Register Track A editions
+        srv.register_song("US", song_id="7101", isrc="USDUR0000001", title="选同时长最近", audio_traits=["hi-res-lossless", "lossless"], hls_groups=["audio-alac-stereo-96000-24"], duration_ms=10000)
+        srv.register_song("US", song_id="7102", isrc="USDUR0000001", title="选同时长最近", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"], duration_ms=5800)
+        srv.register_song("US", song_id="7103", isrc="USDUR0000001", title="选同时长最近", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"], duration_ms=5100)
+
+        # Register Track B editions (matching is 16-bit, higher 24-bit differs by 3.7s)
+        srv.register_song("US", song_id="7111", isrc="USDUR0000002", title="仅不同时长高配", audio_traits=["hi-res-lossless", "lossless"], hls_groups=["audio-alac-stereo-96000-24"], duration_ms=8700)
+        srv.register_song("US", song_id="7112", isrc="USDUR0000002", title="仅不同时长高配", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-16"], duration_ms=5000)
+
+        # Register Track C editions (3 mismatched hi-res editions before the 4th valid 24-bit edition!)
+        for idx, dur in enumerate((12000, 15000, 20000), start=1):
+            srv.register_song("US", song_id=f"712{idx}", isrc="USDUR0000003", title="第四候选匹配", audio_traits=["hi-res-lossless", "lossless"], hls_groups=["audio-alac-stereo-96000-24"], duration_ms=dur)
+        srv.register_song("US", song_id="7124", isrc="USDUR0000003", title="第四候选匹配", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"], duration_ms=5200)
+
+        # Register Track D edition (missing duration)
+        srv.register_song("US", song_id="7131", isrc="USDUR0000004", title="候选无时长", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"], duration_ms=0)
+        # Register Track E edition (valid duration, but local DB duration_ms will be set to 0)
+        srv.register_song("US", song_id="7141", isrc="USDUR0000005", title="本地无时长", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"], duration_ms=5000)
+
+        rt.scanner.scan()
+        by_title = {r["title"]: r["id"] for r in rt.db.connect().execute("SELECT id, title FROM tracks").fetchall()}
+        with rt.db.write() as conn:
+            conn.execute("UPDATE tracks SET duration_ms = 0 WHERE id = ?", (by_title["本地无时长"],))
+
+        c = rt.region_upgrade.run_once()
+        assert c["checked"] == 5
+        assert c["enqueued"] == 2  # ONLY Track A and Track C!
+        assert c["outcomes"] == {"ready": 2, "no_upgrade": 3}
+
+        jobs = {j["payload"]["title"]: j["payload"] for j in rt.queue.list_jobs(status="queued")}
+        assert jobs["选同时长最近"]["apple_song_id"] == "7103"  # closer matching 24-bit, NOT 7101 or 7102!
+        assert jobs["第四候选匹配"]["apple_song_id"] == "7124"  # 4th edition picked after duration filtering!
+
+        with rt.db.read() as conn:
+            chk_b = conn.execute("SELECT status, note FROM region_upgrade_checks WHERE track_id = ?", (by_title["仅不同时长高配"],)).fetchone()
+            assert chk_b["status"] == "no_upgrade"
+            assert "时长不同" in chk_b["note"] and "3.7" in chk_b["note"]
+
+            chk_d = conn.execute("SELECT status, note FROM region_upgrade_checks WHERE track_id = ?", (by_title["候选无时长"],)).fetchone()
+            assert chk_d["status"] == "no_upgrade"
+            assert "时长" in chk_d["note"]
+
+            chk_e = conn.execute("SELECT status, note FROM region_upgrade_checks WHERE track_id = ?", (by_title["本地无时长"],)).fetchone()
+            assert chk_e["status"] == "no_upgrade"
+            assert "时长未知" in chk_e["note"]
+    finally:
+        srv.close()
+
+
+def test_legacy_v075_ready_and_queued_records_are_protected_by_duration_guard(tmp_path: Path, monkeypatch) -> None:
+    srv = MockCatalogServer()
+    try:
+        cfg, app = _make_runtime(tmp_path, srv.base)
+        rt = app.state.rt
+
+        f_ready = cfg.music_dir / "T" / "测试艺人" / "遗留" / "测试艺人 - 遗留ready.flac"
+        f_queued = cfg.music_dir / "T" / "测试艺人" / "遗留" / "测试艺人 - 遗留queued.flac"
+        for f, title, isrc in (
+            (f_ready, "遗留ready", "USLEG0000001"),
+            (f_queued, "遗留queued", "USLEG0000002"),
+        ):
+            _make_flac(f, bit_depth=16, sample_rate=44100, duration=1.0)
+            write_tags_and_cover(f, meta={"title": title, "artists": ["测试艺人"], "album": "遗留", "album_artist": "测试艺人", "isrc": isrc, "source_storefront": "CN"})
+
+        # Both point to US 24-bit songs with wildly different duration (8000ms vs local 1000ms)
+        srv.register_song("US", song_id="7201", isrc="USLEG0000001", title="遗留ready", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"], duration_ms=8000)
+        srv.register_song("US", song_id="7202", isrc="USLEG0000002", title="遗留queued", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"], duration_ms=8000)
+        rt.scanner.scan()
+
+        rows = {r["title"]: dict(r) for r in rt.db.connect().execute("SELECT * FROM tracks").fetchall()}
+        r_ready, r_queued = rows["遗留ready"], rows["遗留queued"]
+        now = int(time.time())
+
+        # Simulate v0.7.5 ready row (note has NO duration verification tag)
+        with rt.db.write() as conn:
+            conn.execute(
+                """
+                INSERT INTO region_upgrade_checks (
+                    track_id, target_storefront, status, primary_song_id, primary_view_url,
+                    primary_bit_depth, primary_sample_rate, primary_hi_res, primary_is_lossless,
+                    file_mtime_ns, file_size, checked_at, next_check_at, attempts, note, updated_at
+                ) VALUES (?, 'US', 'ready', '7201', 'https://music.apple.com/us/song/7201',
+                          24, 44100, 0, 1, ?, ?, ?, 0, 0, '16-bit/44.1 → 24-bit/44.1', ?)
+                """,
+                (r_ready["id"], r_ready["mtime_ns"], r_ready["file_size"], now, now),
+            )
+
+        # Direct _enqueue_ready_tracks MUST NOT enqueue the unverified legacy ready row!
+        assert rt.region_upgrade._enqueue_ready_tracks("US", rt.queue.current_settings()) == 0
+        # Full run_once re-inspects it under the new rules and marks no_upgrade!
+        c = rt.region_upgrade.run_once()
+        assert c["enqueued"] == 0
+        with rt.db.read() as conn:
+            chk = conn.execute("SELECT status, note FROM region_upgrade_checks WHERE track_id = ?", (r_ready["id"],)).fetchone()
+            assert chk["status"] == "no_upgrade" and "时长不同" in chk["note"]
+
+        # Simulate v0.7.5 already-queued job (no duration_verified flag in payload)
+        enq = rt.queue.enqueue_batch(
+            [{
+                "source": "auto_region_upgrade",
+                "replace_track_id": r_queued["id"],
+                "storefront": "US",
+                "strict_storefront": "US",
+                "preserve_existing_identity": True,
+                "require_higher_quality": True,
+                "apple_song_id": "7202",
+                "isrc": "USLEG0000002",
+                "title": "遗留queued",
+                "view_url": "https://music.apple.com/us/song/7202",
+            }],
+            priority=REGION_UPGRADE_PRIORITY,
+        )
+        orig_bytes = f_queued.read_bytes()
+        rem_before = rt.pool.remaining_quota_for_storefront("US")
+        res = rt.queue.process_job(enq["job_ids"][0])
+        assert res["ok"] is True
+        assert res["action"] == "aborted_duration_mismatch"
+        assert f_queued.read_bytes() == orig_bytes
+        assert rt.pool.remaining_quota_for_storefront("US") == rem_before  # ZERO download quota consumed!
+    finally:
+        srv.close()
+
+
+# ---------------------------------------------------------------------------
+# 13. Requirement C: pre-install actual duration guard
+# ---------------------------------------------------------------------------
+
+
+def test_pre_install_duration_guard_aborts_replacement_and_prevents_loop(tmp_path: Path, monkeypatch) -> None:
+    srv = MockCatalogServer()
+    try:
+        cfg, app = _make_runtime(tmp_path, srv.base)
+        rt = app.state.rt
+
+        f = cfg.music_dir / "T" / "测试艺人" / "时长兜底" / "测试艺人 - 实际时长不符.flac"
+        _make_flac(f, bit_depth=16, sample_rate=44100, duration=0.5)
+        write_tags_and_cover(
+            f,
+            meta={"title": "实际时长不符", "artists": ["测试艺人"], "album": "时长兜底", "album_artist": "测试艺人", "isrc": "USGD00000001", "source_storefront": "CN"},
+        )
+        orig_bytes = f.read_bytes()
+
+        # Catalog CLAIMS duration is 500ms (matches local), so auto check approves & enqueues it
+        srv.register_song("US", song_id="7301", isrc="USGD00000001", title="实际时长不符", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"], duration_ms=500)
+        rt.scanner.scan()
+
+        # Hiro actually delivers a 3.0s 24-bit file (diff = +2.5s > 1.5s tolerance!)
+        src_long = tmp_path / "actual-3s-24bit.m4a"
+        _make_alac(src_long, bit_depth=24, sample_rate=44100, duration=3.0)
+        monkeypatch.setenv("FAKE_HIRO_AUDIO_FILE", str(src_long))
+
+        assert rt.region_upgrade.run_once()["enqueued"] == 1
+        job = rt.queue.list_jobs(status="queued")[0]
+        res = rt.queue.process_job(job["id"])
+        assert res["ok"] is True
+        assert res["action"] == "skipped_duration_mismatch"
+        assert f.read_bytes() == orig_bytes
+        assert list(cfg.trash_dir.glob("*")) == []
+
+        tid = rt.db.connect().execute("SELECT id FROM tracks").fetchone()["id"]
+        with rt.db.read() as conn:
+            chk = conn.execute("SELECT status, note FROM region_upgrade_checks WHERE track_id = ?", (tid,)).fetchone()
+            assert chk["status"] == "no_upgrade"
+            assert "时长不同" in chk["note"]
+
+        # Must NOT re-check or re-download on next cycle!
+        c2 = rt.region_upgrade.run_once()
+        assert c2["checked"] == 0 and c2["enqueued"] == 0
+    finally:
+        srv.close()
+
+
+# ---------------------------------------------------------------------------
+# 14. Requirement D: manual upgrade match duration priority, duration_diff_ms, and manual override allowed
+# ---------------------------------------------------------------------------
+
+
+def test_manual_match_duration_priority_diff_and_allows_different_duration_install(tmp_path: Path, monkeypatch) -> None:
+    srv = MockCatalogServer()
+    try:
+        cfg, app = _make_runtime(tmp_path, srv.base)
+        rt = app.state.rt
+
+        # Track 1: local 5s 16-bit. US has 24/96 (+8s mismatch) AND 24/44.1 (+0.3s match) -> picks 24/44.1!
+        f1 = cfg.music_dir / "T" / "测试艺人" / "手洗" / "测试艺人 - 优先同时长高配.flac"
+        # Track 2: local 5s 16-bit. US has 24/96 (+8s mismatch) AND 16/44.1 (+0.2s same spec) -> falls back to 24/96!
+        f2 = cfg.music_dir / "T" / "测试艺人" / "手洗" / "测试艺人 - 回退最高配.flac"
+        # Track 3: local duration_ms=0 -> duration_diff_ms is None
+        f3 = cfg.music_dir / "T" / "测试艺人" / "手洗" / "测试艺人 - 未知本地时长.flac"
+
+        for f, title, isrc in (
+            (f1, "优先同时长高配", "USMD00000001"),
+            (f2, "回退最高配", "USMD00000002"),
+            (f3, "未知本地时长", "USMD00000003"),
+        ):
+            _make_flac(f, bit_depth=16, sample_rate=44100, duration=5.0)
+            write_tags_and_cover(f, meta={"title": title, "artists": ["测试艺人"], "album": "手洗", "album_artist": "测试艺人", "isrc": isrc})
+
+        srv.register_song("US", song_id="7401", isrc="USMD00000001", title="优先同时长高配", audio_traits=["hi-res-lossless", "lossless"], hls_groups=["audio-alac-stereo-96000-24"], duration_ms=13000)
+        srv.register_song("US", song_id="7402", isrc="USMD00000001", title="优先同时长高配", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"], duration_ms=5300)
+
+        srv.register_song("US", song_id="7411", isrc="USMD00000002", title="回退最高配", audio_traits=["hi-res-lossless", "lossless"], hls_groups=["audio-alac-stereo-96000-24"], duration_ms=13000)
+        srv.register_song("US", song_id="7412", isrc="USMD00000002", title="回退最高配", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-16"], duration_ms=5200)
+
+        srv.register_song("US", song_id="7421", isrc="USMD00000003", title="未知本地时长", audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"], duration_ms=5000)
+
+        rt.scanner.scan()
+        by_title = {r["title"]: r["id"] for r in rt.db.connect().execute("SELECT id, title FROM tracks").fetchall()}
+        with rt.db.write() as conn:
+            conn.execute("UPDATE tracks SET duration_ms = 0 WHERE id = ?", (by_title["未知本地时长"],))
+
+        matched = rt.audit.match_apple_upgrades(list(by_title.values()), storefront="US")
+        m_by_title = {m["title"]: m for m in matched}
+
+        assert m_by_title["优先同时长高配"]["candidate"]["apple_song_id"] == "7402"
+        assert m_by_title["优先同时长高配"]["duration_diff_ms"] == 300
+        assert m_by_title["优先同时长高配"]["is_higher"] is True
+
+        assert m_by_title["回退最高配"]["candidate"]["apple_song_id"] == "7411"
+        assert m_by_title["回退最高配"]["duration_diff_ms"] == 8000
+        assert m_by_title["回退最高配"]["is_higher"] is True
+
+        assert m_by_title["未知本地时长"]["duration_diff_ms"] is None
+
+        # Manual upgrade with different duration (5.0s -> 8.0s) MUST NOT be rejected!
+        src_diff = tmp_path / "manual-8s-24bit.m4a"
+        _make_alac(src_diff, bit_depth=24, sample_rate=44100, duration=8.0)
+        monkeypatch.setenv("FAKE_HIRO_AUDIO_FILE", str(src_diff))
+
+        enq = rt.audit.enqueue_upgrades([{"replace_track_id": by_title["回退最高配"], "candidate": m_by_title["回退最高配"]["candidate"]}])
+        res = rt.queue.process_job(enq["job_ids"][0])
+        assert res["ok"] is True and res["action"] == "upgraded"
+        assert probe_audio_file(cfg.music_dir / res["file_path"], cfg.music_dir)["duration_ms"] >= 7500
+    finally:
+        srv.close()
+
+
+# ---------------------------------------------------------------------------
+# 15. Requirement E: preserve_existing_identity lyrics selection on duration mismatch vs match
+# ---------------------------------------------------------------------------
+
+
+def test_preserve_identity_lyrics_replaced_only_on_duration_mismatch_with_new_lyrics(tmp_path: Path, monkeypatch) -> None:
+    srv = MockCatalogServer()
+    try:
+        cfg, app = _make_runtime(tmp_path, srv.base)
+        rt = app.state.rt
+
+        f_diff_new = cfg.music_dir / "T" / "测试艺人" / "歌词" / "测试艺人 - 不同时长有新词.flac"
+        f_diff_none = cfg.music_dir / "T" / "测试艺人" / "歌词" / "测试艺人 - 不同时长无新词.flac"
+        f_same_new = cfg.music_dir / "T" / "测试艺人" / "歌词" / "测试艺人 - 同时长有新词.flac"
+        for f, title, isrc in (
+            (f_diff_new, "不同时长有新词", "USLYR0000001"),
+            (f_diff_none, "不同时长无新词", "USLYR0000002"),
+            (f_same_new, "同时长有新词", "USLYR0000003"),
+        ):
+            _make_flac(f, bit_depth=16, sample_rate=44100, duration=0.5)
+            write_tags_and_cover(
+                f,
+                meta={"title": title, "artists": ["测试艺人"], "album": "歌词", "album_artist": "测试艺人", "isrc": isrc, "source_storefront": "CN"},
+                lyrics_lrc="[00:00.10]旧版本歌词\n",
+            )
+            srv.register_song("US", song_id=f"750{isrc[-1]}", isrc=isrc, title=title, audio_traits=["lossless"], hls_groups=["audio-alac-stereo-44100-24"], duration_ms=500)
+        rt.scanner.scan()
+        by_title = {r["title"]: r["id"] for r in rt.db.connect().execute("SELECT id, title FROM tracks").fetchall()}
+
+        ttml = tmp_path / "new_lyrics.ttml"
+        ttml.write_text('<?xml version="1.0"?><tt><body><div><p begin="00:00:01.000">新版本对轴歌词</p></div></body></tt>', encoding="utf-8")
+
+        # 1) Duration mismatch (0.5s -> 3.0s) + new lyrics present -> MUST use new lyrics!
+        src_long = tmp_path / "long_24.m4a"
+        _make_alac(src_long, bit_depth=24, sample_rate=44100, duration=3.0)
+        monkeypatch.setenv("FAKE_HIRO_AUDIO_FILE", str(src_long))
+        monkeypatch.setenv("FAKE_HIRO_TTML_FILE", str(ttml))
+        enq1 = rt.queue.enqueue_batch([{
+            "replace_track_id": by_title["不同时长有新词"],
+            "preserve_existing_identity": True,
+            "storefront": "US",
+            "title": "不同时长有新词",
+            "isrc": "USLYR0000001",
+            "view_url": "https://music.apple.com/us/song/7501",
+        }], priority=80)
+        res1 = rt.queue.process_job(enq1["job_ids"][0])
+        assert res1["ok"] is True
+        assert "新版本对轴歌词" in probe_audio_file(f_diff_new, cfg.music_dir)["embedded_lyrics"]
+
+        # 2) Duration mismatch (0.5s -> 3.0s) + NO new lyrics -> MUST keep old lyrics!
+        monkeypatch.delenv("FAKE_HIRO_TTML_FILE", raising=False)
+        enq2 = rt.queue.enqueue_batch([{
+            "replace_track_id": by_title["不同时长无新词"],
+            "preserve_existing_identity": True,
+            "storefront": "US",
+            "title": "不同时长无新词",
+            "isrc": "USLYR0000002",
+            "view_url": "https://music.apple.com/us/song/7502",
+        }], priority=80)
+        res2 = rt.queue.process_job(enq2["job_ids"][0])
+        assert res2["ok"] is True
+        assert "旧版本歌词" in probe_audio_file(f_diff_none, cfg.music_dir)["embedded_lyrics"]
+
+        # 3) Same duration (0.5s -> 0.5s) + new lyrics present -> MUST keep old lyrics!
+        src_same = tmp_path / "same_24.m4a"
+        _make_alac(src_same, bit_depth=24, sample_rate=44100, duration=0.5)
+        monkeypatch.setenv("FAKE_HIRO_AUDIO_FILE", str(src_same))
+        monkeypatch.setenv("FAKE_HIRO_TTML_FILE", str(ttml))
+        enq3 = rt.queue.enqueue_batch([{
+            "replace_track_id": by_title["同时长有新词"],
+            "preserve_existing_identity": True,
+            "storefront": "US",
+            "title": "同时长有新词",
+            "isrc": "USLYR0000003",
+            "view_url": "https://music.apple.com/us/song/7503",
+        }], priority=80)
+        res3 = rt.queue.process_job(enq3["job_ids"][0])
+        assert res3["ok"] is True
+        assert "旧版本歌词" in probe_audio_file(f_same_new, cfg.music_dir)["embedded_lyrics"]
+    finally:
+        srv.close()

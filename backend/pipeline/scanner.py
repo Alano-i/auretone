@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -165,29 +166,42 @@ class LibraryScanner:
         to_upsert: list[dict[str, Any]] = []
         skipped = 0
         errors = 0
+        trash_root = self.cfg.trash_dir.resolve()
+        trash_in_music = trash_root != music_root and trash_root.is_relative_to(music_root)
 
-        for path in sorted(music_root.rglob("*")):
-            if not path.is_file():
-                continue
-            name = path.name
-            if name.startswith(".") or name.endswith(".part"):
-                continue
-            if path.suffix.lower() not in AUDIO_EXTENSIONS:
-                continue
-            rel = str(path.resolve().relative_to(music_root))
-            seen_paths.add(rel)
-            try:
-                st = path.stat()
-                lrc_exists = 1 if (path.with_suffix(".lrc").is_file() and path.with_suffix(".lrc").stat().st_size > 0) else 0
-                prev = existing.get(rel)
-                if prev and prev == (st.st_mtime_ns, st.st_size, lrc_exists):
-                    skipped += 1
+        for dirpath, dirnames, filenames in os.walk(music_root):
+            cur_dir = Path(dirpath)
+            if trash_in_music:
+                dirnames[:] = sorted(
+                    d for d in dirnames if not (cur_dir / d).resolve().is_relative_to(trash_root)
+                )
+            else:
+                dirnames.sort()
+            for name in sorted(filenames):
+                if name.startswith(".") or name.endswith(".part"):
                     continue
-                info = probe_audio_file(path, music_root)
-                self._cache_cover(info["cover_hash"], info["cover_bytes"])
-                to_upsert.append(info)
-            except Exception:
-                errors += 1
+                path = cur_dir / name
+                if path.suffix.lower() not in AUDIO_EXTENSIONS:
+                    continue
+                resolved_path = path.resolve()
+                if trash_in_music and resolved_path.is_relative_to(trash_root):
+                    continue
+                if not resolved_path.is_relative_to(music_root):
+                    continue
+                rel = str(resolved_path.relative_to(music_root))
+                seen_paths.add(rel)
+                try:
+                    st = path.stat()
+                    lrc_exists = 1 if (path.with_suffix(".lrc").is_file() and path.with_suffix(".lrc").stat().st_size > 0) else 0
+                    prev = existing.get(rel)
+                    if prev and prev == (st.st_mtime_ns, st.st_size, lrc_exists):
+                        skipped += 1
+                        continue
+                    info = probe_audio_file(path, music_root)
+                    self._cache_cover(info["cover_hash"], info["cover_bytes"])
+                    to_upsert.append(info)
+                except Exception:
+                    errors += 1
 
         missing = [p for p in existing if p not in seen_paths]
         now = int(time.time())

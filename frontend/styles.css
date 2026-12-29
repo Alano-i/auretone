@@ -1454,6 +1454,14 @@ input[type="range"] { accent-color: var(--accent); cursor: pointer; }
   padding-top: 12px;
   border-top: 1px solid var(--border);
 }
+.region-upgrade-subtoggle {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+  padding-left: 20px;
+  border-left: 2px solid var(--border);
+}
 .region-upgrade-card {
   gap: 12px;
 }

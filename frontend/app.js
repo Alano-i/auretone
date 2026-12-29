@@ -248,6 +248,26 @@ async function loadVersionInfo() {
   applyVersionInfo("暂时无法获取");
 }
 
+async function loadTrashInfo() {
+  setInfoValue("sysTrashPath", "获取中…", true);
+  setInfoValue("sysTrashUsage", "获取中…", true);
+  try {
+    const info = await apiFetch("/api/system/trash");
+    const pathText = info.writable === false ? `${info.path}（目录不可写）` : info.path;
+    setInfoValue("sysTrashPath", pathText || "未知", !info.path || info.writable === false);
+    let usageText = "0 B（空）";
+    if (info.truncated) {
+      usageText = `≥ ${fmtBytes(info.total_bytes || 0)}（已统计前 ${Number(info.file_count || 0)} 个文件）`;
+    } else if (Number(info.file_count || 0) > 0) {
+      usageText = `${fmtBytes(info.total_bytes || 0)}（${Number(info.file_count)} 个文件）`;
+    }
+    setInfoValue("sysTrashUsage", usageText, false);
+  } catch (_) {
+    setInfoValue("sysTrashPath", "暂时无法获取", true);
+    setInfoValue("sysTrashUsage", "暂时无法获取", true);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Auth & User Shell
 // ---------------------------------------------------------------------------
@@ -2209,7 +2229,7 @@ async function renderAudit(root) {
       <div class="page-head">
         <div>
           <h1 class="page-title">曲库体检中心</h1>
-          <p class="page-sub">老库 Apple 原版洗版 · 同曲去重留高配 · 路径归正 · 缺失封面/内嵌歌词/标签统计与回填（旧文件均安全移入 /data/trash）</p>
+          <p class="page-sub">老库 Apple 原版洗版 · 同曲去重留高配 · 路径归正 · 缺失封面/内嵌歌词/标签统计与回填（旧文件均安全移入回收站）</p>
         </div>
         <div class="row-actions">
           <button class="btn btn-sm" id="auditSimplifyLyricsBtn" type="button">存量歌词繁转简</button>
@@ -2247,7 +2267,7 @@ async function renderAudit(root) {
                   <span class="page-sub">· ${esc(item.artist)}</span>
                 </div>
                 <div class="ru-badges">
-                  ${item.prev_storefront && item.target_storefront ? `<span class="pill neutral">${esc(item.prev_storefront)} → ${esc(item.target_storefront)}</span>` : ""}
+                  ${item.target_storefront ? `<span class="pill neutral">${esc(item.prev_storefront || "未知")} → ${esc(item.target_storefront)}</span>` : ""}
                   <span class="pill hires">${esc(item.prev_spec)} → ${esc(item.new_spec)}</span>
                 </div>
               </div>
@@ -2297,8 +2317,17 @@ async function renderAudit(root) {
       box.innerHTML = `<div class="card"><div class="empty-state">太棒了！全库均已符合 Apple Music 规范来源，暂无待洗版曲目。</div></div>`;
       return;
     }
-    const higherEntries = items.map((it) => matchMap.get(it.id)).filter((m) => m && m.matched && m.is_higher);
-    const initialBtnLabel = higherEntries.length ? `一键后台洗版可升级 (${higherEntries.length})` : "一键后台洗版已选 (0)";
+    const isDurationMismatch = (m) => {
+      if (!m || m.duration_diff_ms == null) return false;
+      const tol = Number(m.duration_tolerance_ms || 1500);
+      return Math.abs(Number(m.duration_diff_ms)) > tol;
+    };
+    const defaultSelected = items
+      .map((it) => matchMap.get(it.id))
+      .filter((m) => m && m.matched && m.is_higher && !isDurationMismatch(m));
+    const initialBtnLabel = defaultSelected.length
+      ? `一键后台洗版可升级 (${defaultSelected.length})`
+      : "一键后台洗版已选 (0)";
     box.innerHTML = `
       <div class="card">
         <div class="card-head">
@@ -2306,7 +2335,7 @@ async function renderAudit(root) {
           <div class="row-actions">
             <button class="btn btn-sm" id="selectTop20Btn" type="button">勾选前 20 首</button>
             <button class="btn btn-sm btn-primary" id="matchAppleBtn" type="button">匹配 Apple 原版（查规格）</button>
-            <button class="btn btn-sm btn-primary" id="enqueueUpgradeBtn" type="button" ${higherEntries.length ? "" : "disabled"}>${initialBtnLabel}</button>
+            <button class="btn btn-sm btn-primary" id="enqueueUpgradeBtn" type="button" ${defaultSelected.length ? "" : "disabled"}>${initialBtnLabel}</button>
           </div>
         </div>
         <div id="auditUpgradeList" style="display:flex;flex-direction:column;gap:6px;"></div>
@@ -2320,6 +2349,8 @@ async function renderAudit(root) {
         ? `<span class="pill warn">疑似换源降级</span>`
         : `<span class="pill neutral">其他音源老库</span>`;
       let matchBadge = "";
+      let durWarnBadge = "";
+      const durMismatch = Boolean(m && m.matched && isDurationMismatch(m));
       if (m) {
         if (!m.matched) {
           matchBadge = `<span class="pill danger">${esc(m.target_storefront || "主区")}未匹配</span>`;
@@ -2330,15 +2361,19 @@ async function renderAudit(root) {
           const sameSpec = m.target_spec ? `（${esc(m.target_spec)}）` : "";
           matchBadge = `<span class="pill neutral">已是最高${sameSpec}</span>`;
         }
+        if (durMismatch) {
+          const diffSecs = (Math.abs(Number(m.duration_diff_ms)) / 1000).toFixed(1);
+          durWarnBadge = `<span class="pill warn">时长相差 ${esc(diffSecs)} 秒，可能是不同版本</span>`;
+        }
       }
-      const defaultChecked = Boolean(m && m.matched && m.is_higher);
+      const defaultChecked = Boolean(m && m.matched && m.is_higher && !durMismatch);
       const row = document.createElement("div");
       row.className = "row-item";
       row.innerHTML = `
         <label style="display:flex;align-items:center;gap:10px;flex:1;min-width:0;cursor:pointer;">
           <input type="checkbox" class="audit-upg-chk" value="${esc(it.id)}" ${defaultChecked ? "checked" : ""} />
           <div class="row-item-main">
-            <div class="row-item-title">${esc(it.title)} ${srcBadge} ${qualityPillHtml(it)} ${matchBadge}</div>
+            <div class="row-item-title">${esc(it.title)} ${srcBadge} ${qualityPillHtml(it)} ${matchBadge} ${durWarnBadge}</div>
             <div class="row-item-sub">${esc(it.artist)} · ${esc(it.album)} · ${fmtBytes(it.file_size)}</div>
           </div>
         </label>
@@ -2398,7 +2433,7 @@ async function renderAudit(root) {
       });
       if (!payloadItems.length) { toast("请勾选要洗版的已匹配曲目", "warn"); return; }
       const r = await apiFetch("/api/audit/upgrade-enqueue", { method: "POST", body: { items: payloadItems } });
-      toast(`已入队 ${r.queued} 首后台洗版（旧文件将自动备份进 /data/trash）`, "ok");
+      toast(`已入队 ${r.queued} 首后台洗版（旧文件将自动备份进回收站）`, "ok");
       pollJobBadge();
       navigate("jobs");
     });
@@ -2424,7 +2459,7 @@ async function renderAudit(root) {
     `;
 
     $("resolveAllDupBtn").addEventListener("click", async () => {
-      if (!confirm(`确认将全部 ${groups.length} 组中推荐淘汰的 ${allTrashIds.length} 首低配副本安全移入 /data/trash 回收站？`)) return;
+      if (!confirm(`确认将全部 ${groups.length} 组中推荐淘汰的 ${allTrashIds.length} 首低配副本安全移入回收站？`)) return;
       const r = await apiFetch("/api/audit/trash", { method: "POST", body: { track_ids: allTrashIds } });
       toast(`已安全移入回收站 ${r.trashed} 首，释放 ${fmtBytes(r.freed_bytes)}`, "ok");
       report = await apiFetch("/api/audit/report?limit=250");
@@ -2696,7 +2731,7 @@ async function renderAudit(root) {
           .map(([id, candidate]) => ({ replace_track_id: id, candidate, reason: "lyrics" }));
         if (!payloadItems.length) { toast("请勾选可重抓内嵌歌词的曲目", "warn"); return; }
         const r = await apiFetch("/api/audit/upgrade-enqueue", { method: "POST", body: { items: payloadItems } });
-        toast(`已送入后台队列重抓内嵌歌词 ${r.queued} 首（原文件自动备份至 /data/trash）`, "ok");
+        toast(`已送入后台队列重抓内嵌歌词 ${r.queued} 首（原文件自动备份至回收站）`, "ok");
         pollJobBadge();
         navigate("jobs");
       });
@@ -3341,7 +3376,14 @@ async function renderSettings(root) {
           <input type="checkbox" role="switch" id="cfgAutoRegionUpgrade" ${s.auto_region_upgrade !== false ? "checked" : ""} />
           <span>自动换成主区的更高音质版本</span>
         </label>
-        <span class="field-hint">额度用完时先用其他区下载，恢复后只替换音质更高的，旧文件进回收站。</span>
+        <span class="field-hint">额度用完时先用其他区下载，恢复后只替换时长一致且音质更高的同一录音，旧文件进回收站。</span>
+        <div class="region-upgrade-subtoggle">
+          <label class="switch">
+            <input type="checkbox" role="switch" id="cfgAutoRegionUpgradeUnknown" ${s.auto_region_upgrade_unknown_source ? "checked" : ""} ${s.auto_region_upgrade === false ? "disabled" : ""} />
+            <span>同时检查来源未知的旧歌</span>
+          </label>
+          <span class="field-hint">开启后会一并检查没有来源记录的旧歌（需有 ISRC 且时长一致）；来源明确的其他区曲目仍优先检查。关闭主开关时此项不可用。</span>
+        </div>
       </div>
       <div><button class="btn btn-primary" id="saveSettingsBtn" type="button">保存全局配置</button></div>
     </div>
@@ -3462,10 +3504,13 @@ async function renderSettings(root) {
       <dl class="info-list">
         <div class="info-row"><dt>Auretone 版本</dt><dd id="sysAuretoneVersion"></dd></div>
         <div class="info-row"><dt>Hiro 引擎版本</dt><dd id="sysHiroVersion"></dd></div>
+        <div class="info-row"><dt>回收站目录</dt><dd id="sysTrashPath"></dd></div>
+        <div class="info-row"><dt>回收站占用</dt><dd id="sysTrashUsage"></dd></div>
       </dl>
     </div>
   `;
   loadVersionInfo();
+  loadTrashInfo();
 
   renderAccountList(accRes.accounts);
 
@@ -3508,6 +3553,10 @@ async function renderSettings(root) {
 
   $("setSimplifyLyricsBtn").addEventListener("click", (e) => runBulkSimplifyLyrics(e.currentTarget));
 
+  $("cfgAutoRegionUpgrade").addEventListener("change", () => {
+    $("cfgAutoRegionUpgradeUnknown").disabled = !$("cfgAutoRegionUpgrade").checked;
+  });
+
   $("saveSettingsBtn").addEventListener("click", async () => {
     const numOr = (raw, fb) => {
       const s = String(raw ?? "").trim();
@@ -3529,12 +3578,15 @@ async function renderSettings(root) {
         auto_sync_interval_hours: numOr($("cfgAutoSyncHours").value, 24),
         auto_enqueue_synced: $("cfgAutoEnqueue").checked,
         auto_region_upgrade: $("cfgAutoRegionUpgrade").checked,
+        auto_region_upgrade_unknown_source: $("cfgAutoRegionUpgradeUnknown").checked,
         subsonic_storefront: $("cfgSubsonicSf").value,
         subsonic_chart_storefronts: Array.from($("cfgChartSfs").querySelectorAll("input:checked"), (c) => c.value),
       },
     });
     $("cfgAutoSyncHours").value = saved.settings.auto_sync_interval_hours; // the server clamps it to 6–168
     $("cfgAutoRegionUpgrade").checked = Boolean(saved.settings.auto_region_upgrade);
+    $("cfgAutoRegionUpgradeUnknown").checked = Boolean(saved.settings.auto_region_upgrade_unknown_source);
+    $("cfgAutoRegionUpgradeUnknown").disabled = !saved.settings.auto_region_upgrade;
     toast("全局配置已保存", "ok");
   });
 

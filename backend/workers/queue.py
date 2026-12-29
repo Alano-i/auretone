@@ -43,6 +43,7 @@ from backend.pipeline.filters import (
 from backend.pipeline.lyrics import resolve_music_file
 from backend.pipeline.matcher import match_library_tracks
 from backend.pipeline.scanner import LibraryScanner
+from backend.pipeline.trash import backup_file_to_trash, move_file_to_trash, prune_empty_parents
 
 logger = logging.getLogger(__name__)
 
@@ -347,6 +348,7 @@ class JobQueueWorker:
             "auto_complete_album_max_tracks": 20,
             "auto_quota_reserve": 50,  # daily quota that AUTOMATIC_SOURCES must leave untouched
             "auto_region_upgrade": True,  # auto-upgrade supplementary storefront tracks when primary has higher quality
+            "auto_region_upgrade_unknown_source": False,  # also auto-check tracks with empty source_storefront
             "last_region_upgrade_at": 0,
         }
 
@@ -499,6 +501,13 @@ class JobQueueWorker:
             )
         return job_id, True
 
+    @staticmethod
+    def _is_unknown_source_track(conn: Any, track_id: str) -> bool:
+        if not track_id:
+            return False
+        row = conn.execute("SELECT source_storefront FROM tracks WHERE id = ?", (track_id,)).fetchone()
+        return bool(row) and not str(row["source_storefront"] or "").strip()
+
     def _claim_queued(self, job_id: str) -> bool:
         """Mark a queued job as running unless it was cancelled or taken over, or has to wait."""
         settings = self.current_settings()
@@ -518,6 +527,11 @@ class JobQueueWorker:
             elif source == "auto_region_upgrade":
                 rep_id = str(payload.get("replace_track_id") or "").strip()
                 if not bool(settings.get("auto_region_upgrade", True)):
+                    defer_to = now + 300
+                elif (
+                    not bool(settings.get("auto_region_upgrade_unknown_source", False))
+                    and self._is_unknown_source_track(conn, rep_id)
+                ):
                     defer_to = now + 300
                 elif rep_id and self.play_protection_remaining_secs(rep_id) > 0:
                     defer_to = now + PLAY_PROTECT_SECS
@@ -777,32 +791,66 @@ class JobQueueWorker:
 
     def _backup_file_to_trash(self, audio_path: Path, *, tag: str) -> Path:
         """Atomically copy ``audio_path`` (and sidecar .lrc if present) into trash_dir and verify size."""
-        self.cfg.trash_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        prefix = f"{stamp}-{tag or uuid.uuid4().hex[:8]}"
-        dst = self.cfg.trash_dir / f"{prefix}-{audio_path.name}"
-        if dst.exists():
-            dst = self.cfg.trash_dir / f"{prefix}-{uuid.uuid4().hex[:4]}-{audio_path.name}"
-        src_size = audio_path.stat().st_size
-        tmp = self.cfg.trash_dir / f".auretone-trash-{uuid.uuid4().hex}.part"
-        try:
-            shutil.copy2(str(audio_path), str(tmp))
-            os.replace(str(tmp), str(dst))
-        finally:
-            if tmp.exists():
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
-        if not dst.is_file() or dst.stat().st_size != src_size:
-            raise OSError("回收站备份校验失败，已终止替换")
-        lrc = audio_path.with_suffix(".lrc")
-        if lrc.is_file():
-            try:
-                shutil.copy2(str(lrc), str(dst.with_suffix(".lrc")))
-            except OSError:
-                pass
-        return dst
+        return backup_file_to_trash(audio_path, self.cfg.trash_dir, tag=tag)
+
+    def _record_auto_no_upgrade(
+        self,
+        track_id: str,
+        target_storefront: str,
+        *,
+        song_id: str = "",
+        spec: Any = None,
+        mtime_ns: int = 0,
+        file_size: int = 0,
+        note: str = "",
+    ) -> None:
+        if not track_id:
+            return
+        now = int(time.time())
+        p_bd = int(spec.bit_depth) if spec is not None else 0
+        p_sr = int(spec.sample_rate) if spec is not None else 0
+        p_hr = 1 if (spec is not None and spec.hi_res_lossless) else 0
+        p_ll = 1 if (spec is not None and spec.is_lossless) else 0
+        with self.db.write() as conn:
+            if not conn.execute("SELECT 1 FROM tracks WHERE id = ?", (track_id,)).fetchone():
+                return
+            conn.execute(
+                """
+                INSERT INTO region_upgrade_checks (
+                    track_id, target_storefront, status, primary_song_id,
+                    primary_bit_depth, primary_sample_rate, primary_hi_res, primary_is_lossless,
+                    file_mtime_ns, file_size, checked_at, next_check_at, attempts, note, updated_at
+                ) VALUES (?, ?, 'no_upgrade', ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+                ON CONFLICT(track_id) DO UPDATE SET
+                    target_storefront = excluded.target_storefront,
+                    status = 'no_upgrade',
+                    primary_bit_depth = excluded.primary_bit_depth,
+                    primary_sample_rate = excluded.primary_sample_rate,
+                    primary_hi_res = excluded.primary_hi_res,
+                    primary_is_lossless = excluded.primary_is_lossless,
+                    file_mtime_ns = excluded.file_mtime_ns,
+                    file_size = excluded.file_size,
+                    checked_at = excluded.checked_at,
+                    next_check_at = 0,
+                    attempts = 0,
+                    note = excluded.note,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    track_id,
+                    target_storefront,
+                    song_id,
+                    p_bd,
+                    p_sr,
+                    p_hr,
+                    p_ll,
+                    mtime_ns,
+                    file_size,
+                    now,
+                    note[:300],
+                    now,
+                ),
+            )
 
     def _release_queued_check(
         self,
@@ -853,6 +901,23 @@ class JobQueueWorker:
             self._defer_job(job_id, now + 300)
             return {"ok": False, "skipped": True, "deferred": True, "reason": "auto_region_upgrade_disabled"}
 
+        # Respect auto_region_upgrade_unknown_source toggle for already-queued unknown-source jobs.
+        if (
+            is_auto_region_upgrade
+            and replace_track_id
+            and not bool(settings.get("auto_region_upgrade_unknown_source", False))
+        ):
+            with self.db.read() as conn:
+                is_unknown_src = self._is_unknown_source_track(conn, replace_track_id)
+            if is_unknown_src:
+                self._defer_job(job_id, now + 300)
+                return {
+                    "ok": False,
+                    "skipped": True,
+                    "deferred": True,
+                    "reason": "auto_region_upgrade_unknown_source_disabled",
+                }
+
         # Defer auto-upgrade if this track was streamed within the last 15 minutes (protects active playback).
         if is_auto_region_upgrade and replace_track_id and self.play_protection_remaining_secs(replace_track_id) > 0:
             defer_to = now + PLAY_PROTECT_SECS
@@ -863,10 +928,11 @@ class JobQueueWorker:
         expected_file_path = ""
         expected_mtime_ns = 0
         expected_file_size = 0
+        local_duration_ms = 0
         if replace_track_id and preserve_identity:
             with self.db.read() as conn:
                 old_row = conn.execute(
-                    "SELECT id, file_path, source_storefront, mtime_ns, file_size FROM tracks WHERE id = ?",
+                    "SELECT id, file_path, source_storefront, duration_ms, mtime_ns, file_size FROM tracks WHERE id = ?",
                     (replace_track_id,),
                 ).fetchone()
             old_file = resolve_music_file(self.cfg.music_dir, old_row["file_path"]) if old_row else None
@@ -893,6 +959,19 @@ class JobQueueWorker:
             expected_file_path = str(old_row["file_path"])
             expected_mtime_ns = int(old_row["mtime_ns"] or 0)
             expected_file_size = int(old_row["file_size"] or 0)
+            local_duration_ms = int(old_row["duration_ms"] or 0)
+            if is_auto_region_upgrade and local_duration_ms <= 0:
+                res = {"action": "aborted_unknown_duration", "replaced_track_id": replace_track_id}
+                self._mark_succeeded(job_id, "", res)
+                self._record_auto_no_upgrade(
+                    replace_track_id,
+                    strict_sf or normalize_storefront(payload.get("storefront") or ""),
+                    song_id=clean_one_line(payload.get("apple_song_id"), 32),
+                    mtime_ns=expected_mtime_ns,
+                    file_size=expected_file_size,
+                    note="本地曲目时长未知，未自动替换",
+                )
+                return {"ok": True, **res}
             # Check disk mtime/size against DB BEFORE calling Hiro so stale-disk files consume 0 download quota.
             disk_stat = old_file.stat()
             if (expected_mtime_ns and disk_stat.st_mtime_ns != expected_mtime_ns) or (
@@ -941,6 +1020,46 @@ class JobQueueWorker:
                 return {"ok": False, "error": msg}
         else:
             candidates = self.pool.select_candidates(preferred_storefront=preferred_sf)
+
+        # Protect legacy queued auto-upgrade jobs (created before duration verification existed) before consuming quota.
+        if (
+            is_auto_region_upgrade
+            and replace_track_id
+            and local_duration_ms > 0
+            and not payload.get("duration_verified")
+        ):
+            from backend.pipeline.region_upgrade import (
+                UPGRADE_DURATION_TOLERANCE_MS,
+                duration_diff_ms,
+                format_duration_diff_secs,
+            )
+
+            check_sf = strict_sf or preferred_sf
+            check_song_id = clean_one_line(payload.get("apple_song_id"), 32)
+            if not check_song_id and payload.get("view_url"):
+                try:
+                    parsed = parse_apple_music_url(str(payload.get("view_url") or ""))
+                    if parsed.get("kind") == "song":
+                        check_song_id = parsed.get("id") or ""
+                except Exception:
+                    check_song_id = ""
+            if check_song_id and check_sf:
+                try:
+                    looked = self.amp.lookup_song(check_song_id, check_sf, metadata_lang)
+                except Exception:
+                    looked = None
+                if looked is not None:
+                    diff = duration_diff_ms(looked.get("duration_ms"), local_duration_ms)
+                    if diff is not None and abs(diff) > UPGRADE_DURATION_TOLERANCE_MS:
+                        reason = f"旧版待升记录时长不同（差 {format_duration_diff_secs(diff)} 秒），已取消本次下载并重检"
+                        res = {
+                            "action": "aborted_duration_mismatch",
+                            "replaced_track_id": replace_track_id,
+                            "duration_diff_ms": diff,
+                        }
+                        self._mark_succeeded(job_id, "", res)
+                        self._release_queued_check(replace_track_id, status="pending", next_check_at=0, note=reason)
+                        return {"ok": True, **res}
 
         with self.db.write() as conn:
             cur = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -1169,14 +1288,61 @@ class JobQueueWorker:
                 if old_file and old_file.is_file():
                     old_probed = probe_audio_file(old_file, self.cfg.music_dir)
 
+            raw_probed: dict[str, Any] | None = None
+            new_probed: dict[str, Any] | None = None
+            if replace_track_id and old_probed is not None:
+                raw_probed = probe_audio_file(dl_result.audio_path, dl_result.audio_path.parent)
+                new_probed = probe_audio_file(processed, processed.parent)
+
+            # Pre-install duration guard (auto-upgrade only; manual upgrades are never rejected for duration).
+            if replace_track_id and source.job_source == "auto_region_upgrade" and old_probed is not None and new_probed is not None:
+                from backend.pipeline.region_upgrade import (
+                    UPGRADE_DURATION_TOLERANCE_MS,
+                    duration_diff_ms,
+                    format_duration_diff_secs,
+                )
+
+                old_dur = int(old_probed.get("duration_ms") or 0)
+                new_dur = int(new_probed.get("duration_ms") or (raw_probed or {}).get("duration_ms") or 0)
+                diff = duration_diff_ms(new_dur, old_dur)
+                if diff is None or abs(diff) > UPGRADE_DURATION_TOLERANCE_MS:
+                    reason = (
+                        "落盘核对时长未知，未自动替换"
+                        if diff is None
+                        else f"落盘核对实际时长不同（差 {format_duration_diff_secs(diff)} 秒），未自动替换"
+                    )
+                    self._record_auto_no_upgrade(
+                        replace_track_id,
+                        winning_acc["storefront"],
+                        song_id=str(canonical_meta.get("apple_song_id") or ""),
+                        mtime_ns=int(old_probed["mtime_ns"]),
+                        file_size=int(old_probed["file_size"]),
+                        note=reason,
+                    )
+                    res = {
+                        "action": "skipped_duration_mismatch",
+                        "replaced_track_id": replace_track_id,
+                        "old_duration_ms": old_dur,
+                        "new_duration_ms": new_dur,
+                        "duration_diff_ms": diff,
+                        "source_storefront": winning_acc["storefront"],
+                        "account_id": winning_acc["id"],
+                    }
+                    self._mark_succeeded(job_id, winning_acc["id"], res)
+                    return {"ok": True, **res}
+
             # Final pre-install quality verification against BOTH the downloaded source file (catches lossy AAC
             # before FLAC transcoding could mask its codec) and the transcoded output file.
             # Auto-upgrade requires strictly higher spec; manual upgrade allows same-spec replacement but always rejects downgrades.
-            if replace_track_id and (source.require_higher_quality or source.reject_lower_quality) and old_probed is not None:
+            if (
+                replace_track_id
+                and (source.require_higher_quality or source.reject_lower_quality)
+                and old_probed is not None
+                and raw_probed is not None
+                and new_probed is not None
+            ):
                 from backend.pipeline.region_upgrade import format_audio_spec, is_strictly_higher, spec_from_track
 
-                raw_probed = probe_audio_file(dl_result.audio_path, dl_result.audio_path.parent)
-                new_probed = probe_audio_file(processed, processed.parent)
                 old_spec = spec_from_track(old_probed)
                 raw_spec = spec_from_track(raw_probed)
                 new_spec = spec_from_track(new_probed)
@@ -1189,45 +1355,15 @@ class JobQueueWorker:
                     old_label = format_audio_spec(old_spec, fallback_tier=str(old_probed.get("quality_tier") or ""))
                     new_label = format_audio_spec(effective_spec, fallback_tier=effective_tier)
                     if source.job_source == "auto_region_upgrade":
-                        now = int(time.time())
-                        with self.db.write() as conn:
-                            conn.execute(
-                                """
-                                INSERT INTO region_upgrade_checks (
-                                    track_id, target_storefront, status, primary_song_id,
-                                    primary_bit_depth, primary_sample_rate, primary_hi_res, primary_is_lossless,
-                                    file_mtime_ns, file_size, checked_at, next_check_at, attempts, note, updated_at
-                                ) VALUES (?, ?, 'no_upgrade', ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
-                                ON CONFLICT(track_id) DO UPDATE SET
-                                    target_storefront = excluded.target_storefront,
-                                    status = 'no_upgrade',
-                                    primary_bit_depth = excluded.primary_bit_depth,
-                                    primary_sample_rate = excluded.primary_sample_rate,
-                                    primary_hi_res = excluded.primary_hi_res,
-                                    primary_is_lossless = excluded.primary_is_lossless,
-                                    file_mtime_ns = excluded.file_mtime_ns,
-                                    file_size = excluded.file_size,
-                                    checked_at = excluded.checked_at,
-                                    next_check_at = 0,
-                                    attempts = 0,
-                                    note = excluded.note,
-                                    updated_at = excluded.updated_at
-                                """,
-                                (
-                                    replace_track_id,
-                                    winning_acc["storefront"],
-                                    str(canonical_meta.get("apple_song_id") or ""),
-                                    effective_spec.bit_depth,
-                                    effective_spec.sample_rate,
-                                    1 if effective_spec.hi_res_lossless else 0,
-                                    1 if effective_spec.is_lossless else 0,
-                                    int(old_probed["mtime_ns"]),
-                                    int(old_probed["file_size"]),
-                                    now,
-                                    f"落盘核对未更高（{new_label} ≤ {old_label}）",
-                                    now,
-                                ),
-                            )
+                        self._record_auto_no_upgrade(
+                            replace_track_id,
+                            winning_acc["storefront"],
+                            song_id=str(canonical_meta.get("apple_song_id") or ""),
+                            spec=effective_spec,
+                            mtime_ns=int(old_probed["mtime_ns"]),
+                            file_size=int(old_probed["file_size"]),
+                            note=f"落盘核对未更高（{new_label} ≤ {old_label}）",
+                        )
                     action = "skipped_not_higher" if source.require_higher_quality else "skipped_lower_quality"
                     res = {
                         "action": action,
@@ -1284,12 +1420,22 @@ class JobQueueWorker:
                         )
                     except OSError:
                         old_sidecar = ""
-                if old_embedded.strip():
+                from backend.pipeline.region_upgrade import UPGRADE_DURATION_TOLERANCE_MS, duration_diff_ms
+
+                dur_diff = duration_diff_ms(
+                    (new_probed or {}).get("duration_ms") or (raw_probed or {}).get("duration_ms"),
+                    old_probed.get("duration_ms"),
+                )
+                lyrics_duration_mismatch = dur_diff is not None and abs(dur_diff) > UPGRADE_DURATION_TOLERANCE_MS
+                new_lyrics = str(dl_result.lyrics_lrc or "")
+                if lyrics_duration_mismatch and new_lyrics.strip():
+                    lyrics_to_write = new_lyrics
+                elif old_embedded.strip():
                     lyrics_to_write = old_embedded
                 elif old_sidecar.strip():
                     lyrics_to_write = old_sidecar
                 else:
-                    lyrics_to_write = dl_result.lyrics_lrc
+                    lyrics_to_write = new_lyrics
             else:
                 cover_bytes, cover_mime = self._get_or_fetch_cover(
                     str(canonical_meta.get("cover_url") or ""),
@@ -1356,8 +1502,6 @@ class JobQueueWorker:
             if replace_track_id:
                 self.db.replace_track_preserve_userdata(replace_track_id, indexed["id"])
                 if old_file and not same_path and old_file.is_file():
-                    from backend.pipeline.audit import prune_empty_parents
-
                     old_lrc = old_file.with_suffix(".lrc")
                     try:
                         old_file.unlink()
@@ -1368,7 +1512,7 @@ class JobQueueWorker:
                             old_lrc.unlink()
                         except OSError:
                             pass
-                    prune_empty_parents(old_file.parent, self.cfg.music_dir)
+                    prune_empty_parents(old_file.parent, self.cfg.music_dir, keep_dirs=(self.cfg.trash_dir,))
 
             stale_lrc = dest_audio.with_suffix(".lrc")
             if stale_lrc.is_file() and lyrics_to_write.strip() and not write_lrc:
@@ -1379,8 +1523,12 @@ class JobQueueWorker:
                     except OSError:
                         pass
                 else:
-                    self.cfg.trash_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(stale_lrc), str(self.cfg.trash_dir / f"upg-{(replace_track_id or job_id)[-6:]}-{stale_lrc.name}"))
+                    move_file_to_trash(
+                        stale_lrc,
+                        self.cfg.trash_dir,
+                        self.cfg.music_dir,
+                        tag=f"upg-{(replace_track_id or job_id)[-6:]}",
+                    )
 
             if replace_track_id and source.job_source == "auto_region_upgrade":
                 now = int(time.time())
@@ -1439,7 +1587,7 @@ class JobQueueWorker:
                             int(indexed["file_size"] or 0),
                             now,
                             now,
-                            f"{prev_sf} → {winning_acc['storefront']}",
+                            f"{prev_sf or '未知'} → {winning_acc['storefront']}",
                             now,
                         ),
                     )

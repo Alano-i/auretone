@@ -39,13 +39,17 @@ from backend.pipeline.filters import (
 )
 from backend.pipeline.lyrics import resolve_music_file
 from backend.pipeline.region_upgrade import (
+    MAX_SPEC_PROBE_CANDIDATES,
+    UPGRADE_DURATION_TOLERANCE_MS,
     AudioSpec,
+    duration_diff_ms,
     fetch_song_audio_spec,
     format_audio_spec,
     is_strictly_higher,
     spec_from_track,
 )
 from backend.pipeline.scanner import LibraryScanner
+from backend.pipeline.trash import move_file_to_trash, prune_empty_parents
 from backend.workers.queue import JobQueueWorker
 
 
@@ -64,42 +68,6 @@ class AuditError(Exception):
         self.code = code
         self.message = message
         self.status = status
-
-
-def prune_empty_parents(start_dir: Path, stop_root: Path) -> None:
-    """Remove empty directories walking upward from start_dir, stopping strictly below stop_root."""
-    root = stop_root.resolve()
-    cur = start_dir.resolve()
-    while cur != root and cur.is_relative_to(root):
-        try:
-            if any(cur.iterdir()):
-                break
-            cur.rmdir()
-            cur = cur.parent
-        except OSError:
-            break
-
-
-def move_file_to_trash(audio_path: Path, trash_dir: Path, music_root: Path, tag: str = "") -> Path | None:
-    """Safely move an audio file (and sidecar .lrc if present) to /data/trash instead of hard-deleting."""
-    if not audio_path.is_file():
-        return None
-    trash_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    prefix = f"{stamp}-{tag or uuid.uuid4().hex[:8]}"
-    dst = trash_dir / f"{prefix}-{audio_path.name}"
-    if dst.exists():
-        dst = trash_dir / f"{prefix}-{uuid.uuid4().hex[:4]}-{audio_path.name}"
-    parent = audio_path.parent
-    shutil.move(str(audio_path), str(dst))
-    lrc = audio_path.with_suffix(".lrc")
-    if lrc.is_file():
-        try:
-            shutil.move(str(lrc), str(dst.with_suffix(".lrc")))
-        except OSError:
-            pass
-    prune_empty_parents(parent, music_root)
-    return dst
 
 
 def _quality_rank(row: dict[str, Any]) -> tuple[int, int, int, int, int]:
@@ -464,6 +432,8 @@ class LibraryAuditService:
             isrc = clean_one_line(row.get("isrc"), 32).upper()
             title = str(row.get("title") or "")
             artist = str(row.get("album_artist") or row.get("artist") or "")
+            local_duration_ms = int(row.get("duration_ms") or 0)
+            current_spec = spec_from_track(row)
             best: dict[str, Any] | None = None
             target_spec: AudioSpec | None = None
             match_by = ""
@@ -471,17 +441,72 @@ class LibraryAuditService:
                 if isrc:
                     cands = self.amp.lookup_songs_by_isrc(isrc, sf, lang)
                     if cands:
-                        cands.sort(key=lambda c: 0 if "hi-res-lossless" in (c.get("audio_traits") or []) else 1)
-                        for cand in cands[:3]:
+                        def _cand_pre_sort(c: dict[str, Any]) -> tuple[int, int, int]:
+                            traits = {str(t).strip().lower() for t in (c.get("audio_traits") or []) if t}
+                            is_hr = 0 if ("hi-res-lossless" in traits or "hi_res_lossless" in traits) else 1
+                            is_ll = 0 if "lossless" in traits else 1
+                            d = duration_diff_ms(c.get("duration_ms"), local_duration_ms)
+                            return (is_hr, is_ll, abs(d) if d is not None else 10**9)
+
+                        matched_dur: list[dict[str, Any]] = []
+                        other_cands: list[dict[str, Any]] = []
+                        for c in cands:
+                            d = duration_diff_ms(c.get("duration_ms"), local_duration_ms)
+                            if d is not None and abs(d) <= UPGRADE_DURATION_TOLERANCE_MS:
+                                matched_dur.append(c)
+                            else:
+                                other_cands.append(c)
+
+                        matched_dur.sort(key=_cand_pre_sort)
+                        other_cands.sort(key=_cand_pre_sort)
+
+                        best_matched: dict[str, Any] | None = None
+                        best_matched_spec: AudioSpec | None = None
+                        best_matched_abs_diff = 10**9
+                        for cand in matched_dur[:MAX_SPEC_PROBE_CANDIDATES]:
                             cand_spec = fetch_song_audio_spec(self.amp, cand, sf, lang, fallback_on_error=True)
-                            if target_spec is None or _spec_rank(cand_spec) > _spec_rank(target_spec):
-                                best = cand
-                                target_spec = cand_spec
+                            d = duration_diff_ms(cand.get("duration_ms"), local_duration_ms)
+                            abs_diff = abs(d) if d is not None else 10**9
+                            if best_matched_spec is None or (
+                                _spec_rank(cand_spec),
+                                -abs_diff,
+                            ) > (_spec_rank(best_matched_spec), -best_matched_abs_diff):
+                                best_matched = cand
+                                best_matched_spec = cand_spec
+                                best_matched_abs_diff = abs_diff
+
+                        if best_matched is not None and best_matched_spec is not None and is_strictly_higher(best_matched_spec, current_spec):
+                            best = best_matched
+                            target_spec = best_matched_spec
+                        else:
+                            best_other: dict[str, Any] | None = None
+                            best_other_spec: AudioSpec | None = None
+                            best_other_abs_diff = 10**9
+                            for cand in other_cands[:MAX_SPEC_PROBE_CANDIDATES]:
+                                cand_spec = fetch_song_audio_spec(self.amp, cand, sf, lang, fallback_on_error=True)
+                                d = duration_diff_ms(cand.get("duration_ms"), local_duration_ms)
+                                abs_diff = abs(d) if d is not None else 10**9
+                                if best_other_spec is None or (
+                                    _spec_rank(cand_spec),
+                                    -abs_diff,
+                                ) > (_spec_rank(best_other_spec), -best_other_abs_diff):
+                                    best_other = cand
+                                    best_other_spec = cand_spec
+                                    best_other_abs_diff = abs_diff
+
+                            if best_other is not None and best_other_spec is not None and (
+                                best_matched_spec is None or _spec_rank(best_other_spec) > _spec_rank(best_matched_spec)
+                            ):
+                                best = best_other
+                                target_spec = best_other_spec
+                            else:
+                                best = best_matched
+                                target_spec = best_matched_spec
                         match_by = "isrc"
                 if best is None and title:
                     cands = self.amp.search_songs(f"{title} {artist}".strip(), sf, lang, limit=8)
                     tnorm = normalize_title(title)
-                    here = int(row.get("duration_ms") or 0)
+                    here = local_duration_ms
 
                     def _same_upgrade_song(cand: dict[str, Any], *, exact_title: bool) -> bool:
                         cand_title = str(cand.get("title") or "")
@@ -516,7 +541,6 @@ class LibraryAuditService:
                 best = None
                 target_spec = None
 
-            current_spec = spec_from_track(row)
             current_spec_label = format_audio_spec(current_spec, fallback_tier=str(row.get("quality_tier") or ""))
             traits = (best or {}).get("audio_traits") or []
             apple_hires = bool(
@@ -525,6 +549,7 @@ class LibraryAuditService:
             )
             target_spec_label = format_audio_spec(target_spec) if target_spec is not None else ""
             higher = bool(target_spec is not None and is_strictly_higher(target_spec, current_spec))
+            diff_ms = duration_diff_ms((best or {}).get("duration_ms"), local_duration_ms) if best is not None else None
             return {
                 "track_id": row["id"],
                 "title": title,
@@ -543,6 +568,8 @@ class LibraryAuditService:
                 "target_is_lossless": bool(target_spec and target_spec.is_lossless),
                 "target_spec": target_spec_label,
                 "is_higher": higher,
+                "duration_diff_ms": diff_ms,
+                "duration_tolerance_ms": UPGRADE_DURATION_TOLERANCE_MS,
                 "spec_comparison": f"{current_spec_label} → {target_spec_label}" if target_spec_label else "",
                 "candidate": best,
             }
@@ -551,7 +578,7 @@ class LibraryAuditService:
             return list(pool.map(_match_one, rows))
 
     def enqueue_upgrades(self, items: list[dict[str, Any]], *, user_id: str = "") -> dict[str, Any]:
-        """Enqueue replacement download jobs that swap out old tracks into /data/trash upon success."""
+        """Enqueue replacement download jobs that swap out old tracks into the trash directory upon success."""
         prepared: list[dict[str, Any]] = []
         for raw in items:
             if not isinstance(raw, dict):
@@ -575,7 +602,7 @@ class LibraryAuditService:
             prepared.append(payload)
         return self.queue.enqueue_batch(prepared, user_id=user_id, priority=80)
 
-    # ---- Module ②: Safe duplicate cleanup to /data/trash ------------------
+    # ---- Module ②: Safe duplicate cleanup to trash directory --------------
 
     def trash_tracks(self, track_ids: list[str]) -> dict[str, Any]:
         clean_ids = list(dict.fromkeys(str(tid).strip() for tid in track_ids if str(tid).strip()))
@@ -591,23 +618,27 @@ class LibraryAuditService:
             rows = [dict(r) for r in conn.execute(f"SELECT id, file_path, file_size FROM tracks WHERE id IN ({placeholders})", clean_ids).fetchall()]
 
         removed_ids: list[str] = []
-        for r in rows:
-            fpath = (music_root / r["file_path"]).resolve()
-            if not fpath.is_relative_to(music_root):
-                continue
-            if fpath.is_file():
-                sz = fpath.stat().st_size
-                moved = move_file_to_trash(fpath, self.cfg.trash_dir, music_root, tag=r["id"][-6:])
-                if moved:
-                    freed_bytes += sz
-                    trash_paths.append(moved.name)
-            removed_ids.append(r["id"])
-            trashed += 1
-
-        if removed_ids:
-            with self.db.write() as conn:
-                for rid in removed_ids:
-                    conn.execute("DELETE FROM tracks WHERE id = ?", (rid,))
+        try:
+            for r in rows:
+                fpath = (music_root / r["file_path"]).resolve()
+                if not fpath.is_relative_to(music_root):
+                    continue
+                if fpath.is_file():
+                    sz = fpath.stat().st_size
+                    try:
+                        moved = move_file_to_trash(fpath, self.cfg.trash_dir, music_root, tag=r["id"][-6:])
+                    except OSError as exc:
+                        raise AuditError("trash_write_failed", str(exc), 500) from exc
+                    if moved:
+                        freed_bytes += sz
+                        trash_paths.append(moved.name)
+                removed_ids.append(r["id"])
+                trashed += 1
+        finally:
+            if removed_ids:
+                with self.db.write() as conn:
+                    for rid in removed_ids:
+                        conn.execute("DELETE FROM tracks WHERE id = ?", (rid,))
 
         return {"trashed": trashed, "freed_bytes": freed_bytes, "trash_files": trash_paths}
 
@@ -694,7 +725,7 @@ class LibraryAuditService:
                 shutil.move(str(cur_path), str(dst_path))
                 if old_lrc.is_file():
                     shutil.move(str(old_lrc), str(dst_path.with_suffix(".lrc")))
-                prune_empty_parents(old_parent, music_root)
+                prune_empty_parents(old_parent, music_root, keep_dirs=(self.cfg.trash_dir,))
                 final_path = dst_path
                 moved = True
 

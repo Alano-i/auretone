@@ -162,6 +162,7 @@ class UpdateSettingsRequest(BaseModel):
     auto_complete_album_max_tracks: int | None = None
     auto_quota_reserve: int | None = None
     auto_region_upgrade: bool | None = None
+    auto_region_upgrade_unknown_source: bool | None = None
 
 
 class PlayContextSong(BaseModel):
@@ -604,6 +605,12 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             "hiro_available": rt.hiro.is_available(),
             "hiro_version": rt.hiro.probe_version(),
         }
+
+    @app.get("/api/system/trash")
+    def system_trash_info(_admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        from backend.pipeline.trash import trash_dir_stats
+
+        return {"ok": True, **trash_dir_stats(rt.cfg.trash_dir)}
 
     @app.get("/api/auth/status")
     def auth_status(user: dict[str, Any] | None = Depends(get_optional_user)) -> dict[str, Any]:
@@ -1339,6 +1346,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             "auto_complete_album_max_tracks",
             "auto_quota_reserve",
             "auto_region_upgrade",
+            "auto_region_upgrade_unknown_source",
         ):
             if getattr(req, name) is not None:
                 rt.db.set_setting(name, getattr(req, name))

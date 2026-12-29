@@ -12,6 +12,8 @@ services:
       TZ: "Asia/Shanghai"
       AURETONE_DATA_DIR: "/data"
       AURETONE_MUSIC_DIR: "/music"
+      # 回收站目录（未设置时默认为 /data/trash；建议与曲库放在同一块大盘，避免替换下的整首无损文件占满 data 所在的固态）
+      AURETONE_TRASH_DIR: "/trash"
       # 可选：首次启动预置管理员账号；留空则在 WebUI 首次打开时交互创建
       AURETONE_ADMIN_USER: ""
       AURETONE_ADMIN_PASSWORD: ""
@@ -23,3 +25,5 @@ services:
     volumes:
       - ./data:/data
       - /path/to/your/music:/music
+      # 建议将回收站挂载在与曲库同一块大盘上，不要留在 data 所在的固态硬盘里
+      - /path/to/your/trash:/trash
