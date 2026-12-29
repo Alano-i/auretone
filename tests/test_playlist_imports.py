@@ -137,7 +137,7 @@ def test_ssrf_url_whitelist_and_redirect_validation() -> None:
 
     # Redirect to disallowed host must be blocked immediately
     def bad_redirect(url: str, _data: Any, _hdrs: Any, _t: float, _m: int):
-        return 302, {"location": "http://10.0.0.12/admin"}, b""
+        return 302, {"location": "http://192.168.1.10/admin"}, b""
 
     with pytest.raises(ImportServiceError) as exc_bad:
         ExternalSourceClient(http_fetch=bad_redirect).resolve_playlist_url("https://163cn.tv/ssrf")
