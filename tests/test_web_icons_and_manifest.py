@@ -143,9 +143,13 @@ def test_index_head_links_and_meta(client: TestClient) -> None:
         {"name": "apple-mobile-web-app-capable", "content": "yes"},
         {"name": "mobile-web-app-capable", "content": "yes"},
         {"name": "apple-mobile-web-app-title", "content": "Auretone"},
-        {"name": "apple-mobile-web-app-status-bar-style", "content": "default"},
+        {"name": "apple-mobile-web-app-status-bar-style", "content": "black-translucent"},
     ):
         assert expected in metas
+
+    viewport = next((m for m in metas if m.get("name") == "viewport"), None)
+    assert viewport is not None
+    assert "viewport-fit=cover" in (viewport.get("content") or "")
 
 
 def test_in_page_brand_marks_use_the_shared_logo(client: TestClient) -> None:

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover" />
   <title>Auretone · Multi-Region Lossless Music</title>
   <link rel="icon" type="image/svg+xml" href="/static/icons/logo.svg" />
   <link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32x32.png" />
@@ -14,7 +14,18 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-title" content="Auretone" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("auretone_theme");
+        if (saved === "light" || saved === "dark") {
+          document.documentElement.setAttribute("data-theme", saved);
+          document.documentElement.style.colorScheme = saved;
+        }
+      } catch (_) {}
+    })();
+  </script>
   <link rel="stylesheet" href="/static/styles.css?v=0.7.7" />
 </head>
 <body>
@@ -113,7 +124,9 @@
       </div>
     </aside>
 
-    <main class="main-canvas">
+    <main class="main-canvas" id="mainCanvas">
+      <div id="mobileTopChrome" class="mobile-top-chrome hidden"></div>
+      <div id="mobileLibHead" class="mobile-lib-head hidden"></div>
       <div id="viewRoot" class="view-root"></div>
     </main>
 
@@ -410,6 +423,127 @@
         </div>
       </form>
     </div>
+  </div>
+
+  <!-- iOS Standalone Safe-Area Top Scrim -->
+  <div id="safeTopScrim" class="safe-top-scrim hidden" aria-hidden="true"></div>
+
+  <!-- Mobile Floating Liquid-Glass Mini-Player (mounted on body to avoid iOS standalone fixed rebasing) -->
+  <section id="mobileMiniPlayer" class="m-mini-player hidden" role="region" aria-label="移动端迷你播放器">
+    <button id="mMiniOpenBtn" class="m-mini-meta-btn" type="button" aria-label="展开全屏播放器">
+      <span id="mMiniCover" class="m-mini-cover" aria-hidden="true">♫</span>
+      <span class="m-mini-copy">
+        <span class="m-mini-title-row">
+          <span id="mMiniTitle" class="m-mini-title">未播放曲目</span>
+          <span id="mMiniBadge" class="m-mini-badge hidden"></span>
+        </span>
+        <span id="mMiniSub" class="m-mini-sub">从曲库点歌开启无损聆听</span>
+      </span>
+    </button>
+    <div class="m-mini-actions">
+      <button id="mMiniPlayBtn" class="m-mini-act-btn primary" type="button" aria-label="播放或暂停" disabled></button>
+      <button id="mMiniLyricsBtn" class="m-mini-act-btn" type="button" aria-label="打开同步歌词" title="同步歌词">词</button>
+      <button id="mMiniNextBtn" class="m-mini-act-btn" type="button" aria-label="下一首" disabled></button>
+    </div>
+    <div class="m-mini-rail" aria-hidden="true"><div id="mMiniProgress" class="m-mini-fill"></div></div>
+  </section>
+
+  <!-- Mobile Floating Liquid-Glass Bottom TabBar -->
+  <nav id="mobileTabBar" class="mobile-tabbar-wrap hidden" aria-label="移动端底部主导航">
+    <div class="mobile-tabbar-track">
+      <div id="mobileTabbarGrid" class="mobile-tabbar-grid">
+        <span id="mobileActivePill" class="mobile-active-pill" aria-hidden="true">
+          <span id="mobileActivePillFill" class="mobile-active-pill-fill"></span>
+        </span>
+      </div>
+    </div>
+  </nav>
+
+  <!-- Mobile Fullscreen Now-Playing / Synced Lyrics / Queue Sheet -->
+  <section id="mobilePlayerSheet" class="m-player-sheet hidden" role="dialog" aria-modal="true" aria-label="全屏播放器">
+    <div id="mpsBackdrop" class="mps-backdrop" aria-hidden="true"></div>
+    <div class="mps-scrim" aria-hidden="true"></div>
+    <div class="mps-content">
+      <div id="mpsGrabberZone" class="mps-grabber-bar">
+        <span class="mps-grabber-spacer" aria-hidden="true"></span>
+        <span class="mps-grabber" aria-hidden="true"></span>
+        <button id="mpsCloseBtn" class="mps-close-btn" type="button" aria-label="收起全屏播放器">
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M5.5 9.5L12 15.5L18.5 9.5" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+      </div>
+
+      <!-- Mode 1: Large Album Cover Stage -->
+      <div id="mpsStageCover" class="mps-stage">
+        <div id="mpsCoverWrap" class="mps-cover-wrap">
+          <div id="mpsCoverArt" class="mps-cover-art">♫</div>
+        </div>
+      </div>
+
+      <!-- Mode 2 & 3 Shared Compact Track Header -->
+      <div id="mpsCompactHead" class="mps-compact-head hidden">
+        <div id="mpsCompactCover" class="mps-compact-cover">♫</div>
+        <div class="mps-compact-meta">
+          <div id="mpsCompactTitle" class="mps-compact-title">—</div>
+          <div id="mpsCompactArtist" class="mps-compact-sub">—</div>
+        </div>
+        <button id="mpsCompactFavBtn" class="mps-fav-btn" type="button" aria-label="收藏或取消收藏" disabled>♡</button>
+      </div>
+
+      <!-- Mode 2: Synced Scrolling Lyrics Stage -->
+      <div id="mpsStageLyrics" class="mps-stage mps-lyrics-stage hidden">
+        <div id="mpsLyricsScroll" class="mps-lyrics-scroll">
+          <div class="lyrics-empty">当前曲目暂无同步歌词</div>
+        </div>
+      </div>
+
+      <!-- Mode 3: Upcoming Play Queue Stage -->
+      <div id="mpsStageQueue" class="mps-stage mps-queue-stage hidden">
+        <div id="mpsQueueCaption" class="mps-queue-caption">待播队列</div>
+        <div id="mpsQueueList" class="mps-queue-list"></div>
+      </div>
+
+      <!-- Cover Mode Metadata Row -->
+      <div id="mpsMetaBar" class="mps-meta-bar">
+        <div class="mps-meta-copy">
+          <div id="mpsTitle" class="mps-song-title">未播放曲目</div>
+          <div id="mpsArtist" class="mps-song-artist">从曲库任意歌曲开始无损聆听</div>
+        </div>
+        <button id="mpsFavBtn" class="mps-fav-btn" type="button" aria-label="收藏或取消收藏" disabled>♡</button>
+      </div>
+
+      <!-- Progress Slider & Spec Badge -->
+      <div class="mps-progress-wrap">
+        <input type="range" id="mpsSeekBar" class="mps-range" min="0" max="1000" value="0" aria-label="播放进度" />
+        <div class="mps-time-row">
+          <span id="mpsTimeCur">0:00</span>
+          <span id="mpsQualityPill" class="mps-quality-pill hidden"></span>
+          <span id="mpsTimeDur">0:00</span>
+        </div>
+      </div>
+
+      <!-- 5-Button Transport Controls -->
+      <div class="mps-transport">
+        <button id="mpsBtnShuffle" class="mps-ctrl-btn" type="button" aria-label="随机播放" title="随机播放"></button>
+        <button id="mpsBtnPrev" class="mps-ctrl-btn" type="button" aria-label="上一首" title="上一首"></button>
+        <button id="mpsBtnPlay" class="mps-play-big" type="button" aria-label="播放或暂停" title="播放/暂停"></button>
+        <button id="mpsBtnNext" class="mps-ctrl-btn" type="button" aria-label="下一首" title="下一首"></button>
+        <button id="mpsBtnRepeat" class="mps-ctrl-btn active" type="button" aria-label="循环模式" title="循环模式"></button>
+      </div>
+
+      <!-- Bottom 3-State Mode Dock -->
+      <div class="mps-mode-dock" role="tablist" aria-label="播放舞台视图切换">
+        <button class="mps-mode-btn active" data-mps-mode="cover" role="tab" aria-selected="true" type="button">◉ 封面</button>
+        <button class="mps-mode-btn" data-mps-mode="lyrics" role="tab" aria-selected="false" type="button">❝ 同步歌词</button>
+        <button class="mps-mode-btn" data-mps-mode="queue" role="tab" aria-selected="false" type="button"><span id="mpsQueueCountLbl">☰ 待播</span></button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Mobile Track Action Bottom Sheet -->
+  <div id="mobileTrackSheet" class="modal-backdrop m-action-backdrop hidden" role="dialog" aria-modal="true" aria-label="曲目操作">
+    <div id="mobileTrackSheetCard" class="modal-card glass m-action-sheet"></div>
   </div>
 
   <!-- Toast Container -->

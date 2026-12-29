@@ -37,7 +37,8 @@ COPY frontend /app/frontend
 
 RUN useradd --uid 10001 --home-dir /data --no-create-home --shell /usr/sbin/nologin auretone \
     && mkdir -p /data /music \
-    && chown -R 10001:10001 /data /app
+    && chown -R 10001:10001 /data /app \
+    && chmod -R a+rX /app
 
 USER 10001:10001
 VOLUME ["/data", "/music"]
