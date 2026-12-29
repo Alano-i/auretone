@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from backend.app import create_app
 from backend.config import AuretoneConfig
 from backend.pipeline.audio import write_tags_and_cover
-from backend.pipeline.pinyin_search import pinyin_keys
+from backend.pipeline.pinyin_search import parse_search_query, pinyin_keys, score_entity_search, track_secondary_fields
 
 
 def _make_flac(path: Path) -> None:
@@ -174,6 +174,82 @@ def test_webui_and_subsonic_pinyin_search_ime_separators_and_counts(tmp_path: Pa
 
         s2_whm = sub_search("search2", "whm")["searchResult2"]
         assert s2_whm["album"] and s2_whm["album"][0]["name"] == "我很忙"
+
+
+def _ranked_titles(query: str, songs: list[tuple[str, str, str]]) -> list[str]:
+    parsed = parse_search_query(query)
+    scored = [
+        (rank, title)
+        for title, artist, album in songs
+        if (rank := score_entity_search(title, track_secondary_fields(artist, album, artist), parsed)) is not None
+    ]
+    scored.sort(key=lambda pair: pair[0])
+    return [title for _, title in scored]
+
+
+def test_artist_name_outranks_titles_whose_pinyin_only_contains_the_letters() -> None:
+    songs = [
+        ("秋", "甲", "专辑"),  # qiu
+        ("流", "甲", "专辑"),  # liu
+        ("Ordinary", "Darius", "Album"),  # "iu" only inside a word
+        ("Through the Night Sky", "IU; SUGA", "Palette"),
+        ("生", "乙", "专辑"),  # sheng
+        ("蛇", "乙", "专辑"),  # she (whole title)
+        ("热带雨林之歌", "S.H.E", "青春株式会社"),
+        ("青花瓷", "周杰伦", "我很忙"),
+        ("青花瓷外传", "周杰伦", "最新特辑"),
+        ("夜曲", "青花瓷", "同名歌手"),  # an artist called qhc must not beat the song itself
+        ("Shake It Off", "Taylor Swift", "1989"),
+    ]
+    # Literal artist name first; a partial-word hit ranks below the pinyin titles but is still found
+    iu = _ranked_titles("iu", songs)
+    assert iu[0] == "Through the Night Sky"
+    assert set(iu[1:3]) == {"秋", "流"} and iu[-1] == "Ordinary"
+
+    # Artist written with separators is matched through its initials
+    she = _ranked_titles("she", songs)
+    assert she[0] == "热带雨林之歌"
+    assert she.index("蛇") < she.index("生")
+
+    # Song title initials keep the top spot, and typing the whole artist name in pinyin lists that artist's songs
+    assert _ranked_titles("qhc", songs) == ["青花瓷", "夜曲", "青花瓷外传"]
+    assert _ranked_titles("zhoujielun", songs) == ["青花瓷", "青花瓷外传"]
+    assert _ranked_titles("swift", songs) == ["Shake It Off"]
+
+    # A longer English word in the album name must not push down a title that really reads "wo"
+    words = [("Soda Pop", "Saja Boys", "World Tour"), ("我", "五月天", "专辑"), ("蜗牛", "周杰伦", "专辑")]
+    assert _ranked_titles("wo", words) == ["我", "蜗牛", "Soda Pop"]
+
+    # A single letter still means "titles starting with it", not "any artist name containing it"
+    singles = [("Ordinary", "Queen", "Jazz"), ("七里香", "周杰伦", "七里香")]
+    assert _ranked_titles("q", singles)[0] == "七里香"
+
+
+def test_artist_first_order_reaches_webui_and_subsonic(tmp_path: Path) -> None:
+    music = tmp_path / "music"
+    _add_tagged_song(music, "A/甲/专辑/秋.flac", title="秋", artist="甲", album="专辑")
+    _add_tagged_song(music, "A/甲/专辑/流.flac", title="流", artist="甲", album="专辑")
+    _add_tagged_song(music, "I/IU/Palette/Palette.flac", title="Night Letter", artist="IU", album="Palette")
+    cfg = AuretoneConfig(
+        data_dir=tmp_path / "data",
+        music_dir=music,
+        admin_user="admin",
+        admin_password="admin-password",
+        amp_api_base="http://127.0.0.1:9",
+        amp_token_override="fake-jwt",
+        start_worker=False,
+    )
+    with TestClient(create_app(cfg)) as client:
+        assert client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"}).status_code == 200
+        assert client.post("/api/library/scan").json()["scan"]["added_or_updated"] == 3
+
+        web = [t["title"] for t in client.get("/api/library/tracks?q=iu").json()["items"]]
+        assert web[0] == "Night Letter" and set(web[1:]) == {"秋", "流"}
+
+        password = client.post("/api/me/subsonic/reset").json()["credential"]["password"]
+        params = {"u": "admin", "p": password, "v": "1.16.1", "c": "pytest", "f": "json", "query": "iu"}
+        found = client.get("/rest/search3", params=params).json()["subsonic-response"]["searchResult3"]
+        assert found["song"][0]["title"] == "Night Letter"
 
 
 def test_legacy_database_backfills_search_pinyin_in_memory_on_boot(tmp_path: Path) -> None:

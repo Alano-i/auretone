@@ -12,6 +12,7 @@ from pypinyin import Style, lazy_pinyin, pinyin
 
 _HAN_RUN_RE = re.compile(r"([\u3400-\u9fff\uf900-\ufaff]+)")
 _NON_ALNUM_RE = re.compile(r"[^0-9a-z]+")
+_LATIN_ALNUM_RE = re.compile(r"[0-9a-z]")
 _WHITESPACE_RE = re.compile(r"\s+")
 _IME_LATIN_QUERY_RE = re.compile(r"^[0-9A-Za-z\s'’.\-_]+$")
 _ARTIST_SPLIT_RE = re.compile(r"\s*(?:[;；、,&]|(?<![A-Za-z])(?:feat\.?|ft\.?)(?![A-Za-z]))\s*", re.IGNORECASE)
@@ -259,12 +260,37 @@ def parse_search_query(raw_query: str, *, strip_quotes: bool = False) -> ParsedQ
     return ParsedQuery(raw=cleaned, terms=term_tuple, coalesced_terms=coalesced)
 
 
+def _is_whole_word_literal(raw_norm: str, compact_raw: str, term: SearchTerm) -> bool:
+    """True when a literal hit is a full word: "iu" in "IU; SUGA" or "swift" in "Taylor Swift", but not in "Darius".
+
+    A word prefix is not enough: "wo" means 我 far more often than an album called "World Tour".
+    Han text has no word boundaries, so any literal hit that starts with a non-Latin character counts.
+    """
+    if compact_raw == term.compact or not _LATIN_ALNUM_RE.match(term.raw):
+        return True
+    return re.search(rf"(?<![0-9a-z]){re.escape(term.raw)}(?![0-9a-z])", raw_norm) is not None
+
+
 def _match_single_field(pk: PinyinKeys, raw_norm: str, term: SearchTerm, *, is_primary: bool) -> int | None:
-    """Return match rank (0..10, lower is better) for a single term against one field."""
+    """Return match rank (0..12, lower is better) for a single term against one field.
+
+    Primary is the entity's own name (song title); secondary is the artist/album around it. A name the user typed out
+    in full must beat a title whose pinyin merely happens to contain the same letters ("iu" -> IU, not 秋 "qiu"):
+
+      0-2  primary literal: equal / prefix / contains
+      3    secondary literal, whole word
+      4    primary initials equal
+      5    secondary initials or full pinyin equal ("she" -> S.H.E, "zjl" -> 周杰伦)
+      6-7  primary initials: prefix / contains
+      8-10 primary full pinyin: equal / prefix / contains
+      11   secondary literal, part of a word
+      12   secondary pinyin, partial
+    """
     if not pk.compact_raw and not raw_norm:
         return None
 
     # 1) Direct literal match (Chinese characters, English words, punctuation like "don't")
+    partial_literal = False
     if term.compact:
         if is_primary:
             if pk.compact_raw == term.compact:
@@ -274,31 +300,43 @@ def _match_single_field(pk: PinyinKeys, raw_norm: str, term: SearchTerm, *, is_p
             if term.compact in pk.compact_raw or term.raw in raw_norm:
                 return 2
         elif term.compact in pk.compact_raw or term.raw in raw_norm:
-            return 9
+            # One Latin letter is an initial, not a name: only a field that is exactly that letter gets promoted
+            if pk.compact_raw == term.compact or (
+                len(term.pinyin) != 1 and _is_whole_word_literal(raw_norm, pk.compact_raw, term)
+            ):
+                return 3
+            partial_literal = True
 
     # 2) Pinyin initials & full-pinyin match (also handles IME apostrophes like q'h'c -> qhc)
     py = term.pinyin
     if not py:
-        return None
+        return 11 if partial_literal else None
+
+    if not is_primary:
+        if len(py) > 1 and (py in pk.all_initials or py in pk.all_full):
+            return 5
+        if partial_literal:
+            return 11
+        if len(py) == 1:
+            return 12 if any(init.startswith(py) for init in pk.all_initials) else None
+        return 12 if any(py in key for key in (*pk.all_initials, *pk.all_full)) else None
 
     if len(py) == 1:
         # Single letter: match only start of initials to avoid noisy full-pinyin substring floods
-        if any(init.startswith(py) for init in pk.all_initials):
-            return 4 if is_primary else 10
-        return None
+        return 6 if any(init.startswith(py) for init in pk.all_initials) else None
 
     if any(init == py for init in pk.all_initials):
-        return 3 if is_primary else 10
+        return 4
     if any(init.startswith(py) for init in pk.all_initials):
-        return 4 if is_primary else 10
+        return 6
     if any(py in init for init in pk.all_initials):
-        return 5 if is_primary else 10
+        return 7
     if any(fl == py for fl in pk.all_full):
-        return 6 if is_primary else 10
+        return 8
     if any(fl.startswith(py) for fl in pk.all_full):
-        return 7 if is_primary else 10
+        return 9
     if any(py in fl for fl in pk.all_full):
-        return 8 if is_primary else 10
+        return 10
     return None
 
 
