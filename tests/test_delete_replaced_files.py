@@ -306,3 +306,23 @@ def test_lyrics_refresh_deletes_backup_and_unlink_failure_still_succeeds(
         assert any("删除本次回收站备份失败" in rec.message for rec in caplog.records)
     finally:
         srv.close()
+
+
+def test_unreadable_embedded_cover_is_not_mistaken_for_corrupt_audio(tmp_path: Path) -> None:
+    from mutagen.flac import FLAC, Picture
+
+    audio = tmp_path / "cover.flac"
+    _make_flac(audio, bit_depth=16, sample_rate=44100, duration=0.3)
+    flac = FLAC(str(audio))
+    pic = Picture()
+    pic.type, pic.mime, pic.data = 3, "image/jpeg", b"<html>not an image</html>" * 40
+    pic.width = pic.height = 300
+    pic.depth = 24
+    flac.add_picture(pic)
+    flac.save()
+
+    assert verify_audio_full_decode(audio) == ("ok", "")
+    # The audio itself is still checked end to end.
+    data = audio.read_bytes()
+    audio.write_bytes(data[: len(data) - 2000])
+    assert verify_audio_full_decode(audio)[0] == "corrupt"

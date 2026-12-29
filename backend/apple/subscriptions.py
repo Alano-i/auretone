@@ -373,33 +373,42 @@ def mark_subscription_recording_skipped(db: Database, target: dict[str, Any]) ->
     return sorted(affected_artists)
 
 
-def clear_subscription_recording_skip(db: Database, target: dict[str, Any]) -> list[str]:
-    """Clear ``manual_override='skip'`` on ALL subscription items in ``target``'s recording group.
+def clear_subscription_recording_skips(db: Database, targets: list[dict[str, Any]]) -> list[str]:
+    """Clear ``manual_override='skip'`` on ALL subscription items in the recording groups of ``targets``.
 
-    Returns the list of affected ``artist_id``s.
+    Only artists that have skipped items are loaded, and their items are grouped once for the whole batch, so that
+    importing a long playlist does not pay for the subscriptions once per song. Returns the affected ``artist_id``s.
     """
+    if not targets:
+        return []
     with db.read() as conn:
-        sub_map = {str(r["artist_id"]): str(r["name"] or "") for r in conn.execute("SELECT artist_id, name FROM subscriptions").fetchall()}
-        if not sub_map:
-            return []
-        all_rows = conn.execute(
-            "SELECT artist_id, ref_id, apple_song_id, isrc, title, artist, album, manual_override, state FROM subscription_items"
-        ).fetchall()
-
-    by_artist: dict[str, list[Any]] = {}
-    for r in all_rows:
-        by_artist.setdefault(str(r["artist_id"]), []).append(r)
+        sub_map = {
+            str(r["artist_id"]): str(r["name"] or "")
+            for r in conn.execute(
+                """
+                SELECT artist_id, name FROM subscriptions
+                WHERE artist_id IN (SELECT artist_id FROM subscription_items WHERE manual_override = 'skip')
+                """
+            ).fetchall()
+        }
+        rows_by_artist = {
+            aid: conn.execute(
+                "SELECT artist_id, ref_id, apple_song_id, isrc, title, artist, album, manual_override, state "
+                "FROM subscription_items WHERE artist_id = ?",
+                (aid,),
+            ).fetchall()
+            for aid in sub_map
+        }
 
     to_clear: list[tuple[str, str]] = []
     affected_artists: set[str] = set()
-    for aid, rows in by_artist.items():
-        sub_name = sub_map.get(aid, "")
+    for aid, rows in rows_by_artist.items():
+        sub_name = sub_map[aid]
         for group in _subscription_recording_groups(rows, sub_name):
-            if any(_item_matches_recording(r, sub_name, target) for r in group):
-                for r in group:
-                    if str(r["manual_override"] or "") == "skip":
-                        affected_artists.add(aid)
-                        to_clear.append((aid, str(r["ref_id"])))
+            skipped = [r for r in group if str(r["manual_override"] or "") == "skip"]
+            if skipped and any(_item_matches_recording(r, sub_name, t) for t in targets for r in group):
+                affected_artists.add(aid)
+                to_clear.extend((aid, str(r["ref_id"])) for r in skipped)
 
     if not to_clear:
         return []

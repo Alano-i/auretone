@@ -511,7 +511,8 @@ def verify_audio_full_decode(
     - ``"timeout"``: decode timed out (treated as unverified, not corrupt).
     - ``"unverified"``: ffmpeg could not be executed (treated as unverified).
     """
-    cmd = [ffmpeg_bin, "-v", "error", "-xerror", "-i", str(audio_path), "-f", "null", "-"]
+    # Only the audio stream: an odd embedded cover must not make intact audio look corrupt.
+    cmd = [ffmpeg_bin, "-v", "error", "-xerror", "-i", str(audio_path), "-map", "0:a:0", "-f", "null", "-"]
     try:
         proc = subprocess.run(
             cmd,

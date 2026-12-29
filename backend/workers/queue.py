@@ -489,19 +489,24 @@ class JobQueueWorker:
             ).fetchone()
         return row is not None
 
-    def clear_deleted_recording(self, item: dict[str, Any]) -> None:
-        """Clear deletion suppression and subscription manual_override='skip' when a user explicitly requests a song."""
-        from backend.apple.subscriptions import clear_subscription_recording_skip
+    def clear_deleted_recordings(self, items: list[dict[str, Any]]) -> None:
+        """Undo the deletion marks and subscription skips of songs that a user explicitly asked for."""
+        from backend.apple.subscriptions import clear_subscription_recording_skips
 
-        if hasattr(self.db, "clear_deleted_recording"):
-            self.db.clear_deleted_recording(item)
-        affected_artists = clear_subscription_recording_skip(self.db, item)
-        if affected_artists and self.reconcile_subscription:
+        if not items:
+            return
+        if hasattr(self.db, "deleted_recording_matcher"):
+            is_deleted = self.db.deleted_recording_matcher()
+            for item in items:
+                if is_deleted(item):
+                    self.db.clear_deleted_recording(item)
+        affected_artists = clear_subscription_recording_skips(self.db, items)
+        if self.reconcile_subscription:
             for aid in affected_artists:
                 try:
                     self.reconcile_subscription(aid)
                 except Exception:
-                    logger.debug("Reconciling subscription %s after clear_deleted_recording failed", aid)
+                    logger.debug("Reconciling subscription %s after clear_deleted_recordings failed", aid)
 
     def claim_song(self, payload: dict[str, Any], *, user_id: str, priority: int) -> tuple[str, bool]:
         """Reserve a song for an immediate download outside the queue: (job ID, whether the caller has to run it).
@@ -509,7 +514,7 @@ class JobQueueWorker:
         If the song is being downloaded already, that job's ID is returned. A job still waiting in the queue is taken over.
         """
         if payload.get("source") not in AUTOMATIC_SOURCES:
-            self.clear_deleted_recording(payload)
+            self.clear_deleted_recordings([payload])
         now = int(time.time())
         with self.db.write() as conn:
             jobs = self._active_jobs_of(conn, payload)
@@ -656,8 +661,7 @@ class JobQueueWorker:
                     (jid, int(priority), user_id, json.dumps(raw, ensure_ascii=False), now, now, now),
                 )
                 queued_ids.append(jid)
-        for item in to_clear_deleted:
-            self.clear_deleted_recording(item)
+        self.clear_deleted_recordings(to_clear_deleted)
         if queued_ids:
             self._wake.set()
         return {"queued": len(queued_ids), "skipped": skipped, "job_ids": queued_ids}

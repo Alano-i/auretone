@@ -429,3 +429,61 @@ def test_v075_db_opens_upgraded_schema_with_deleted_recordings_cleanly(tmp_path:
         assert row is not None and row["title"] == "兼容曲"
     reopened.set_setting("output_format", "alac")
     assert reopened.get_setting("output_format") == "alac"
+
+
+def test_batch_download_restores_deleted_songs_without_regrouping_subscriptions_per_song(tmp_path: Path, monkeypatch) -> None:
+    from backend.apple import subscriptions as subs_mod
+
+    srv = MockCatalogServer()
+    try:
+        _cfg, app = _make_runtime(tmp_path, srv.base)
+        rt = app.state.rt
+        now = int(time.time())
+        songs = [
+            {"apple_song_id": f"71{i:02d}", "isrc": f"USBAT10000{i:02d}", "title": f"批量歌曲{i}", "artist": "批量艺人", "album": "批量专辑"}
+            for i in range(12)
+        ]
+        with rt.db.write() as conn:
+            for aid, name in (("81", "批量艺人"), ("82", "没有跳过的艺人")):
+                conn.execute("INSERT INTO subscriptions (artist_id, name, created_at, updated_at) VALUES (?, ?, ?, ?)", (aid, name, now, now))
+            for s in songs:
+                for aid, artist in (("81", "批量艺人"), ("82", "没有跳过的艺人")):
+                    conn.execute(
+                        "INSERT INTO subscription_items (ref_id, artist_id, apple_song_id, isrc, title, artist, album, album_id, state, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, 'al1', 'pending', ?, ?)",
+                        (f"US:{aid}:{s['apple_song_id']}", aid, f"{aid}{s['apple_song_id']}", f"{s['isrc']}{aid}", s["title"], artist, s["album"], now, now),
+                    )
+
+        grouped: list[str] = []
+        real_groups = subs_mod._subscription_recording_groups
+
+        def _counting(rows, sub_name):
+            grouped.append(sub_name)
+            return real_groups(rows, sub_name)
+
+        def _skipped() -> set[str]:
+            return {
+                r["title"]
+                for r in rt.db.connect().execute("SELECT title FROM subscription_items WHERE manual_override = 'skip'").fetchall()
+            }
+
+        for s in (songs[3], songs[7], songs[9]):
+            rt.db.record_deleted_recording(s)
+            assert subs_mod.mark_subscription_recording_skipped(rt.db, s) == ["81"]
+        assert _skipped() == {"批量歌曲3", "批量歌曲7", "批量歌曲9"}
+
+        monkeypatch.setattr(subs_mod, "_subscription_recording_groups", _counting)
+        # Songs 0-7 are asked for: both deleted ones among them come back, song 9 stays deleted.
+        assert rt.queue.enqueue_batch([dict(s) for s in songs[:8]], user_id="u", priority=100)["queued"] == 8
+        assert _skipped() == {"批量歌曲9"}
+        assert [rt.db.is_recording_deleted(songs[i]) for i in (3, 7, 9)] == [False, False, True]
+        assert grouped == ["批量艺人"]  # once for the whole batch, and never for an artist without skipped songs
+
+        grouped.clear()
+        rt.queue.clear_deleted_recordings([dict(songs[9])])
+        assert _skipped() == set()
+        grouped.clear()
+        rt.queue.clear_deleted_recordings([dict(s) for s in songs])
+        assert grouped == []  # nothing is skipped any more, so nothing has to be compared
+    finally:
+        srv.close()
