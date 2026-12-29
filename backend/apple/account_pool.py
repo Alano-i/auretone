@@ -385,6 +385,11 @@ class AccountPool:
         next_midnight = dt.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1, seconds=5)
         return int(next_midnight.timestamp())
 
+    def next_available_at(self) -> int | None:
+        """Earliest unix timestamp when any enabled, ready account can download again; None if there is no such account."""
+        times = (self.next_storefront_available_at(sf) for sf in self._ready_storefronts())
+        return min((t for t in times if t is not None), default=None)
+
     def default_storefront(self) -> str:
         cands = self.select_candidates()
         if cands:

@@ -10,6 +10,7 @@ import os
 import subprocess
 import threading
 import time
+from datetime import datetime, timedelta
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1904,5 +1905,62 @@ def test_cross_region_download_picks_the_edition_with_the_requested_duration(tmp
         job_id = rt.queue.enqueue_batch([dict(wanted)], user_id="u")["job_ids"][0]
         assert rt.queue.process_job(job_id)["ok"] is False
         assert [u.rsplit("=", 1)[1] for u in urls] == ["9002"]
+    finally:
+        srv.close()
+
+
+def test_queued_downloads_wait_for_cooling_or_exhausted_accounts_instead_of_failing(tmp_path: Path, monkeypatch) -> None:
+    srv = MockCatalogServer()
+    try:
+        _cfg, app = _make_runtime(tmp_path, srv.base, us_limit=1, cn_limit=5)
+        rt = app.state.rt
+        accounts = {a["storefront"]: a["id"] for a in rt.pool.list_accounts()}
+        songs = []
+        for i in range(3):
+            isrc = f"USWAIT00000{i}"
+            for sf in ("US", "CN"):
+                srv.register_song(sf, song_id=f"930{i}", isrc=isrc, title=f"等待{i}", duration_ms=200)
+            songs.append({
+                "apple_song_id": f"930{i}", "isrc": isrc, "title": f"等待{i}", "artist": "测试艺人", "album": "测试专辑",
+                "storefront": "US", "view_url": f"https://music.apple.com/us/album/test/100?i=930{i}", "duration_ms": 200,
+            })
+        src = tmp_path / "src.m4a"
+        _make_alac(src, bit_depth=16, sample_rate=44100, duration=0.2)
+        monkeypatch.setenv("FAKE_HIRO_AUDIO_FILE", str(src))
+        jobs = rt.queue.enqueue_batch(songs, user_id="u")["job_ids"]
+
+        # The only US song of the day is used up, and three network errors in a row send CN into a cooldown.
+        assert rt.queue.process_job(jobs[0])["ok"] is True
+        for _ in range(3):
+            rt.pool.record_failure(accounts["CN"], "transport failure")
+        now = int(time.time())
+
+        def _job(job_id: str) -> dict[str, Any]:
+            return next(j for j in rt.queue.list_jobs() if j["id"] == job_id)
+
+        res = rt.queue.process_job(jobs[1])
+        assert res["deferred"] is True and res["reason"] == "accounts_unavailable"
+        waiting = _job(jobs[1])
+        assert waiting["status"] == "queued" and waiting["attempts"] == 0 and waiting["error"] == ""
+        assert now + 240 <= waiting["scheduled_at"] <= now + 310  # when CN is back, not at midnight when US is
+
+        with rt.db.write() as conn:
+            conn.execute("UPDATE accounts SET cooldown_until = 0 WHERE id = ?", (accounts["CN"],))
+        assert rt.queue.process_job(jobs[1])["ok"] is True
+        assert _job(jobs[1])["result"]["source_storefront"] == "CN"
+
+        # Both used up: continue tomorrow.
+        with rt.db.write() as conn:
+            conn.execute("UPDATE accounts SET daily_limit = 1")
+        res = rt.queue.process_job(jobs[2])
+        midnight = (datetime.now() + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        assert res["deferred"] is True and 0 <= res["scheduled_at"] - midnight <= 65
+
+        # No account that could come back by itself: say so right away, as before.
+        with rt.db.write() as conn:
+            conn.execute("UPDATE accounts SET enabled = 0")
+        res = rt.queue.process_job(jobs[2])
+        assert res["ok"] is False and "没有可用的已登录" in res["error"]
+        assert _job(jobs[2])["status"] == "failed"
     finally:
         srv.close()

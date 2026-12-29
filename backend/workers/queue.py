@@ -1084,6 +1084,13 @@ class JobQueueWorker:
                 return {"ok": False, "error": msg}
         else:
             candidates = self.pool.select_candidates(preferred_storefront=preferred_sf)
+            if not candidates:
+                # Every account is cooling down or out of quota: wait for the first one instead of failing the whole queue.
+                resume_at = self.pool.next_available_at()
+                if resume_at is not None:
+                    defer_to = max(now + QUOTA_RETRY_SECS, resume_at)
+                    self._defer_job(job_id, defer_to)
+                    return {"ok": False, "deferred": True, "scheduled_at": defer_to, "reason": "accounts_unavailable"}
 
         # Protect legacy queued auto-upgrade jobs (created before duration verification existed) before consuming quota.
         if (
