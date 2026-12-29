@@ -350,6 +350,7 @@ def test_auto_upgrade_16_to_24_preserves_identity_userdata_and_does_not_loop(tmp
     try:
         cfg, app = _make_runtime(tmp_path, srv.base)
         rt = app.state.rt
+        rt.db.set_setting("delete_replaced_files", False)
 
         # Track 1: CN 16/44.1 -> US has 24/44.1 -> WILL upgrade
         f_upg = cfg.music_dir / "CustomDir" / "MyAlbum" / "custom-name.flac"
@@ -521,6 +522,7 @@ def test_format_change_migrates_userdata_and_fills_missing_cover_and_lyrics(tmp_
     try:
         cfg, app = _make_runtime(tmp_path, srv.base)
         rt = app.state.rt
+        rt.db.set_setting("delete_replaced_files", False)
 
         old_m4a = cfg.music_dir / "T" / "测试艺人" / "测试专辑" / "测试艺人 - 换格式.m4a"
         _make_aac(old_m4a)

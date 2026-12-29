@@ -299,6 +299,11 @@ class Database:
 
     def init_schema(self) -> None:
         with self.write() as conn:
+            existing_tables = {
+                r["name"]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
+            is_existing_db = bool(existing_tables.intersection({"users", "tracks", "settings", "accounts", "jobs"}))
             conn.executescript(SCHEMA_SQL)
             user_columns = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
             if "can_ondemand_download" not in user_columns:
@@ -385,6 +390,14 @@ class Database:
             subsonic_columns = {r["name"] for r in conn.execute("PRAGMA table_info(subsonic_credentials)").fetchall()}
             if "sync_web_password" not in subsonic_columns:
                 conn.execute("ALTER TABLE subsonic_credentials ADD COLUMN sync_web_password INTEGER NOT NULL DEFAULT 0")
+            # Fresh installs default delete_replaced_files=True; upgraded existing databases preserve old keep-in-trash behavior (False).
+            if conn.execute("SELECT 1 FROM settings WHERE key = 'delete_replaced_files'").fetchone() is None:
+                now = int(time.time())
+                default_val = "false" if is_existing_db else "true"
+                conn.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES ('delete_replaced_files', ?, ?)",
+                    (default_val, now),
+                )
         self._migrate_subscription_items_pk()
 
     def _after_sub_items_copy_hook(self, _conn: sqlite3.Connection) -> None:

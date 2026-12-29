@@ -31,6 +31,7 @@ from backend.pipeline.audio import (
     prepare_cover_bytes,
     probe_audio_file,
     transcode_or_remux,
+    verify_audio_full_decode,
     write_tags_and_cover,
 )
 from backend.pipeline.filters import (
@@ -55,6 +56,7 @@ QUOTA_RETRY_SECS = 60
 REGION_UPGRADE_INTERVAL_SECS = 1800
 PLAY_PROTECT_SECS = 15 * 60
 RECENT_PLAY_MAX_ENTRIES = 2048
+FULL_DECODE_VERIFY_TIMEOUT_SECS = 60.0
 
 
 @dataclass
@@ -349,6 +351,7 @@ class JobQueueWorker:
             "auto_quota_reserve": 50,  # daily quota that AUTOMATIC_SOURCES must leave untouched
             "auto_region_upgrade": True,  # auto-upgrade supplementary storefront tracks when primary has higher quality
             "auto_region_upgrade_unknown_source": False,  # also auto-check tracks with empty source_storefront
+            "delete_replaced_files": True,  # fresh installs delete verified replacement backups; upgraded DBs keep False
             "last_region_upgrade_at": 0,
         }
 
@@ -1451,6 +1454,7 @@ class JobQueueWorker:
                 cover_mime=cover_mime,
                 lyrics_lrc=lyrics_to_write,
             )
+            expected_new_size = processed.stat().st_size
 
             self._set_live(job_id, stage="installing", stage_label="原子落盘并更新曲库", percent=94)
             if source.preserve_existing_identity and old_file:
@@ -1472,10 +1476,14 @@ class JobQueueWorker:
 
             replaced_old_path = ""
             trash_backup: Path | None = None
+            trash_lrc_backup: Path | None = None
+            stale_lrc_backup: Path | None = None
             same_path = bool(old_file and old_file.is_file() and old_file.resolve() == dest_audio.resolve())
             if replace_track_id and old_row and old_file and old_file.is_file():
                 # Must back up old file to trash BEFORE installing the replacement; failure keeps original intact.
                 trash_backup = self._backup_file_to_trash(old_file, tag=f"upg-{replace_track_id[-6:]}")
+                if trash_backup.with_suffix(".lrc").is_file():
+                    trash_lrc_backup = trash_backup.with_suffix(".lrc")
                 replaced_old_path = str(old_row["file_path"])
 
             lrc_written = atomic_install_track(
@@ -1517,18 +1525,39 @@ class JobQueueWorker:
             stale_lrc = dest_audio.with_suffix(".lrc")
             if stale_lrc.is_file() and lyrics_to_write.strip() and not write_lrc:
                 # A leftover sidecar takes precedence over the new embedded lyrics when lyrics are read
-                if trash_backup and same_path and trash_backup.with_suffix(".lrc").is_file():
+                if trash_backup and same_path and trash_lrc_backup and trash_lrc_backup.is_file():
                     try:
                         stale_lrc.unlink()
                     except OSError:
                         pass
                 else:
-                    move_file_to_trash(
+                    stale_lrc_backup = move_file_to_trash(
                         stale_lrc,
                         self.cfg.trash_dir,
                         self.cfg.music_dir,
                         tag=f"upg-{(replace_track_id or job_id)[-6:]}",
                     )
+
+            backup_deleted = False
+            backup_kept_reason = ""
+            if (
+                replace_track_id
+                and trash_backup is not None
+                and trash_backup.is_file()
+                and bool(self.current_settings().get("delete_replaced_files", True))
+            ):
+                backup_deleted, backup_kept_reason = self._verify_replacement_and_delete_backup(
+                    dest_audio=dest_audio,
+                    expected_new_size=expected_new_size,
+                    indexed=indexed,
+                    old_file=old_file,
+                    old_probed=old_probed,
+                    same_path=same_path,
+                    trash_backup=trash_backup,
+                    trash_lrc_backup=trash_lrc_backup,
+                    stale_lrc_backup=stale_lrc_backup,
+                    lrc_written=lrc_written,
+                )
 
             if replace_track_id and source.job_source == "auto_region_upgrade":
                 now = int(time.time())
@@ -1613,6 +1642,8 @@ class JobQueueWorker:
                 "has_lyrics": bool(indexed["has_lyrics"]),
                 "has_embedded_lyrics": indexed["has_embedded_lyrics"],
                 "has_lrc": bool(lrc_written is not None),
+                "backup_deleted": backup_deleted,
+                "backup_kept_reason": backup_kept_reason,
                 "playable_secs": round(max(0.1, playable_end - source.started), 1),
                 "elapsed_secs": round(max(0.1, finished - source.started), 1),
             }
@@ -1624,6 +1655,147 @@ class JobQueueWorker:
         finally:
             self._clear_live(job_id)
             shutil.rmtree(work_dir, ignore_errors=True)
+
+    def _restore_replaced_track_from_backup(
+        self,
+        *,
+        dest_audio: Path,
+        indexed: dict[str, Any],
+        old_file: Path | None,
+        same_path: bool,
+        trash_backup: Path,
+        trash_lrc_backup: Path | None,
+        lrc_written: Path | None,
+    ) -> None:
+        """Restore the original audio (and sidecar .lrc + DB record) from ``trash_backup`` after a corrupt install."""
+        if not old_file or not trash_backup.is_file():
+            return
+        if not same_path:
+            if dest_audio.is_file():
+                try:
+                    dest_audio.unlink()
+                except OSError:
+                    pass
+            if lrc_written and lrc_written.is_file():
+                try:
+                    lrc_written.unlink()
+                except OSError:
+                    pass
+            prune_empty_parents(dest_audio.parent, self.cfg.music_dir, keep_dirs=(self.cfg.trash_dir,))
+        atomic_install_track(trash_backup, old_file, write_lrc=False)
+        if trash_lrc_backup and trash_lrc_backup.is_file():
+            try:
+                atomic_install_track(trash_lrc_backup, old_file.with_suffix(".lrc"), write_lrc=False)
+            except OSError:
+                pass
+        restored = self.scanner.index_single_file(old_file)
+        if indexed.get("id") and restored["id"] != indexed["id"]:
+            self.db.replace_track_preserve_userdata(str(indexed["id"]), restored["id"])
+
+    def _verify_replacement_and_delete_backup(
+        self,
+        *,
+        dest_audio: Path,
+        expected_new_size: int,
+        indexed: dict[str, Any],
+        old_file: Path | None,
+        old_probed: dict[str, Any] | None,
+        same_path: bool,
+        trash_backup: Path,
+        trash_lrc_backup: Path | None,
+        stale_lrc_backup: Path | None,
+        lrc_written: Path | None,
+    ) -> tuple[bool, str]:
+        """Verify installed replacement thoroughly; restore on corruption or delete only this job's backup if all pass."""
+        from backend.pipeline.region_upgrade import (
+            UPGRADE_DURATION_TOLERANCE_MS,
+            duration_diff_ms,
+            format_duration_diff_secs,
+            is_strictly_higher,
+            spec_from_track,
+        )
+
+        def _rollback_and_raise(reason: str) -> None:
+            try:
+                self._restore_replaced_track_from_backup(
+                    dest_audio=dest_audio,
+                    indexed=indexed,
+                    old_file=old_file,
+                    same_path=same_path,
+                    trash_backup=trash_backup,
+                    trash_lrc_backup=trash_lrc_backup,
+                    lrc_written=lrc_written,
+                )
+            except Exception as restore_exc:  # noqa: BLE001
+                logger.exception("Failed to restore track from trash backup %s: %s", trash_backup, restore_exc)
+                raise RuntimeError(f"{reason}（尝试从回收站恢复失败：{restore_exc}，备份仍保留在回收站）") from restore_exc
+            raise RuntimeError(f"{reason}，已从回收站恢复原文件")
+
+        # 1) Final path & exact byte size match
+        if not dest_audio.is_file() or expected_new_size <= 0 or dest_audio.stat().st_size != expected_new_size:
+            _rollback_and_raise("新文件落盘后缺失或大小与处理结果不一致")
+
+        # 2) Full end-to-end audio decode via ffmpeg -xerror
+        decode_status, decode_detail = verify_audio_full_decode(
+            dest_audio,
+            ffmpeg_bin=self.cfg.ffmpeg_bin,
+            timeout_secs=FULL_DECODE_VERIFY_TIMEOUT_SECS,
+        )
+        if decode_status == "corrupt":
+            _rollback_and_raise(f"新文件完整解码核对失败（{decode_detail}）")
+        if decode_status != "ok":
+            return False, f"{decode_detail or '完整解码未完成'}，旧文件保留在回收站"
+
+        # 3) Spec check: final installed audio must not be lower than the old file
+        try:
+            final_probed = probe_audio_file(dest_audio, self.cfg.music_dir)
+        except Exception as exc:  # noqa: BLE001
+            _rollback_and_raise(f"新文件元数据探测失败（{clean_one_line(exc, 160)}）")
+
+        if old_probed is not None:
+            old_spec = spec_from_track(old_probed)
+            final_spec = spec_from_track(final_probed)
+            if is_strictly_higher(old_spec, final_spec):
+                _rollback_and_raise("新文件落盘后规格低于旧文件")
+
+        # 4) DB library record must already point to the installed new file
+        with self.db.read() as conn:
+            db_row = conn.execute(
+                "SELECT id, file_path, file_size FROM tracks WHERE id = ?",
+                (indexed["id"],),
+            ).fetchone()
+        if (
+            not db_row
+            or str(db_row["file_path"]) != str(indexed["file_path"])
+            or int(db_row["file_size"] or 0) != expected_new_size
+            or (self.cfg.music_dir / db_row["file_path"]).resolve() != dest_audio.resolve()
+        ):
+            return False, "曲库记录与新文件不一致，旧文件保留在回收站"
+
+        # 5) Duration tolerance check: if exceeded (e.g., manual different-edition upgrade), keep new file & keep backup
+        if old_probed is not None:
+            diff = duration_diff_ms(final_probed.get("duration_ms"), old_probed.get("duration_ms"))
+            if diff is None:
+                return False, "新旧文件时长未知，旧文件保留在回收站"
+            if abs(diff) > UPGRADE_DURATION_TOLERANCE_MS:
+                return (
+                    False,
+                    f"新旧文件时长相差 {format_duration_diff_secs(diff)} 秒（超过容差），旧文件保留在回收站",
+                )
+
+        # 6) All checks passed -> delete ONLY this job's backup file(s), never touching any other trash entry
+        deleted_ok = True
+        for path in (trash_backup, trash_lrc_backup, stale_lrc_backup):
+            if path is None or not path.exists():
+                continue
+            try:
+                path.unlink()
+            except OSError as exc:
+                logger.warning("替换核对通过但删除本次回收站备份失败（%s）：%s", path, exc)
+                deleted_ok = False
+        if not deleted_ok:
+            return False, "删除本次回收站备份失败（已记日志）"
+        return True, ""
 
     def _mark_succeeded(self, job_id: str, account_id: str, result: dict[str, Any]) -> None:
         now = int(time.time())

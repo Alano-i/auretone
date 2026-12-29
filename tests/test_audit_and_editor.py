@@ -194,6 +194,7 @@ def test_apple_upgrade_match_and_in_place_replacement_job(tmp_path: Path, monkey
 
         app = create_app(cfg)
         rt = app.state.rt
+        rt.db.set_setting("delete_replaced_files", False)
         with TestClient(app) as client:
             assert client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"}).status_code == 200
             assert client.post("/api/library/scan").json()["scan"]["added_or_updated"] == 1

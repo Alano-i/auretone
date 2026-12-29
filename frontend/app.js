@@ -3385,6 +3385,13 @@ async function renderSettings(root) {
           <span class="field-hint">开启后会一并检查没有来源记录的旧歌（需有 ISRC 且时长一致）；来源明确的其他区曲目仍优先检查。关闭主开关时此项不可用。</span>
         </div>
       </div>
+      <div class="field region-upgrade-toggle">
+        <label class="switch switch-title">
+          <input type="checkbox" role="switch" id="cfgDeleteReplacedFiles" ${s.delete_replaced_files ? "checked" : ""} />
+          <span>替换核对无误后立刻删除旧文件</span>
+        </label>
+        <span class="field-hint">开启后，自动升级、手动洗版或重抓歌词完成并完整解码核对无误时，会立刻删除本次换下的旧文件，无法找回（若时长不同或未通过核对仍留在回收站）；关闭则留在回收站。去重与单曲删除不受影响。</span>
+      </div>
       <div><button class="btn btn-primary" id="saveSettingsBtn" type="button">保存全局配置</button></div>
     </div>
 
@@ -3579,6 +3586,7 @@ async function renderSettings(root) {
         auto_enqueue_synced: $("cfgAutoEnqueue").checked,
         auto_region_upgrade: $("cfgAutoRegionUpgrade").checked,
         auto_region_upgrade_unknown_source: $("cfgAutoRegionUpgradeUnknown").checked,
+        delete_replaced_files: $("cfgDeleteReplacedFiles").checked,
         subsonic_storefront: $("cfgSubsonicSf").value,
         subsonic_chart_storefronts: Array.from($("cfgChartSfs").querySelectorAll("input:checked"), (c) => c.value),
       },
@@ -3587,6 +3595,7 @@ async function renderSettings(root) {
     $("cfgAutoRegionUpgrade").checked = Boolean(saved.settings.auto_region_upgrade);
     $("cfgAutoRegionUpgradeUnknown").checked = Boolean(saved.settings.auto_region_upgrade_unknown_source);
     $("cfgAutoRegionUpgradeUnknown").disabled = !saved.settings.auto_region_upgrade;
+    $("cfgDeleteReplacedFiles").checked = Boolean(saved.settings.delete_replaced_files);
     toast("全局配置已保存", "ok");
   });
 

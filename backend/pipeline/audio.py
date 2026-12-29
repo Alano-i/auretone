@@ -497,6 +497,39 @@ def atomic_install_track(
     return None
 
 
+def verify_audio_full_decode(
+    audio_path: Path,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+    timeout_secs: float = 60.0,
+) -> tuple[str, str]:
+    """Decode ``audio_path`` end-to-end with ``ffmpeg -xerror`` to detect truncated or corrupt frames.
+
+    Returns ``(status, detail)`` where ``status`` is one of:
+    - ``"ok"``: full stream decoded cleanly without errors.
+    - ``"corrupt"``: ffmpeg exited non-zero (corrupt/truncated/unreadable audio).
+    - ``"timeout"``: decode timed out (treated as unverified, not corrupt).
+    - ``"unverified"``: ffmpeg could not be executed (treated as unverified).
+    """
+    cmd = [ffmpeg_bin, "-v", "error", "-xerror", "-i", str(audio_path), "-f", "null", "-"]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=max(1.0, float(timeout_secs)),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "timeout", "完整解码核对超时"
+    except OSError as exc:
+        return "unverified", clean_one_line(str(exc), 200)
+    if proc.returncode != 0:
+        detail = clean_one_line(proc.stderr or proc.stdout or f"ffmpeg exit {proc.returncode}", 200)
+        return "corrupt", detail
+    return "ok", ""
+
+
 # ---------------------------------------------------------------------------
 # Probing existing or newly-installed audio files
 # ---------------------------------------------------------------------------

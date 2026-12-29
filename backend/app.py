@@ -163,6 +163,7 @@ class UpdateSettingsRequest(BaseModel):
     auto_quota_reserve: int | None = None
     auto_region_upgrade: bool | None = None
     auto_region_upgrade_unknown_source: bool | None = None
+    delete_replaced_files: bool | None = None
 
 
 class PlayContextSong(BaseModel):
@@ -1347,6 +1348,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             "auto_quota_reserve",
             "auto_region_upgrade",
             "auto_region_upgrade_unknown_source",
+            "delete_replaced_files",
         ):
             if getattr(req, name) is not None:
                 rt.db.set_setting(name, getattr(req, name))

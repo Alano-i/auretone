@@ -68,6 +68,7 @@ def test_custom_trash_receives_dedupe_and_upgrade_backups(tmp_path: Path, monkey
         assert cfg.trash_dir == custom_trash.resolve()
         app = create_app(cfg)
         rt = app.state.rt
+        rt.db.set_setting("delete_replaced_files", False)
         us_dir = _setup_account(cfg, "us-primary", "143441-1,31")
         rt.pool.add_account("美区主号", storefront="US", priority=10, daily_limit=500, state_dir=str(us_dir))
 
