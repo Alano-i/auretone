@@ -1045,28 +1045,45 @@ async function renderDiscover(root) {
       return;
     }
     if (seq !== previewSeq || !previewBox.isConnected) return;
-    if (res.kind === "artist") renderArtistPreview(res);
-    else renderSongsPreview(res, returnTo);
+    if (res.kind === "artist") {
+      let alreadySubscribed = false;
+      if (isAdminUser()) {
+        try {
+          const subRes = await apiFetch("/api/subscriptions");
+          const list = Array.isArray(subRes.items) ? subRes.items : [];
+          alreadySubscribed = list.some((s) => String(s.artist_id) === String(res.artist_id));
+        } catch (_err) {
+          alreadySubscribed = false;
+        }
+        if (seq !== previewSeq || !previewBox.isConnected) return;
+      }
+      renderArtistPreview(res, alreadySubscribed);
+    } else {
+      renderSongsPreview(res, returnTo);
+    }
   };
 
-  const renderArtistPreview = (res) => {
+  const renderArtistPreview = (res, alreadySubscribed = false) => {
     previewBox.innerHTML = `
       <div class="row-item">
         <div class="row-item-main">
           <div class="row-item-title">${esc(res.title)} <span class="pill neutral">${esc(res.storefront)}</span></div>
           <div class="row-item-sub">${esc(res.subtitle)} · 艺人 ID: ${esc(res.artist_id)}</div>
         </div>
-        ${isAdminUser() ? `<button class="btn btn-primary btn-sm" id="subFromUrlBtn" type="button">直接订阅该歌手</button>` : ""}
+        ${isAdminUser() ? `<button class="btn ${alreadySubscribed ? "btn-subscribed" : "btn-primary"} btn-sm" id="subFromUrlBtn" type="button" ${alreadySubscribed ? "disabled" : ""}>${alreadySubscribed ? "已订阅" : "直接订阅该歌手"}</button>` : ""}
       </div>
     `;
-    if (isAdminUser()) $("subFromUrlBtn").addEventListener("click", async (e) => {
-      e.target.disabled = true;
+    if (isAdminUser() && !alreadySubscribed) $("subFromUrlBtn").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "同步中（首次约需 1 分钟）…";
       try {
         await apiFetch("/api/subscriptions", { method: "POST", body: { artist_id: res.artist_id, name: res.title, preferred_storefront: res.storefront } });
         toast(`已订阅「${res.title}」`, "ok");
         navigate("subscriptions");
       } catch (err) {
-        e.target.disabled = false;
+        btn.disabled = false;
+        btn.textContent = "直接订阅该歌手";
         toast(err.message, "err");
       }
     });
@@ -1544,17 +1561,42 @@ async function renderSubscriptions(root) {
     }
   });
 
+  const subscribedArtistIds = () => new Set(subs.map((s) => String(s.artist_id)));
+
+  const applySearchArtistBtnState = (btn, isSubscribed) => {
+    if (!btn || btn.dataset.syncing === "1") return;
+    btn.disabled = isSubscribed;
+    btn.classList.toggle("btn-primary", !isSubscribed);
+    btn.classList.toggle("btn-subscribed", isSubscribed);
+    btn.textContent = isSubscribed ? "已订阅" : "订阅并同步目录";
+  };
+
+  const syncSearchResultButtons = () => {
+    const box = $("subSearchResults");
+    if (!box) return;
+    const known = subscribedArtistIds();
+    box.querySelectorAll("button[data-sub-search-btn]").forEach((btn) => {
+      applySearchArtistBtnState(btn, known.has(btn.dataset.subSearchBtn));
+    });
+  };
+
+  let artistSearchSeq = 0;
   const doArtistSearch = async () => {
     const q = $("subArtistQuery").value.trim();
     if (!q) return;
+    const seq = ++artistSearchSeq;
     const sf = $("subPreferredSf").value;
     const box = $("subSearchResults");
     box.innerHTML = `<div class="empty-state">搜索中…</div>`;
     try {
       const r = await apiFetch(`/api/apple/search?q=${encodeURIComponent(q)}&type=artists&storefront=${encodeURIComponent(sf)}&limit=12`);
+      if (seq !== artistSearchSeq || !box.isConnected) return;
       box.innerHTML = "";
       if (!r.items.length) { box.innerHTML = `<div class="empty-state">未找到匹配歌手</div>`; return; }
+      const known = subscribedArtistIds();
       r.items.forEach((ar) => {
+        const aid = String(ar.artist_id);
+        const already = known.has(aid);
         const row = document.createElement("div");
         row.className = "row-item";
         row.innerHTML = `
@@ -1562,11 +1604,17 @@ async function renderSubscriptions(root) {
             <div class="row-item-title">${esc(ar.name)} <span class="pill neutral">${esc(ar.storefront)} · ID ${esc(ar.artist_id)}</span></div>
             <div class="row-item-sub">${esc(ar.genre || "Apple Music 艺人")}</div>
           </div>
-          <button class="btn btn-primary btn-sm" type="button">订阅并同步目录</button>
+          <button class="btn ${already ? "btn-subscribed" : "btn-primary"} btn-sm" data-sub-search-btn="${esc(aid)}" type="button" ${already ? "disabled" : ""}>${already ? "已订阅" : "订阅并同步目录"}</button>
         `;
-        row.querySelector("button").addEventListener("click", async (e) => {
-          e.target.disabled = true;
-          e.target.textContent = "同步中（首次约需 1 分钟）…";
+        const btn = row.querySelector("button");
+        btn.addEventListener("click", async () => {
+          if (subscribedArtistIds().has(aid)) {
+            applySearchArtistBtnState(btn, true);
+            return;
+          }
+          btn.dataset.syncing = "1";
+          btn.disabled = true;
+          btn.textContent = "同步中（首次约需 1 分钟）…";
           try {
             const added = await apiFetch("/api/subscriptions", {
               method: "POST",
@@ -1584,18 +1632,20 @@ async function renderSubscriptions(root) {
             subs = fresh.items || [];
             if (Array.isArray(fresh.auto_storefronts) && fresh.auto_storefronts.length) autoStorefronts = fresh.auto_storefronts;
             itemsCache.delete(ar.artist_id);
-            renderSubList();
-            e.target.textContent = "已订阅";
+            delete btn.dataset.syncing;
+            if (box.isConnected) renderSubList();
           } catch (err) {
             toast(err.message, "err");
-            e.target.disabled = false;
-            e.target.textContent = "订阅并同步目录";
+            delete btn.dataset.syncing;
+            if (btn.isConnected) applySearchArtistBtnState(btn, subscribedArtistIds().has(aid));
           }
         });
         box.appendChild(row);
       });
     } catch (err) {
-      box.innerHTML = `<div class="callout">${esc(err.message)}</div>`;
+      if (seq === artistSearchSeq && box.isConnected) {
+        box.innerHTML = `<div class="callout">${esc(err.message)}</div>`;
+      }
     }
   };
   $("subArtistSearchBtn").addEventListener("click", doArtistSearch);
@@ -1896,6 +1946,7 @@ async function renderSubscriptions(root) {
 
   function renderSubList() {
     clearSubTimers();
+    syncSearchResultButtons();
     const heading = $("subListHeading");
     if (heading) heading.textContent = `已订阅歌手（${subs.length}）`;
     const listBox = $("subListBox");

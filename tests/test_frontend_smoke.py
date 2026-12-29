@@ -22,10 +22,13 @@ def test_frontend_assets_and_spa_index_served(tmp_path: Path) -> None:
         css = client.get("/static/styles.css")
         assert css.status_code == 200
         assert "--accent" in css.text
+        assert ".btn-subscribed" in css.text
 
         js = client.get("/static/app.js")
         assert js.status_code == 200
         assert "apiFetch" in js.text
+        assert "data-sub-search-btn" in js.text
+        assert "syncSearchResultButtons" in js.text
 
         pl = client.get("/static/player.js")
         assert pl.status_code == 200
