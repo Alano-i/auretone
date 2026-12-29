@@ -688,6 +688,7 @@ class LibraryAuditService:
                     "artist": r.get("artist"),
                     "album_artist": r.get("album_artist"),
                     "album": r.get("album"),
+                    "duration_ms": r.get("duration_ms"),
                 }
             )
             if still_present is not None:

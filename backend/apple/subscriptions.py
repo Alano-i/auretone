@@ -515,6 +515,7 @@ class SubscriptionService:
                         "artist": r["artist"],
                         "album_artist": sub_name or r["artist"],
                         "album": r["album"],
+                        "duration_ms": r["duration_ms"],
                     }
                 )
                 ref_id = str(r["ref_id"])

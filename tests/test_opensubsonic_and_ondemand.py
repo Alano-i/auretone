@@ -51,13 +51,21 @@ def _jpeg(color: tuple[int, int, int], px: int = 700) -> bytes:
     return buf.getvalue()
 
 
-def _song(sid: str, title: str, artist: str = "周杰伦", *, isrc: str = "", album: str = "魔杰座") -> dict[str, Any]:
+def _song(
+    sid: str,
+    title: str,
+    artist: str = "周杰伦",
+    *,
+    isrc: str = "",
+    album: str = "魔杰座",
+    duration_ms: int = 223000,
+) -> dict[str, Any]:
     return {
         "id": sid,
         "type": "songs",
         "attributes": {
             "name": title, "artistName": artist, "albumName": album, "isrc": isrc, "genreNames": ["Mandopop"],
-            "durationInMillis": 223000, "releaseDate": "2008-10-14", "trackNumber": 7, "discNumber": 1,
+            "durationInMillis": duration_ms, "releaseDate": "2008-10-14", "trackNumber": 7, "discNumber": 1,
             "audioTraits": ["lossless"], "url": f"https://music.apple.com/us/album/x/1?i={sid}",
             "artwork": {"url": ARTWORK.format(sid), "width": 3000, "height": 3000},
         },
@@ -217,6 +225,9 @@ def env(tmp_path: Path, audio_sources: dict[str, Path], monkeypatch: pytest.Monk
     (session / "session.json").write_text(json.dumps({"storefront": "143441-1,31"}), encoding="utf-8")
     rt.pool.discover_existing_state_dirs()
     rt.scanner.scan()
+    # Align the synthetic 3s sample's duration with the catalog fixture (223s) for the title+artist-matched track.
+    with rt.db.write() as conn:
+        conn.execute("UPDATE tracks SET duration_ms = 223000 WHERE title = '七里香'")
     with TestClient(app) as client:
         yield Env(client, apple)
 
@@ -574,6 +585,17 @@ def test_search3_merges_library_and_catalog(env: Env) -> None:
     assert len(env.call("search3", query='""', songCount=500)["searchResult3"]["song"]) == 4
     assert len(env.apple.calls) == calls
     assert env.call("search2", query="周杰伦 叶惠美")["searchResult2"]["album"][0]["isDir"] is True
+
+
+def test_search3_keeps_same_title_catalog_song_with_different_duration(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Add a distinct recording with the same title + artist as local "七里香" (223s) but a much longer duration (291s).
+    monkeypatch.setitem(SONGS, "9006", _song("9006", "七里香", album="Jazz Channel", duration_ms=291000))
+    songs = env.call("search3", query="周杰伦", songCount=20)["searchResult3"]["song"]
+    online = [s["id"] for s in songs if s["id"].startswith("am-song-")]
+    assert "am-song-9006" in online
+    assert "am-song-9003" not in online
 
 
 def test_search3_returns_library_track_found_only_by_catalog(env: Env) -> None:

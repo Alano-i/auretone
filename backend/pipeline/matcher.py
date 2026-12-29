@@ -6,7 +6,36 @@ from collections import defaultdict
 from typing import Any, Callable
 
 from backend.db import Database
-from backend.pipeline.filters import clean_one_line, normalize_artist_token, normalize_title
+from backend.pipeline.filters import clean_one_line, normalize_artist_token, normalize_title, track_version_flags
+
+# Max duration difference when matching solely by normalized (title, artist).
+# Single vs album editions of the same recording typically differ by <= 3s,
+# while different arrangements/recordings (e.g. studio vs jazz) differ much more.
+TITLE_MATCH_DURATION_TOLERANCE_MS = 10_000
+
+
+def _coerce_duration_ms(raw: Any) -> int:
+    if raw is None or isinstance(raw, bool):
+        return 0
+    try:
+        val = int(round(float(raw)))
+    except (TypeError, ValueError):
+        return 0
+    return val if val > 0 else 0
+
+
+def duration_matches(
+    a_ms: Any,
+    b_ms: Any,
+    *,
+    tolerance_ms: int = TITLE_MATCH_DURATION_TOLERANCE_MS,
+) -> bool:
+    """Return True unless both durations are known (> 0) and differ by more than ``tolerance_ms``."""
+    a = _coerce_duration_ms(a_ms)
+    b = _coerce_duration_ms(b_ms)
+    if a <= 0 or b <= 0:
+        return True
+    return abs(a - b) <= tolerance_ms
 
 
 def song_keys(song: dict[str, Any]) -> list[tuple[str, ...]]:
@@ -57,11 +86,18 @@ def match_library_tracks(
                         for artist in (row["album_artist_norm"], normalize_artist_token(row["artist"])):
                             by_key[("song", row["title_norm"], artist)][row["id"]] = row
 
-    def best(keys: list[tuple[str, ...]]) -> dict[str, Any] | None:
+    def best(song: dict[str, Any], keys: list[tuple[str, ...]]) -> dict[str, Any] | None:
+        song_duration_ms = song.get("duration_ms")
+        want_flags = track_version_flags(str(song.get("title") or ""), clean_one_line(song.get("album"), 300))
         for key in keys:
             for row in by_key.get(key, {}).values():
+                if key[0] == "song":
+                    if track_version_flags(row["title"], row["album"]) != want_flags:
+                        continue
+                    if not duration_matches(song_duration_ms, row.get("duration_ms")):
+                        continue
                 if accept is None or accept(row):
                     return row
         return None
 
-    return [best(keys) for keys in wanted]
+    return [best(song, keys) for song, keys in zip(songs, wanted)]

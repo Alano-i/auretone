@@ -42,7 +42,7 @@ from backend.pipeline.filters import (
     track_version_flags,
 )
 from backend.pipeline.lyrics import resolve_music_file
-from backend.pipeline.matcher import match_library_tracks
+from backend.pipeline.matcher import TITLE_MATCH_DURATION_TOLERANCE_MS, duration_matches, match_library_tracks
 from backend.pipeline.scanner import LibraryScanner
 from backend.pipeline.trash import backup_file_to_trash, move_file_to_trash, prune_empty_parents
 
@@ -366,6 +366,7 @@ class JobQueueWorker:
         album_raw = clean_one_line(item.get("album"), 300)
         title_norm = normalize_title(title_raw)
         aa_norm = normalize_artist_token(item.get("album_artist") or item.get("artist"))
+        item_duration_ms = item.get("duration_ms")
         with self.db.read() as conn:
             if isrc:
                 row = conn.execute("SELECT id, title, file_path, quality_tier FROM tracks WHERE UPPER(isrc) = ? LIMIT 1", (isrc,)).fetchone()
@@ -379,20 +380,26 @@ class JobQueueWorker:
                 want_flags = track_version_flags(title_raw, album_raw)
                 if album_raw:
                     rows = conn.execute(
-                        "SELECT id, title, album, file_path, quality_tier FROM tracks "
+                        "SELECT id, title, album, duration_ms, file_path, quality_tier FROM tracks "
                         "WHERE title_norm = ? AND album_artist_norm = ? AND album = ?",
                         (title_norm, aa_norm, album_raw),
                     ).fetchall()
                     for row in rows:
-                        if track_version_flags(row["title"], row["album"]) == want_flags:
+                        if (
+                            track_version_flags(row["title"], row["album"]) == want_flags
+                            and duration_matches(item_duration_ms, row["duration_ms"])
+                        ):
                             return {k: row[k] for k in ("id", "title", "file_path", "quality_tier")}
                 rows = conn.execute(
-                    "SELECT id, title, album, file_path, quality_tier FROM tracks "
+                    "SELECT id, title, album, duration_ms, file_path, quality_tier FROM tracks "
                     "WHERE title_norm = ? AND album_artist_norm = ?",
                     (title_norm, aa_norm),
                 ).fetchall()
                 for row in rows:
-                    if track_version_flags(row["title"], row["album"]) == want_flags:
+                    if (
+                        track_version_flags(row["title"], row["album"]) == want_flags
+                        and duration_matches(item_duration_ms, row["duration_ms"])
+                    ):
                         return {k: row[k] for k in ("id", "title", "file_path", "quality_tier")}
         return None
 
@@ -400,17 +407,18 @@ class JobQueueWorker:
         """Bulk equivalent of ``find_existing_track(item) is not None`` over one snapshot of the tracks table."""
         isrcs: set[str] = set()
         apple_ids: set[str] = set()
-        songs: set[tuple[str, str, tuple[bool, bool, bool, bool]]] = set()
+        songs: dict[tuple[str, str, tuple[bool, bool, bool, bool]], list[int]] = {}
         with self.db.read() as conn:
             for r in conn.execute(
-                "SELECT UPPER(isrc) AS isrc, apple_song_id, title, album, title_norm, album_artist_norm FROM tracks"
+                "SELECT UPPER(isrc) AS isrc, apple_song_id, title, album, title_norm, album_artist_norm, duration_ms FROM tracks"
             ):
                 if r["isrc"]:
                     isrcs.add(r["isrc"])
                 if r["apple_song_id"]:
                     apple_ids.add(r["apple_song_id"])
                 if r["title_norm"] and r["album_artist_norm"]:
-                    songs.add((r["title_norm"], r["album_artist_norm"], track_version_flags(r["title"], r["album"])))
+                    key = (r["title_norm"], r["album_artist_norm"], track_version_flags(r["title"], r["album"]))
+                    songs.setdefault(key, []).append(int(r["duration_ms"] or 0))
 
         def matches(item: dict[str, Any]) -> bool:
             isrc = clean_one_line(item.get("isrc"), 32).upper()
@@ -425,7 +433,11 @@ class JobQueueWorker:
             artist = normalize_artist_token(item.get("album_artist") or item.get("artist"))
             if not (title and artist):
                 return False
-            return (title, artist, track_version_flags(title_raw, album_raw)) in songs
+            durations = songs.get((title, artist, track_version_flags(title_raw, album_raw)))
+            if not durations:
+                return False
+            item_duration_ms = item.get("duration_ms")
+            return any(duration_matches(item_duration_ms, d) for d in durations)
 
         return matches
 
