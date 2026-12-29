@@ -29,6 +29,12 @@ from backend.apple.storefronts import STOREFRONT_COUNTRY_CODES
 from backend.pipeline.filters import normalize_artist_token, normalize_title
 from backend.pipeline.matcher import match_library_tracks, song_keys
 from backend.pipeline.ondemand import OnDemandError, SingleFlight
+from backend.pipeline.pinyin_search import (
+    build_track_sql_filter,
+    parse_search_query,
+    score_entity_search,
+    track_secondary_fields,
+)
 from backend.streaming import audio_mime
 from backend.subsonic.featured import CHART_SIZE, Slot
 from backend.subsonic.protocol import ERR_GENERIC, ERR_NOT_FOUND, SubsonicError, iso_time
@@ -519,42 +525,60 @@ class SubsonicLibrary:
 
     # ---- search -----------------------------------------------------------
 
-    @staticmethod
-    def _terms(query: str) -> list[str]:
-        return normalize_title(query).replace('"', " ").split()
-
     def search_tracks(self, query: str, limit: int, offset: int) -> list[dict[str, Any]]:
-        """Every word must occur in the title, artist or album. An empty query lists everything."""
-        clause, args = self._track_filter(query)
-        title = normalize_title(query)
-        with self.db.read() as conn:
-            rows = conn.execute(
-                f"SELECT * FROM tracks WHERE {clause} ORDER BY title_norm = ? DESC, album_artist, release_date DESC, album, "
-                "disc_no, track_no, id LIMIT ? OFFSET ?",
-                [*args, title, limit, offset],
-            ).fetchall()
-        return [dict(r) for r in rows]
+        """Every word (or pinyin initials/full pinyin) must match title, artist or album. Empty query lists everything."""
+        clause, args, parsed = build_track_sql_filter(query, strip_quotes=True)
+        order_sql = "ORDER BY album_artist, release_date DESC, album, disc_no, track_no, id"
+        if parsed.is_empty:
+            with self.db.read() as conn:
+                rows = conn.execute(
+                    f"SELECT * FROM tracks WHERE {clause} {order_sql} LIMIT ? OFFSET ?",
+                    [*args, limit, offset],
+                ).fetchall()
+            return [dict(r) for r in rows]
 
-    def _track_filter(self, query: str) -> tuple[str, list[str]]:
-        clauses, args = ["1=1"], []
-        for term in self._terms(query):
-            pattern = "%" + re.sub(r"([\\%_])", r"\\\1", term) + "%"
-            columns = ("title_norm", "artist", "album", "album_artist")
-            clauses.append("(" + " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in columns) + ")")
-            args += [pattern] * len(columns)
-        return " AND ".join(clauses), args
+        with self.db.read() as conn:
+            candidates = conn.execute(f"SELECT * FROM tracks WHERE {clause} {order_sql}", args).fetchall()
+        scored = [
+            (rank, r)
+            for r in candidates
+            if (
+                rank := score_entity_search(
+                    r["title"],
+                    track_secondary_fields(r["artist"], r["album"], r["album_artist"]),
+                    parsed,
+                )
+            )
+            is not None
+        ]
+        scored.sort(key=lambda pair: pair[0])
+        return [dict(r) for _, r in scored[offset : offset + limit]]
 
     def search_albums(self, query: str) -> list[Album]:
-        terms = self._terms(query)
-        found = [a for a in self.snapshot().albums.values() if all(t in normalize_title(f"{a.name} {a.artist}") for t in terms)]
-        return sorted(found, key=lambda a: (a.artist, -(a.year or 0), a.name))
+        parsed = parse_search_query(query, strip_quotes=True)
+        base = sorted(self.snapshot().albums.values(), key=lambda a: (a.artist, -(a.year or 0), a.name))
+        if parsed.is_empty:
+            return base
+        scored = [
+            (rank, a)
+            for a in base
+            if (rank := score_entity_search(a.name, (a.artist,), parsed)) is not None
+        ]
+        scored.sort(key=lambda pair: pair[0])
+        return [a for _, a in scored]
 
     def search_artists(self, query: str) -> list[Artist]:
-        terms = self._terms(query)
-        return sorted(
-            (a for a in self.snapshot().artists.values() if all(t in normalize_title(a.name) for t in terms)),
-            key=lambda a: a.name,
-        )
+        parsed = parse_search_query(query, strip_quotes=True)
+        base = sorted(self.snapshot().artists.values(), key=lambda a: a.name)
+        if parsed.is_empty:
+            return base
+        scored = [
+            (rank, a)
+            for a in base
+            if (rank := score_entity_search(a.name, (), parsed)) is not None
+        ]
+        scored.sort(key=lambda pair: pair[0])
+        return [a for _, a in scored]
 
     def search_online(self, query: str, *, artists: int, albums: int, songs: int) -> SearchHits:
         """Catalog hits to list after the local ones; empty if Apple is unreachable.
@@ -613,15 +637,18 @@ class SubsonicLibrary:
         return out
 
     def _new_songs(self, query: str, merged: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        clause, args = self._track_filter(query)
-        matched = [m["id"] for m in merged if "file_path" in m]
-        with self.db.read() as conn:
-            already_listed = {
-                r["id"]
-                for r in conn.execute(
-                    f"SELECT id FROM tracks WHERE id IN ({','.join('?' * len(matched))}) AND {clause}", [*matched, *args]
-                )
-            }
+        parsed = parse_search_query(query, strip_quotes=True)
+        already_listed = {
+            m["id"]
+            for m in merged
+            if "file_path" in m
+            and score_entity_search(
+                m["title"],
+                track_secondary_fields(m["artist"], m["album"], m["album_artist"]),
+                parsed,
+            )
+            is not None
+        }
         out: list[dict[str, Any]] = []
         seen: set[tuple[str, ...]] = set()
         for item in merged:

@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     album TEXT NOT NULL DEFAULT '',
     album_artist TEXT NOT NULL DEFAULT '',
     album_artist_norm TEXT NOT NULL DEFAULT '',
+    search_pinyin TEXT NOT NULL DEFAULT '',
     initial TEXT NOT NULL DEFAULT '#',
     genre TEXT NOT NULL DEFAULT '',
     release_date TEXT NOT NULL DEFAULT '',
@@ -349,6 +350,25 @@ class Database:
             item_columns = {r["name"] for r in conn.execute("PRAGMA table_info(subscription_items)").fetchall()}
             if "genre" not in item_columns:
                 conn.execute("ALTER TABLE subscription_items ADD COLUMN genre TEXT NOT NULL DEFAULT ''")
+            if "search_pinyin" not in track_columns:
+                conn.execute("ALTER TABLE tracks ADD COLUMN search_pinyin TEXT NOT NULL DEFAULT ''")
+            unindexed = conn.execute(
+                "SELECT id, title, artist, album, album_artist FROM tracks "
+                "WHERE search_pinyin = '' AND (title != '' OR artist != '' OR album != '' OR album_artist != '')"
+            ).fetchall()
+            if unindexed:
+                from backend.pipeline.pinyin_search import build_track_search_pinyin
+
+                conn.executemany(
+                    "UPDATE tracks SET search_pinyin = ? WHERE id = ?",
+                    [
+                        (
+                            build_track_search_pinyin(r["title"], r["artist"], r["album"], r["album_artist"]),
+                            r["id"],
+                        )
+                        for r in unindexed
+                    ],
+                )
             if "is_compilation" not in item_columns:
                 conn.execute("ALTER TABLE subscription_items ADD COLUMN is_compilation INTEGER NOT NULL DEFAULT 0")
             if "filter_categories_json" not in item_columns:

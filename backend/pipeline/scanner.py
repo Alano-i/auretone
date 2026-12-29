@@ -16,6 +16,13 @@ class LibraryScanner:
     def __init__(self, db: Database, cfg: AuretoneConfig) -> None:
         self.db = db
         self.cfg = cfg
+        self._has_pinyin_col = False
+
+    def _supports_search_pinyin(self, conn: Any) -> bool:
+        if not self._has_pinyin_col:
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(tracks)").fetchall()}
+            self._has_pinyin_col = "search_pinyin" in cols
+        return self._has_pinyin_col
 
     def _cache_cover(self, cover_hash: str, cover_bytes: bytes) -> None:
         if not cover_hash or not cover_bytes:
@@ -31,11 +38,16 @@ class LibraryScanner:
             pass
 
     def _upsert_track_row(self, conn: Any, info: dict[str, Any], now: int) -> None:
+        with_pinyin = self._supports_search_pinyin(conn)
+        extra_col = "search_pinyin, " if with_pinyin else ""
+        extra_ph = "?, " if with_pinyin else ""
+        extra_upd = "search_pinyin = excluded.search_pinyin," if with_pinyin else ""
+        extra_val = (info.get("search_pinyin") or "",) if with_pinyin else ()
         conn.execute(
-            """
+            f"""
             INSERT INTO tracks (
                 id, title, title_norm, artist, artists_json, album, album_artist, album_artist_norm,
-                initial, genre, release_date, track_no, disc_no, duration_ms,
+                {extra_col}initial, genre, release_date, track_no, disc_no, duration_ms,
                 isrc, apple_song_id, source_storefront,
                 codec, bit_depth, sample_rate, bitrate_bps, channels, quality_tier,
                 file_path, file_size, mtime_ns,
@@ -43,7 +55,7 @@ class LibraryScanner:
                 created_at, updated_at
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?,
+                {extra_ph}?, ?, ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?,
@@ -58,6 +70,7 @@ class LibraryScanner:
                 album = excluded.album,
                 album_artist = excluded.album_artist,
                 album_artist_norm = excluded.album_artist_norm,
+                {extra_upd}
                 initial = excluded.initial,
                 genre = excluded.genre,
                 release_date = excluded.release_date,
@@ -92,6 +105,7 @@ class LibraryScanner:
                 info["album"],
                 info["album_artist"],
                 info["album_artist_norm"],
+                *extra_val,
                 info["initial"],
                 info["genre"],
                 info["release_date"],
