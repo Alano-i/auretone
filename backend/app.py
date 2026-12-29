@@ -29,6 +29,11 @@ from backend.apple.subscriptions import SubscriptionError, SubscriptionService
 from backend.auth import SESSION_COOKIE_NAME, AuthError, AuthService
 from backend.config import AuretoneConfig
 from backend.db import Database
+from backend.imports import ImportServiceError
+from backend.imports.charts import ExternalChartsService
+from backend.imports.itunes import get_global_itunes_client
+from backend.imports.service import PlaylistImportService
+from backend.imports.sources import ExternalSourceClient
 from backend.ratelimit import AuthRateLimiter, client_ip, format_wait_zh
 from backend.pipeline.audit import AuditError, LibraryAuditService
 from backend.pipeline.faststream import FastStream
@@ -220,6 +225,27 @@ class ParseUrlRequest(BaseModel):
     url: str
 
 
+class CreatePlaylistImportRequest(BaseModel):
+    url: str | None = None
+    text: str | None = None
+    name: str = ""
+
+
+class PatchImportItemRequest(BaseModel):
+    song: dict[str, Any] | None = None
+    skip: bool | None = None
+
+
+class ConfirmPlaylistImportRequest(BaseModel):
+    positions: list[int] | None = None
+    create_playlist: bool = False
+    playlist_name: str = ""
+
+
+class ChartDownloadRequest(BaseModel):
+    ref_ids: list[str] = Field(default_factory=list)
+
+
 _FRONTEND_FINGERPRINT_FILES = ("index.html", "styles.css", "app.js", "nav.js", "player.js", "manifest.webmanifest")
 
 
@@ -360,6 +386,8 @@ class AuretoneRuntime:
         self.pool = AccountPool(self.db, cfg)
         self.pool.discover_existing_state_dirs()
         self.amp = AmpCatalogClient(cfg)
+        self.itunes = get_global_itunes_client()
+        self.amp.itunes_client = self.itunes
         self.hiro = HiroRunner(cfg)
         self.logins = HiroLoginManager(cfg, self.pool, self.hiro)
         self.scanner = LibraryScanner(self.db, cfg)
@@ -369,6 +397,17 @@ class AuretoneRuntime:
         self.queue.reconcile_subscription = self.subs._prune_and_reconcile
         self.region_upgrade = RegionUpgradeService(self.db, self.pool, self.amp, self.queue)
         self.queue.region_upgrade = self.region_upgrade.run_once
+        self.import_sources = ExternalSourceClient()
+        self.imports = PlaylistImportService(
+            self.db,
+            self.pool,
+            self.amp,
+            self.queue,
+            sources=self.import_sources,
+            itunes=self.itunes,
+        )
+        self.queue.on_job_finished = self.imports.on_job_finished
+        self.charts = ExternalChartsService(self.db, self.import_sources, self.imports)
         self.ondemand = OnDemandStreamService(self.db, cfg, self.pool, self.amp, self.queue)
         self.audit = LibraryAuditService(self.db, cfg, self.pool, self.amp, self.scanner, self.queue)
         self.featured = OfficialPlaylists(self.amp)
@@ -560,15 +599,21 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         rt.featured.stopped = False
+        rt.imports._stop.clear()
+        rt.charts._stop.clear()
         rt.ondemand.start()
         if rt.cfg.start_worker:
             rt.queue.start()
+            rt.imports.start()
+            rt.charts.start()
         rt.warm_subsonic_playlists()
         try:
             yield
         finally:
             rt.featured.stopped = True
             rt.logins.shutdown()
+            rt.charts.stop()
+            rt.imports.stop()
             rt.ondemand.stop()
             rt.queue.stop()
 
@@ -615,6 +660,10 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
 
     @app.exception_handler(AuditError)
     async def _audit_exc(_req: Request, exc: AuditError):
+        return JSONResponse(status_code=exc.status, content={"ok": False, "error": {"code": exc.code, "message": exc.message}})
+
+    @app.exception_handler(ImportServiceError)
+    async def _import_exc(_req: Request, exc: ImportServiceError):
         return JSONResponse(status_code=exc.status, content={"ok": False, "error": {"code": exc.code, "message": exc.message}})
 
     @app.exception_handler(AmpHttpError)
@@ -1686,6 +1735,98 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     @app.post("/api/subscriptions/enqueue-all")
     def enqueue_all_subscriptions(writer: dict[str, Any] = Depends(require_library_writer)) -> dict[str, Any]:
         return {"ok": True, **rt.subs.enqueue_pending(artist_id=None, user_id=writer["id"])}
+
+    # ---- External Playlist Imports & Netease/QQ Charts -------------------
+
+    @app.post("/api/playlist-imports")
+    def create_playlist_import(
+        req: CreatePlaylistImportRequest,
+        writer: dict[str, Any] = Depends(require_library_writer),
+    ) -> dict[str, Any]:
+        res = rt.imports.create_import(
+            url=req.url,
+            text=req.text,
+            name=req.name,
+            user_id=writer["id"],
+        )
+        return {"ok": True, **res}
+
+    @app.get("/api/playlist-imports")
+    def list_playlist_imports(_obs: dict[str, Any] = Depends(require_observer)) -> dict[str, Any]:
+        return {"ok": True, "items": rt.imports.list_imports()}
+
+    @app.get("/api/playlist-imports/{import_id}")
+    def get_playlist_import(
+        import_id: str,
+        state: str | None = Query(default=None),
+        _obs: dict[str, Any] = Depends(require_observer),
+    ) -> dict[str, Any]:
+        res = rt.imports.get_import(import_id, state=state)
+        return {"ok": True, **res}
+
+    @app.patch("/api/playlist-imports/{import_id}/items/{position}")
+    def patch_playlist_import_item(
+        import_id: str,
+        position: int,
+        req: PatchImportItemRequest,
+        _writer: dict[str, Any] = Depends(require_library_writer),
+    ) -> dict[str, Any]:
+        res = rt.imports.patch_item(import_id, position, song=req.song, skip=req.skip)
+        return {"ok": True, **res}
+
+    @app.post("/api/playlist-imports/{import_id}/confirm")
+    def confirm_playlist_import(
+        import_id: str,
+        req: ConfirmPlaylistImportRequest,
+        writer: dict[str, Any] = Depends(require_library_writer),
+    ) -> dict[str, Any]:
+        res = rt.imports.confirm_import(
+            import_id,
+            positions=req.positions,
+            create_playlist=req.create_playlist,
+            playlist_name=req.playlist_name,
+            user=writer,
+        )
+        return {"ok": True, **res}
+
+    @app.post("/api/playlist-imports/{import_id}/rematch")
+    def rematch_playlist_import(
+        import_id: str,
+        _writer: dict[str, Any] = Depends(require_library_writer),
+    ) -> dict[str, Any]:
+        imp = rt.imports.rematch_import(import_id)
+        return {"ok": True, "import": imp}
+
+    @app.delete("/api/playlist-imports/{import_id}")
+    def delete_playlist_import(
+        import_id: str,
+        _writer: dict[str, Any] = Depends(require_library_writer),
+    ) -> dict[str, Any]:
+        rt.imports.delete_import(import_id)
+        return {"ok": True, "deleted": import_id}
+
+    @app.get("/api/charts")
+    def list_external_charts(_user: dict[str, Any] = Depends(require_catalog_search)) -> dict[str, Any]:
+        return {"ok": True, "providers": rt.charts.list_providers()}
+
+    @app.get("/api/charts/{provider}/{chart_id}")
+    def get_external_chart(
+        provider: str,
+        chart_id: str,
+        _user: dict[str, Any] = Depends(require_catalog_search),
+    ) -> dict[str, Any]:
+        res = rt.charts.get_chart(provider, chart_id)
+        return {"ok": True, **res}
+
+    @app.post("/api/charts/{provider}/{chart_id}/download")
+    def download_external_chart(
+        provider: str,
+        chart_id: str,
+        req: ChartDownloadRequest,
+        writer: dict[str, Any] = Depends(require_library_writer),
+    ) -> dict[str, Any]:
+        imp = rt.charts.download_chart_songs(provider, chart_id, req.ref_ids, user_id=writer["id"])
+        return {"ok": True, "import": imp}
 
     # ---- Per-User Favorites & Play History (Multi-User Isolated) ---------
 

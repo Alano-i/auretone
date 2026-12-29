@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any, Callable
 
@@ -37,6 +38,8 @@ DISCOVER_TTL_SECS = 900.0
 DISCOVER_DEADLINE_SECS = 25.0
 DISCOVER_MAX_PLAYLISTS = 20
 DISCOVER_FEATURED_FALLBACK_TERMS = ("Top 100", "今日热门")
+SEARCH_429_MEMORY_SECS = 300.0
+SEARCH_FALLBACK_MAX_WAIT_SECS = 4.0
 
 # Search terms were picked by probing the live catalog: Apple matches Chinese and English genre terms in
 # every storefront, so one list per category works for US/TW/HK/CN/JP alike.
@@ -56,6 +59,60 @@ class AmpHttpError(RuntimeError):
     def __init__(self, status: int) -> None:
         super().__init__(f"Apple Music amp-api HTTP {status}")
         self.status = status
+
+
+def read_http_body_limited(
+    resp: Any,
+    max_bytes: int,
+    *,
+    overflow_error: Callable[[], Exception],
+    chunk_size: int = 65536,
+) -> bytes:
+    """Read an HTTP response body with streaming gzip decompression and strict decompressed byte ceiling.
+
+    Never expands the full payload in memory before checking ``max_bytes``. Corrupt or truncated gzip data
+    raises ``OSError`` so callers treat it identically to a transport/network failure.
+    """
+    headers = getattr(resp, "headers", None)
+    raw_enc = str(headers.get("Content-Encoding") or "").strip().lower() if headers is not None else ""
+    encodings = [part.strip() for part in raw_enc.split(",") if part.strip()]
+    if "gzip" not in encodings:
+        raw = resp.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise overflow_error()
+        return raw
+
+    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while True:
+            comp = resp.read(chunk_size)
+            if not comp:
+                break
+            buf = comp
+            while buf:
+                remaining = (max_bytes + 1) - total
+                out = decomp.decompress(buf, remaining)
+                if out:
+                    chunks.append(out)
+                    total += len(out)
+                    if total > max_bytes:
+                        raise overflow_error()
+                buf = decomp.unconsumed_tail
+                if not buf:
+                    break
+        tail = decomp.flush(max(1, (max_bytes + 1) - total))
+        if tail:
+            chunks.append(tail)
+            total += len(tail)
+            if total > max_bytes:
+                raise overflow_error()
+        if not decomp.eof:
+            raise OSError("gzip 响应数据不完整")
+    except zlib.error as exc:
+        raise OSError(f"gzip 响应解压失败：{exc}") from exc
+    return b"".join(chunks)
 
 
 class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
@@ -313,6 +370,11 @@ class AmpCatalogClient:
         self._token_lock = threading.Lock()
         self._cache: dict[tuple[Any, ...], tuple[float, Any]] = {}
         self._cache_lock = threading.Lock()
+        self._search_429_lock = threading.Lock()
+        self._search_429_until = 0.0
+        self._search_probe_in_flight = False
+        self._search_clock: Callable[[], float] = time.monotonic
+        self.itunes_client: Any = None
 
     @staticmethod
     def _jwt_exp(token: str) -> float:
@@ -325,9 +387,21 @@ class AmpCatalogClient:
             return 0.0
 
     def _get_text(self, url: str) -> str:
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "*/*",
+                "Accept-Encoding": "gzip",
+            },
+        )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            return resp.read(MAX_AMP_BYTES).decode("utf-8", "replace")
+            raw = read_http_body_limited(
+                resp,
+                MAX_AMP_BYTES,
+                overflow_error=lambda: RuntimeError("Apple Music 网页响应超过上限"),
+            )
+            return raw.decode("utf-8", "replace")
 
     def _developer_token(self, *, force: bool = False) -> str:
         if self.cfg.amp_token_override:
@@ -364,13 +438,16 @@ class AmpCatalogClient:
                     "Referer": self.cfg.amp_web_base + "/",
                     "User-Agent": USER_AGENT,
                     "Accept": "application/json",
+                    "Accept-Encoding": "gzip",
                 },
             )
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    raw = resp.read(MAX_AMP_BYTES + 1)
-                if len(raw) > MAX_AMP_BYTES:
-                    raise RuntimeError("Apple Music 目录响应超过上限")
+                    raw = read_http_body_limited(
+                        resp,
+                        MAX_AMP_BYTES,
+                        overflow_error=lambda: RuntimeError("Apple Music 目录响应超过上限"),
+                    )
                 return json.loads(raw.decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 if exc.code == 401 and attempt == 0 and not self.cfg.amp_token_override:
@@ -379,6 +456,15 @@ class AmpCatalogClient:
                     return {}
                 raise AmpHttpError(exc.code) from exc
         return {}
+
+    def _cache_put(self, key: tuple[Any, ...], val: Any, now: float | None = None) -> None:
+        ts = time.time() if now is None else now
+        with self._cache_lock:
+            self._cache[key] = (ts, val)
+            if len(self._cache) > 1024:
+                oldest = sorted(self._cache.items(), key=lambda kv: kv[1][0])[:128]
+                for k, _ in oldest:
+                    self._cache.pop(k, None)
 
     def _cached(self, key: tuple[Any, ...], ttl: float, loader: Any, *, stale_on_error: bool = False) -> Any:
         now = time.time()
@@ -393,13 +479,78 @@ class AmpCatalogClient:
                 raise
             logger.warning("Apple catalog request %s failed (%s); serving the expired copy", key, exc)
             return hit[1]
-        with self._cache_lock:
-            self._cache[key] = (now, val)
-            if len(self._cache) > 1024:
-                oldest = sorted(self._cache.items(), key=lambda kv: kv[1][0])[:128]
-                for k, _ in oldest:
-                    self._cache.pop(k, None)
+        self._cache_put(key, val, now)
         return val
+
+    def _search_with_429_fallback(
+        self,
+        primary_loader: Callable[[], Any],
+        fallback_loader: Callable[[], Any],
+    ) -> tuple[Any, bool]:
+        """Use primary Apple /search unless remembered as 429 (5 min); after 5 min send a single probe.
+
+        Returns ``(value, used_fallback)``.
+        """
+        use_primary = False
+        is_probe = False
+        with self._search_429_lock:
+            now = self._search_clock()
+            if now < self._search_429_until:
+                use_primary = False
+            elif self._search_429_until > 0.0:
+                if self._search_probe_in_flight:
+                    use_primary = False
+                else:
+                    self._search_probe_in_flight = True
+                    use_primary = True
+                    is_probe = True
+            else:
+                use_primary = True
+
+        if use_primary:
+            try:
+                result = primary_loader()
+            except AmpHttpError as exc:
+                if exc.status == 429:
+                    with self._search_429_lock:
+                        self._search_429_until = self._search_clock() + SEARCH_429_MEMORY_SECS
+                        self._search_probe_in_flight = False
+                    logger.warning("Apple catalog /search hit HTTP 429; switching to iTunes fallback for 5 min")
+                    return fallback_loader(), True
+                if is_probe:
+                    with self._search_429_lock:
+                        self._search_probe_in_flight = False
+                raise
+            except BaseException:
+                if is_probe:
+                    with self._search_429_lock:
+                        self._search_probe_in_flight = False
+                raise
+            with self._search_429_lock:
+                self._search_429_until = 0.0
+                self._search_probe_in_flight = False
+            return result, False
+
+        return fallback_loader(), True
+
+    def _itunes_fallback_search(self, query: str, storefront: str, lang: str, limit: int) -> dict[str, list[dict[str, Any]]]:
+        from backend.imports.itunes import ItunesSearchError, get_global_itunes_client
+        from backend.imports.matcher import search_via_itunes_fallback
+
+        itunes = self.itunes_client or get_global_itunes_client()
+        try:
+            return search_via_itunes_fallback(
+                self,
+                itunes,
+                query=query,
+                storefront=storefront,
+                lang=lang,
+                limit=limit,
+                max_wait=SEARCH_FALLBACK_MAX_WAIT_SECS,
+            )
+        except (ItunesSearchError, AmpHttpError, OSError, urllib.error.URLError, http.client.HTTPException) as exc:
+            logger.warning("iTunes fallback search unavailable (%s); surfacing HTTP 429", exc)
+            raise AmpHttpError(429) from exc
 
     def search_catalog(
         self, query: str, storefront: str, lang: str, *, artist_limit: int = 10, album_limit: int = 10, song_limit: int = 10
@@ -417,7 +568,7 @@ class AmpCatalogClient:
         if not types:
             return found
 
-        def _load() -> dict[str, Any]:
+        def _primary() -> dict[str, Any]:
             params = {"term": query, "types": ",".join(types), "limit": "25", "extend": "artistUrl", "l": lang}
             results = self._get_json(f"/v1/catalog/{cc}/search", params).get("results")
             out: dict[str, Any] = {}
@@ -427,19 +578,49 @@ class AmpCatalogClient:
                 out[kind] = [x for x in (normalize[kind](d) for d in data or [] if isinstance(d, dict)) if x]
             return out
 
-        page = self._cached(("search_catalog", query, cc, lang, *types), 300.0, _load, stale_on_error=True)
+        def _fallback() -> dict[str, Any]:
+            res = self._itunes_fallback_search(query, cc.upper(), lang, max(limits.values()) or 20)
+            return {kind: res.get(kind, []) for kind in types}
+
+        cache_key = ("search_catalog", query, cc, lang, *types)
+        now = time.time()
+        with self._cache_lock:
+            hit = self._cache.get(cache_key)
+            if hit and now - hit[0] < 300.0:
+                return found | {kind: items[: limits[kind]] for kind, items in hit[1].items()}
+        try:
+            page, used_fallback = self._search_with_429_fallback(_primary, _fallback)
+        except Exception as exc:
+            if hit:
+                logger.warning("Apple catalog request %s failed (%s); serving the expired copy", cache_key, exc)
+                return found | {kind: items[: limits[kind]] for kind, items in hit[1].items()}
+            raise
+        if not used_fallback or any(page.values()):
+            self._cache_put(cache_key, page, now)
         return found | {kind: items[: limits[kind]] for kind, items in page.items()}
 
     def search_songs(self, query: str, storefront: str, lang: str, limit: int = 20) -> list[dict[str, Any]]:
         cc = (storefront or "US").lower()
         lim = max(1, min(25, int(limit)))
 
-        def _load() -> list[dict[str, Any]]:
+        def _primary() -> list[dict[str, Any]]:
             parsed = self._get_json(f"/v1/catalog/{cc}/search", {"term": query, "types": "songs", "limit": str(lim), "l": lang})
             raw = (((parsed.get("results") or {}).get("songs") or {}).get("data")) or []
             return [x for x in (normalize_amp_song(s, storefront.upper(), lang) for s in raw if isinstance(s, dict)) if x]
 
-        return self._cached(("search_songs", query, cc, lang, lim), 300.0, _load)
+        def _fallback() -> list[dict[str, Any]]:
+            return self._itunes_fallback_search(query, storefront.upper(), lang, lim).get("songs", [])[:lim]
+
+        cache_key = ("search_songs", query, cc, lang, lim)
+        now = time.time()
+        with self._cache_lock:
+            hit = self._cache.get(cache_key)
+            if hit and now - hit[0] < 300.0:
+                return hit[1]
+        items, used_fallback = self._search_with_429_fallback(_primary, _fallback)
+        if not used_fallback or items:
+            self._cache_put(cache_key, items, now)
+        return items
 
     def search_playlists(self, query: str, storefront: str, lang: str, limit: int = 16) -> list[dict[str, Any]]:
         """Search catalog playlists, Apple Music editorial ones first."""
