@@ -110,6 +110,12 @@ def save_deploy_state(state_file: Path, targets: dict[str, dict[str, Any]]) -> N
     tmp_path.replace(state_file)
 
 
+def _should_pull_on_restore(image_ref: str) -> bool:
+    """含仓库域名或路径的远端镜像恢复时拉取同步，纯本地标签不强拉外部仓库。"""
+    first_seg = image_ref.split("/", 1)[0] if "/" in image_ref else ""
+    return bool("/" in image_ref and ("." in first_seg or ":" in first_seg or first_seg == "localhost"))
+
+
 def record_original_image_if_needed(
     state_file: Path,
     target_key: str,
@@ -125,6 +131,14 @@ def record_original_image_if_needed(
 
     is_already_test = current_image == test_image or (saved_test and current_image == saved_test)
     if is_already_test:
+        if not saved_original and current_image == test_image and _should_pull_on_restore(current_image):
+            targets[target_key] = {
+                "original_image": current_image,
+                "test_image": test_image,
+                "saved_at": int(time.time()),
+            }
+            save_deploy_state(state_file, targets)
+            return current_image
         if saved_original and saved_test != test_image:
             targets[target_key] = {
                 **existing,
@@ -698,12 +712,6 @@ def build_image_tar(repo_root: Path, platform: str, image_tag: str, version_labe
     return tar_path
 
 
-def _should_pull_on_restore(image_ref: str) -> bool:
-    """含仓库域名或路径的远端镜像恢复时拉取同步，纯本地标签不强拉外部仓库。"""
-    first_seg = image_ref.split("/", 1)[0] if "/" in image_ref else ""
-    return bool("/" in image_ref and ("." in first_seg or ":" in first_seg or first_seg == "localhost"))
-
-
 def _is_floating_image_ref(image_ref: str) -> bool:
     """判断镜像引用是否为 latest 等浮动标签（带 @digest 摘要或明确锁定版本号的返回 False）。"""
     ref = image_ref.strip()
@@ -731,7 +739,11 @@ def main(
     parser = argparse.ArgumentParser(description="打包本地测试镜像并直传替换 Portainer Stack（零外部仓库推送）")
     parser.add_argument("--env-file", type=Path, help=".env 文件路径（默认项目根目录 .env）")
     parser.add_argument("--state-file", type=Path, help=f"记录替换前原镜像的本地状态文件（默认项目根目录 {DEFAULT_STATE_FILENAME}）")
-    parser.add_argument("--image", default=DEFAULT_TEST_IMAGE, help=f"本地测试镜像标签（默认 {DEFAULT_TEST_IMAGE}）")
+    parser.add_argument(
+        "--image",
+        default="",
+        help=f"本地测试镜像标签（优先命令行参数，其次读取 .env 中 TEST_IMAGE，默认 {DEFAULT_TEST_IMAGE}）",
+    )
     parser.add_argument("--service", default="", help="Compose 中要替换镜像的服务名（默认读取 SERVICE_NAME 或 auretone）")
     parser.add_argument("--builder", default="", help="可选：指定 docker buildx builder 名称")
     parser.add_argument("--health-url", default="", help="可选：额外校验的服务健康检查 URL（如 http://192.168.1.10:8780/api/health）")
@@ -754,6 +766,7 @@ def main(
         env_name = cfg.get("PORTAINER_ENV_NAME", "").strip() or "local"
         stack_name = cfg.get("STACK_NAME", "").strip() or "auretone"
         service_name = args.service.strip() or cfg.get("SERVICE_NAME", "").strip() or "auretone"
+        configured_test_image = args.image.strip() or cfg.get("TEST_IMAGE", "").strip() or DEFAULT_TEST_IMAGE
         health_url = args.health_url.strip() or cfg.get("APP_HEALTH_URL", "").strip()
         target_key = _state_target_key(base_url, env_name, stack_name, service_name)
 
@@ -766,7 +779,7 @@ def main(
 
         recorded_entry = get_recorded_deploy_entry(state_file, target_key)
         recorded_orig = recorded_entry["original_image"] or None
-        expected_test_image = recorded_entry["test_image"] or args.image
+        expected_test_image = recorded_entry["test_image"] or configured_test_image
         explicit_restore_img = args.official_image.strip()
         need_fallback_confirm = False
 
@@ -779,7 +792,7 @@ def main(
                 target_image = OFFICIAL_IMAGE
                 need_fallback_confirm = True
         else:
-            target_image = args.image
+            target_image = configured_test_image
 
         new_compose, current_image = replace_compose_image(compose_raw, target_image, service_name=service_name)
 
