@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 IMPORT_PRIORITY_CHART_SINGLE = 10
 IMPORT_PRIORITY_CHART_BATCH = 30
 IMPORT_PRIORITY_PLAYLIST = 100
-ETA_SECS_PER_SONG = 3.2
+ETA_SECS_PER_SONG = 6.4  # a song missing from the first store needs a second rate-limited search
 VALID_ITEM_STATES = frozenset(
     {"pending", "in_library", "matched", "review", "not_found", "queued", "downloaded", "failed", "skipped"}
 )
