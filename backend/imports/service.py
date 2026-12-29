@@ -1328,7 +1328,7 @@ class PlaylistImportService:
             return True
 
         # External match via iTunes + Apple ID/ISRC/CN artist lookup
-        sfs = self.pool.subscription_storefronts()
+        sfs = self.pool.import_storefronts()
         lang = str(self.queue.current_settings().get("metadata_lang") or "zh-Hans-CN")
         imp_prio = int(work["priority"] or IMPORT_PRIORITY_PLAYLIST)
         if imp_prio <= IMPORT_PRIORITY_CHART_SINGLE:

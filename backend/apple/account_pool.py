@@ -330,6 +330,20 @@ class AccountPool:
                 out.append(sf)
         return out
 
+    def import_storefronts(self) -> list[str]:
+        """Ready storefronts with the largest total daily limit first, then in account order.
+
+        A playlist can hold hundreds of songs; starting with the roomiest storefront keeps small quotas for songs
+        that exist nowhere else. Uses the configured limits, not today's usage, so the order is stable.
+        """
+        order = self.subscription_storefronts()
+        limits: dict[str, int] = {}
+        for a in self.list_accounts():
+            if a["enabled"] and a["state_ready"] and a["storefront"]:
+                sf = normalize_storefront(a["storefront"])
+                limits[sf] = limits.get(sf, 0) + int(a["daily_limit"] or 0)
+        return sorted(order, key=lambda sf: -limits.get(sf, 0))
+
     def primary_storefront(self) -> str:
         """Stable primary storefront matching subscription_storefronts()[0], or '' if no ready account exists."""
         sfs = self._ready_storefronts()

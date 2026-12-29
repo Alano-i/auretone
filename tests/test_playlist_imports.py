@@ -967,3 +967,42 @@ def test_decisions_cached_under_older_rules_are_not_reused(tmp_path: Path) -> No
     assert d_ghost.state == "review"
     assert d_ghost.match is None
     assert d_ghost.reason == "歌手写法不同，请确认"
+
+
+def test_imports_start_with_the_storefront_that_has_the_largest_quota(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    rt = app.state.rt
+
+    def add(label: str, storefront: str, priority: int, daily_limit: int) -> str:
+        state_dir = tmp_path / "accounts" / label
+        state_dir.mkdir(parents=True)
+        (state_dir / "session.json").write_text(json.dumps({"storefront": storefront}), encoding="utf-8")
+        acc = rt.pool.add_account(
+            label, storefront=storefront, priority=priority, daily_limit=daily_limit, state_dir=str(state_dir)
+        )
+        return str(acc["id"])
+
+    assert rt.pool.import_storefronts() == ["US"]  # nobody is signed in yet
+    us = add("us", "US", 50, 500)
+    add("tw", "TW", 60, 500)
+    add("cn", "CN", 100, 4000)
+
+    assert rt.pool.subscription_storefronts() == ["US", "TW", "CN"]  # everything else keeps the account order
+    assert rt.pool.import_storefronts() == ["CN", "US", "TW"]  # equal limits keep it too
+
+    # Today's usage does not change the order, or the same playlist would match differently during the day.
+    for _ in range(3):
+        rt.pool.record_success(us)
+    assert rt.pool.import_storefronts() == ["CN", "US", "TW"]
+
+    asked: list[list[str]] = []
+
+    def fake_match(_song: dict[str, Any], *, storefronts: list[str], **_kw: Any) -> MatchDecision:
+        asked.append(list(storefronts))
+        return MatchDecision(state="not_found")
+
+    rt.imports.matcher.match_song = fake_match  # type: ignore[method-assign]
+    with _login(app) as admin:
+        assert admin.post("/api/playlist-imports", json={"text": "山河图 - 凤凰传奇"}).status_code == 200
+        assert rt.imports.process_next_pending() is True
+    assert asked == [["CN", "US", "TW"]]
