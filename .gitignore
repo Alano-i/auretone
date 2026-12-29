@@ -7,6 +7,7 @@ __pycache__/
 data/
 music/
 .env
+.portainer-deploy-state.json
 docker-compose.yml
 DEPLOYED-*.md
 *.sqlite

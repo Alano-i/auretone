@@ -8,6 +8,7 @@ __pycache__
 .DS_Store
 .env
 .env.*
+.portainer-deploy-state.json
 data
 music
 tests

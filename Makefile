@@ -1,9 +1,9 @@
 # Auretone 本地开发预览与 Portainer 测试镜像直传 Makefile
 # 用法：
 #   make dev          启动本地热重载 + 前端零缓存开发预览（默认 http://127.0.0.1:8780/）
-#   make p            本地打包测试镜像并直传替换 .env 中配置的 Portainer Stack（不推任何公共仓库）
+#   make p            本地打包测试镜像并直传替换 .env 中配置的 Portainer Stack（会确认后执行；自动化可加 YES=1）
 #   make p-check      仅测试 .env 与 Portainer Stack 连通性及远端架构探测（dry-run）
-#   make p-official   将 Portainer Stack 切回官方正式版镜像 ghcr.io/anlostyle/auretone:latest
+#   make p-official   将 Portainer Stack 恢复为替换前记录的原镜像版本（无记录时提示确认切回官方 latest）
 #   make test         运行本地 pytest 自动化测试套件
 
 VENV ?= .venv
@@ -17,15 +17,17 @@ DATA_DIR ?= ./data
 MUSIC_DIR ?= ./music
 TEST_IMAGE ?= auretone:dev-test
 BUILDER ?=
+YES ?=
+YES_FLAG := $(if $(filter 1 true yes y YES,$(strip $(YES))),--yes,)
 
 .PHONY: help venv dev p p-check p-official test
 
 help:
 	@echo "可用目标："
 	@echo "  make dev          启动本地开发预览（前端 CSS/JS/HTML 禁用缓存即改即刷，后端热重载）"
-	@echo "  make p            构建本地测试镜像直传替换 Portainer 中的版本（读取 .env，不推 Docker Hub / GHCR）"
+	@echo "  make p            构建本地测试镜像直传替换 Portainer 运行中的实例（需输入 yes 确认，或加 YES=1）"
 	@echo "  make p-check      预检 .env 与 Portainer 目标 Stack 连通性（不构建不部署）"
-	@echo "  make p-official   将 Portainer Stack 一键恢复为官方正式版镜像 ghcr.io/anlostyle/auretone:latest"
+	@echo "  make p-official   将 Portainer Stack 恢复为替换前记录的原镜像（无记录时提示确认切回官方 latest）"
 	@echo "  make test         运行 pytest 测试套件"
 
 venv:
@@ -49,15 +51,15 @@ dev: venv
 
 # 打包本地测试镜像并直传替换 Portainer Stack 中的版本（不推送任何外部镜像仓库）
 p:
-	@python3 scripts/deploy_portainer.py --image "$(TEST_IMAGE)" $(if $(strip $(BUILDER)),--builder "$(strip $(BUILDER))",)
+	@python3 scripts/deploy_portainer.py --image "$(TEST_IMAGE)" $(YES_FLAG) $(if $(strip $(BUILDER)),--builder "$(strip $(BUILDER))",)
 
 # 仅预检 .env 与 Portainer Stack 状态（不打包、不重启远端容器）
 p-check:
 	@python3 scripts/deploy_portainer.py --image "$(TEST_IMAGE)" --dry-run
 
-# 将 Portainer Stack 恢复为官方 GHCR 正式版镜像
+# 将 Portainer Stack 恢复为替换前记录的原镜像版本（无记录时经确认后切回官方 GHCR latest）
 p-official:
-	@python3 scripts/deploy_portainer.py --restore-official
+	@python3 scripts/deploy_portainer.py --restore-official $(YES_FLAG)
 
 test: venv
 	@"$(VENV)/bin/pytest" -q
