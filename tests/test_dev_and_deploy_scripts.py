@@ -479,3 +479,190 @@ def test_deploy_failure_keeps_previous_image_and_missing_state_restore_prompts(
         rc_no_state_yes = dp.main([*common, "--restore-official"], input_fn=lambda _p: "yes", sleep_fn=lambda _s: None)
         assert rc_no_state_yes == 0
         assert mock_ptr.current_compose_image() == "ghcr.io/anlostyle/auretone:latest"
+
+
+def test_restore_floating_tag_prompts_and_pinned_digest_skips_prompt(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    dp = _load_script("auretone_deploy_portainer_e2e3", "scripts/deploy_portainer.py")
+
+    def fake_build_image_tar(repo_root: Path, platform: str, image_tag: str, version_label: str, builder: str) -> Path:
+        tar_p = tmp_path / "img_float.tar"
+        tar_p.write_bytes(b"tar-stream-data")
+        return tar_p
+
+    monkeypatch.setattr(dp, "build_image_tar", fake_build_image_tar)
+
+    # Quick unit check on floating vs pinned ref classification
+    assert dp._is_floating_image_ref("ghcr.io/anlostyle/auretone:latest") is True
+    assert dp._is_floating_image_ref("ghcr.io/anlostyle/auretone") is True
+    assert dp._is_floating_image_ref("ghcr.io/anlostyle/auretone:main") is True
+    assert dp._is_floating_image_ref("192.168.1.10:5000/auretone") is True
+    assert dp._is_floating_image_ref("ghcr.io/anlostyle/auretone:v0.7.5") is False
+    assert dp._is_floating_image_ref("ghcr.io/anlostyle/auretone:0.7.8-rc.1") is False
+    assert dp._is_floating_image_ref("ghcr.io/anlostyle/auretone@sha256:0123456789abcdef0123456789abcdef") is False
+    assert dp._is_floating_image_ref("ghcr.io/anlostyle/auretone:latest@sha256:0123456789abcdef0123456789abcdef") is False
+
+    # Case A: Original image is floating `:latest` -> restore must warn about re-pulling and ask confirmation
+    with _MockPortainerServer(initial_image="ghcr.io/anlostyle/auretone:latest") as mock_ptr:
+        env_file = tmp_path / ".env"
+        state_file = tmp_path / ".portainer-deploy-state.json"
+        env_file.write_text(
+            f'PORTAINER_URL = "{mock_ptr.base_url}"\n'
+            'PORTAINER_TOKEN = "ptr_test_token"\n'
+            'PORTAINER_ENV_NAME = "local"\n'
+            'STACK_NAME = "auretone"\n',
+            encoding="utf-8",
+        )
+        common = ["--env-file", str(env_file), "--state-file", str(state_file), "--poll-interval", "0.01"]
+
+        assert dp.main([*common, "--yes"], sleep_fn=lambda _s: None) == 0
+        assert mock_ptr.current_compose_image() == "auretone:dev-test"
+        updates_before = len(mock_ptr.stack_updates)
+        capsys.readouterr()
+
+        # Cancel on floating tag -> NO update request sent, state file preserved
+        prompts: list[str] = []
+        rc_cancel = dp.main(
+            [*common, "--restore-official"],
+            input_fn=lambda p: (prompts.append(p) or "no"),
+            sleep_fn=lambda _s: None,
+        )
+        assert rc_cancel == 1
+        assert len(prompts) == 1
+        assert len(mock_ptr.stack_updates) == updates_before
+        assert mock_ptr.current_compose_image() == "auretone:dev-test"
+        assert state_file.exists()
+        out_cancel = capsys.readouterr().out
+        assert "重新拉取" in out_cancel
+        assert "可能比替换前更新" in out_cancel
+
+        # Confirm with yes -> restores to :latest with PullImage=True
+        prompts.clear()
+        rc_yes = dp.main(
+            [*common, "--restore-official"],
+            input_fn=lambda p: (prompts.append(p) or "yes"),
+            sleep_fn=lambda _s: None,
+        )
+        assert rc_yes == 0
+        assert len(prompts) == 1
+        assert len(mock_ptr.stack_updates) == updates_before + 1
+        assert mock_ptr.current_compose_image() == "ghcr.io/anlostyle/auretone:latest"
+        assert mock_ptr.stack_updates[-1]["PullImage"] is True
+        assert not state_file.exists()
+
+        # Redeploy then restore with --yes -> skips prompt cleanly
+        assert dp.main([*common, "--yes"], sleep_fn=lambda _s: None) == 0
+
+        def _forbid_prompt(_p: str) -> str:
+            raise AssertionError("--yes must skip confirmation prompt")
+
+        rc_auto = dp.main([*common, "--restore-official", "--yes"], input_fn=_forbid_prompt, sleep_fn=lambda _s: None)
+        assert rc_auto == 0
+        assert mock_ptr.current_compose_image() == "ghcr.io/anlostyle/auretone:latest"
+
+    # Case B: Original image is pinned by version or digest -> restore does NOT prompt
+    for pinned_image in (
+        "ghcr.io/anlostyle/auretone:v0.7.8",
+        "ghcr.io/anlostyle/auretone@sha256:0123456789abcdef0123456789abcdef",
+    ):
+        with _MockPortainerServer(initial_image=pinned_image) as mock_ptr:
+            env_file = tmp_path / ".env.pinned"
+            state_file = tmp_path / ".portainer-deploy-state.pinned.json"
+            env_file.write_text(
+                f'PORTAINER_URL = "{mock_ptr.base_url}"\n'
+                'PORTAINER_TOKEN = "ptr_test_token"\n'
+                'PORTAINER_ENV_NAME = "local"\n'
+                'STACK_NAME = "auretone"\n',
+                encoding="utf-8",
+            )
+            common = ["--env-file", str(env_file), "--state-file", str(state_file), "--poll-interval", "0.01"]
+            assert dp.main([*common, "--yes"], sleep_fn=lambda _s: None) == 0
+            assert mock_ptr.current_compose_image() == "auretone:dev-test"
+
+            def _must_not_prompt(_p: str) -> str:
+                raise AssertionError(f"Pinned image {pinned_image} should not prompt on restore")
+
+            rc = dp.main([*common, "--restore-official"], input_fn=_must_not_prompt, sleep_fn=lambda _s: None)
+            assert rc == 0
+            assert mock_ptr.current_compose_image() == pinned_image
+
+
+def test_restore_prompts_when_compose_image_was_manually_changed(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    dp = _load_script("auretone_deploy_portainer_e2e4", "scripts/deploy_portainer.py")
+
+    def fake_build_image_tar(repo_root: Path, platform: str, image_tag: str, version_label: str, builder: str) -> Path:
+        tar_p = tmp_path / "img_manual.tar"
+        tar_p.write_bytes(b"tar-stream-data")
+        return tar_p
+
+    monkeypatch.setattr(dp, "build_image_tar", fake_build_image_tar)
+
+    with _MockPortainerServer(initial_image="ghcr.io/anlostyle/auretone:v0.7.5") as mock_ptr:
+        env_file = tmp_path / ".env"
+        state_file = tmp_path / ".portainer-deploy-state.json"
+        env_file.write_text(
+            f'PORTAINER_URL = "{mock_ptr.base_url}"\n'
+            'PORTAINER_TOKEN = "ptr_test_token"\n'
+            'PORTAINER_ENV_NAME = "local"\n'
+            'STACK_NAME = "auretone"\n',
+            encoding="utf-8",
+        )
+        common = ["--env-file", str(env_file), "--state-file", str(state_file), "--poll-interval", "0.01"]
+
+        # Deploy test image (records v0.7.5 as original and auretone:dev-test as test_image)
+        assert dp.main([*common, "--yes"], sleep_fn=lambda _s: None) == 0
+        assert mock_ptr.current_compose_image() == "auretone:dev-test"
+
+        # Simulate someone manually changing the image in Portainer to v0.7.7
+        manual_img = "ghcr.io/anlostyle/auretone:v0.7.7"
+        mock_ptr.compose, _ = dp.replace_compose_image(mock_ptr.compose, manual_img, service_name="auretone")
+        mock_ptr.active_image = manual_img
+        mock_ptr.active_image_id = "sha256:manual_v077"
+        mock_ptr.images[manual_img] = "sha256:manual_v077"
+        updates_before = len(mock_ptr.stack_updates)
+        capsys.readouterr()
+
+        # 1) Restore without --yes: shows current & target images, asks confirmation; cancel sends NO update
+        prompts: list[str] = []
+        rc_cancel = dp.main(
+            [*common, "--restore-official"],
+            input_fn=lambda p: (prompts.append(p) or "n"),
+            sleep_fn=lambda _s: None,
+        )
+        assert rc_cancel == 1
+        assert len(prompts) == 1
+        assert len(mock_ptr.stack_updates) == updates_before
+        assert mock_ptr.current_compose_image() == manual_img
+        assert state_file.exists()
+        out_cancel = capsys.readouterr().out
+        assert manual_img in out_cancel
+        assert "ghcr.io/anlostyle/auretone:v0.7.5" in out_cancel
+
+        # 2) Confirm with yes: switches back to recorded v0.7.5
+        prompts.clear()
+        rc_yes = dp.main(
+            [*common, "--restore-official"],
+            input_fn=lambda p: (prompts.append(p) or "yes"),
+            sleep_fn=lambda _s: None,
+        )
+        assert rc_yes == 0
+        assert len(prompts) == 1
+        assert len(mock_ptr.stack_updates) == updates_before + 1
+        assert mock_ptr.current_compose_image() == "ghcr.io/anlostyle/auretone:v0.7.5"
+        assert not state_file.exists()
+
+        # 3) Manual change again + --yes: skips confirmation and switches cleanly
+        assert dp.main([*common, "--yes"], sleep_fn=lambda _s: None) == 0
+        mock_ptr.compose, _ = dp.replace_compose_image(mock_ptr.compose, manual_img, service_name="auretone")
+        mock_ptr.active_image = manual_img
+        mock_ptr.active_image_id = "sha256:manual_v077"
+
+        def _forbid_prompt(_p: str) -> str:
+            raise AssertionError("--yes must skip confirmation prompt")
+
+        rc_auto = dp.main([*common, "--restore-official", "--yes"], input_fn=_forbid_prompt, sleep_fn=lambda _s: None)
+        assert rc_auto == 0
+        assert mock_ptr.current_compose_image() == "ghcr.io/anlostyle/auretone:v0.7.5"

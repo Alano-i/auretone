@@ -32,6 +32,15 @@ OFFICIAL_IMAGE = "ghcr.io/anlostyle/auretone:latest"
 DEFAULT_STATE_FILENAME = ".portainer-deploy-state.json"
 IMAGE_LINE_RE = re.compile(r"""^(\s*image\s*:\s*)(['"]?)([^\s#'"]+)(['"]?)(\s*(?:#.*)?)$""", re.MULTILINE)
 SERVICE_HEADER_RE = re.compile(r"^([ \t]*)([A-Za-z0-9_.-]+)\s*:\s*(?:#.*)?$")
+PINNED_VERSION_TAG_RE = re.compile(
+    r"^(?:"
+    r"v?\d+\.\d+(?:\.\d+)*(?:[-+._][A-Za-z0-9._-]+)?"
+    r"|\d{8}(?:[-_.][A-Za-z0-9._-]+)?"
+    r"|(?:sha[-_]?|git[-_]?)[0-9a-f]{7,40}"
+    r"|(?=[0-9a-f]*\d)[0-9a-f]{7,40}"
+    r")$",
+    re.IGNORECASE,
+)
 
 
 class PortainerError(RuntimeError):
@@ -135,9 +144,16 @@ def record_original_image_if_needed(
     return current_image
 
 
-def get_recorded_original_image(state_file: Path, target_key: str) -> str | None:
+def get_recorded_deploy_entry(state_file: Path, target_key: str) -> dict[str, str]:
     entry = load_deploy_state(state_file).get(target_key) or {}
-    orig = str(entry.get("original_image") or "").strip()
+    return {
+        "original_image": str(entry.get("original_image") or "").strip(),
+        "test_image": str(entry.get("test_image") or "").strip(),
+    }
+
+
+def get_recorded_original_image(state_file: Path, target_key: str) -> str | None:
+    orig = get_recorded_deploy_entry(state_file, target_key)["original_image"]
     return orig or None
 
 
@@ -688,6 +704,24 @@ def _should_pull_on_restore(image_ref: str) -> bool:
     return bool("/" in image_ref and ("." in first_seg or ":" in first_seg or first_seg == "localhost"))
 
 
+def _is_floating_image_ref(image_ref: str) -> bool:
+    """判断镜像引用是否为 latest 等浮动标签（带 @digest 摘要或明确锁定版本号的返回 False）。"""
+    ref = image_ref.strip()
+    if not ref:
+        return True
+    if "@" in ref:
+        _, digest = ref.split("@", 1)
+        if ":" in digest and len(digest.split(":", 1)[1].strip()) >= 12:
+            return False
+    last_seg = ref.rsplit("/", 1)[-1]
+    if ":" not in last_seg:
+        return True
+    tag = last_seg.split(":", 1)[1].strip()
+    if not tag:
+        return True
+    return not bool(PINNED_VERSION_TAG_RE.fullmatch(tag))
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -730,7 +764,9 @@ def main(
         stack_id = int(stack["Id"])
         compose_raw = client.get_stack_compose(stack_id, endpoint_id)
 
-        recorded_orig = get_recorded_original_image(state_file, target_key)
+        recorded_entry = get_recorded_deploy_entry(state_file, target_key)
+        recorded_orig = recorded_entry["original_image"] or None
+        expected_test_image = recorded_entry["test_image"] or args.image
         explicit_restore_img = args.official_image.strip()
         need_fallback_confirm = False
 
@@ -757,16 +793,36 @@ def main(
             return 0
 
         if args.restore_official:
-            if need_fallback_confirm and not args.yes:
-                print(
-                    f"提示：未在 {state_file.name} 中找到该 Stack 替换前的原镜像记录。\n"
-                    f"若继续恢复，将切换到默认官方镜像 {OFFICIAL_IMAGE} 并拉取更新（若原实例锁定了特定版本标签，这会顺带升级）。"
+            pull_on_restore = _should_pull_on_restore(target_image)
+            is_floating_restore = pull_on_restore and _is_floating_image_ref(target_image)
+            is_manual_image_change = current_image != expected_test_image
+
+            confirm_reasons: list[str] = []
+            if need_fallback_confirm:
+                confirm_reasons.append(
+                    f"未在 {state_file.name} 中找到该 Stack 替换前的原镜像记录，将切换到默认官方镜像 {OFFICIAL_IMAGE}。"
                 )
-                if not prompt_yes(f"确认切换并拉取 {OFFICIAL_IMAGE}？请输入 yes 继续：", input_fn=input_fn):
+            if is_manual_image_change:
+                confirm_reasons.append(
+                    f"当前 Stack 镜像（{current_image}）已不是此前部署的测试镜像（{expected_test_image}），"
+                    f"可能已在 Portainer 中手动换过镜像；继续执行将切换为 {target_image}。"
+                )
+            if is_floating_restore:
+                confirm_reasons.append(
+                    f"目标镜像 {target_image} 是浮动标签（如 latest），恢复时会重新拉取，实际版本可能比替换前更新。"
+                )
+
+            if confirm_reasons and not args.yes:
+                print("\n提示：执行恢复前请确认以下情况：")
+                print(f"  - 当前镜像：{current_image}")
+                print(f"  - 目标镜像：{target_image}")
+                for reason in confirm_reasons:
+                    print(f"  - {reason}")
+                print("  - 注意：切回镜像不会还原数据库，数据回滚需依赖事先备份。")
+                if not prompt_yes(f"确认将镜像从 {current_image} 切换为 {target_image}？请输入 yes 继续：", input_fn=input_fn):
                     print("已取消恢复操作。")
                     return 1
 
-            pull_on_restore = _should_pull_on_restore(target_image)
             print(f"==> [1/2] 正在将 Stack「{stack_name}」恢复为镜像 {target_image}（pull={pull_on_restore}）…")
             client.update_stack(stack_id, endpoint_id, new_compose, stack.get("Env") or [], pull_image=pull_on_restore)
             print(f"==> [2/2] 正在等待容器启动并通过健康检查（超时 {args.wait_timeout:.0f}s）…")
