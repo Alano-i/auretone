@@ -7,6 +7,7 @@
 3. 将替换前的原镜像引用持久化到本地状态文件（.portainer-deploy-state.json，连续执行 make p 不会覆盖首次记录的原镜像）；
 4. 自适应本机 Docker Buildx 驱动打包测试镜像 tar 包，并通过 Portainer Docker Engine API (/images/load) 流式直传导入（curl --upload-file / urllib 文件流）；
 5. 精准替换 Stack 中目标服务镜像（保留全部原注释与排版）重建容器，轮询等待容器进入 running / healthy（及可选 /api/health 校验）确认服务正常后再清理旧测试镜像。
+   只清理能确认由本工具部署的测试镜像；测试镜像与正式镜像同名时，原正式镜像会保留并记录编号。
 """
 
 from __future__ import annotations
@@ -122,46 +123,78 @@ def record_original_image_if_needed(
     *,
     current_image: str,
     test_image: str,
+    current_image_id: str = "",
 ) -> str | None:
-    """记录替换前的原始镜像引用；若当前已在运行测试镜像（连续多次 make p），保留首次记录的原镜像不覆盖。"""
+    """记录替换前的原始镜像引用与编号；若当前已在运行测试镜像（连续多次 make p），保留首次记录的原镜像不覆盖。"""
     targets = load_deploy_state(state_file)
     existing = targets.get(target_key) or {}
     saved_original = str(existing.get("original_image") or "").strip()
     saved_test = str(existing.get("test_image") or "").strip()
+    known_test_ids = _known_test_image_ids(existing)
+    fresh_entry: dict[str, Any] = {
+        "original_image": current_image,
+        "original_image_id": "" if current_image_id in known_test_ids else current_image_id,
+        "test_image": test_image,
+        "test_image_ids": known_test_ids,
+        "saved_at": int(time.time()),
+    }
 
     is_already_test = current_image == test_image or (saved_test and current_image == saved_test)
     if is_already_test:
         if not saved_original and current_image == test_image and _should_pull_on_restore(current_image):
-            targets[target_key] = {
-                "original_image": current_image,
-                "test_image": test_image,
-                "saved_at": int(time.time()),
-            }
+            targets[target_key] = fresh_entry
             save_deploy_state(state_file, targets)
             return current_image
+        updates: dict[str, Any] = {}
         if saved_original and saved_test != test_image:
-            targets[target_key] = {
-                **existing,
-                "original_image": saved_original,
-                "test_image": test_image,
-                "updated_at": int(time.time()),
-            }
+            updates["test_image"] = test_image
+        # 同名标签下，正在运行的若不是本工具部署过的镜像，说明已在 Portainer 重新拉取过正式镜像，更新原镜像编号
+        if (
+            saved_original == current_image
+            and current_image_id
+            and current_image_id not in known_test_ids
+            and current_image_id != existing.get("original_image_id")
+        ):
+            updates["original_image_id"] = current_image_id
+        if updates:
+            targets[target_key] = {**existing, **updates, "updated_at": int(time.time())}
             save_deploy_state(state_file, targets)
         return saved_original or None
 
-    targets[target_key] = {
-        "original_image": current_image,
-        "test_image": test_image,
-        "saved_at": int(time.time()),
-    }
+    targets[target_key] = fresh_entry
     save_deploy_state(state_file, targets)
     return current_image
+
+
+def _known_test_image_ids(entry: dict[str, Any]) -> list[str]:
+    raw = entry.get("test_image_ids")
+    return [str(item) for item in raw if item] if isinstance(raw, list) else []
+
+
+def record_test_image_id(state_file: Path, target_key: str, image_id: str) -> None:
+    """记下本工具导入的测试镜像编号，之后清理时据此区分测试镜像与正式镜像。"""
+    targets = load_deploy_state(state_file)
+    entry = targets.get(target_key) or {}
+    known = _known_test_image_ids(entry)
+    if not image_id or image_id in known:
+        return
+    targets[target_key] = {**entry, "test_image_ids": [*known, image_id]}
+    save_deploy_state(state_file, targets)
+
+
+def is_removable_test_image(state_file: Path, target_key: str, image_id: str, *, target_image: str) -> bool:
+    """只有能确认是测试镜像时才允许删除；无法确认的（可能是正式镜像）一律保留。"""
+    entry = load_deploy_state(state_file).get(target_key) or {}
+    if not image_id or image_id == entry.get("original_image_id"):
+        return False
+    return image_id in _known_test_image_ids(entry) or target_image == DEFAULT_TEST_IMAGE
 
 
 def get_recorded_deploy_entry(state_file: Path, target_key: str) -> dict[str, str]:
     entry = load_deploy_state(state_file).get(target_key) or {}
     return {
         "original_image": str(entry.get("original_image") or "").strip(),
+        "original_image_id": str(entry.get("original_image_id") or "").strip(),
         "test_image": str(entry.get("test_image") or "").strip(),
     }
 
@@ -380,6 +413,14 @@ class PortainerClient:
             return str(res.get("Id") or "") if isinstance(res, dict) else ""
         except PortainerError:
             return ""
+
+    def running_image_id(self, endpoint_id: int, stack_name: str, service_name: str, image_ref: str) -> str:
+        """目标服务当前容器实际使用的镜像编号；找不到容器时回退为该镜像标签指向的编号。"""
+        try:
+            summary = self.find_service_container(endpoint_id, stack_name, service_name) or {}
+        except PortainerError:
+            summary = {}
+        return str(summary.get("ImageID") or "") or self.inspect_image_id(endpoint_id, image_ref)
 
     def upload_image_tar(self, endpoint_id: int, tar_path: Path) -> str:
         res = self.request(
@@ -779,6 +820,7 @@ def main(
 
         recorded_entry = get_recorded_deploy_entry(state_file, target_key)
         recorded_orig = recorded_entry["original_image"] or None
+        recorded_orig_id = recorded_entry["original_image_id"]
         expected_test_image = recorded_entry["test_image"] or configured_test_image
         explicit_restore_img = args.official_image.strip()
         need_fallback_confirm = False
@@ -801,7 +843,7 @@ def main(
 
         if args.dry_run:
             if recorded_orig:
-                print(f"本地已记录替换前原镜像：{recorded_orig}")
+                print(f"本地已记录替换前原镜像：{recorded_orig}" + (f"（编号 {recorded_orig_id}）" if recorded_orig_id else ""))
             print("检查通过（--dry-run），未执行构建与替换。")
             return 0
 
@@ -809,6 +851,8 @@ def main(
             pull_on_restore = _should_pull_on_restore(target_image)
             is_floating_restore = pull_on_restore and _is_floating_image_ref(target_image)
             is_manual_image_change = current_image != expected_test_image
+            if recorded_orig_id:
+                print(f"替换前的镜像编号：{recorded_orig_id}（恢复后本地记录会清除，如需回到这个确切版本请先记下）")
 
             confirm_reasons: list[str] = []
             if need_fallback_confirm:
@@ -867,6 +911,7 @@ def main(
             target_key,
             current_image=current_image,
             test_image=target_image,
+            current_image_id=client.running_image_id(endpoint_id, stack_name, service_name, current_image),
         )
         restore_hint_img = saved_orig or OFFICIAL_IMAGE
 
@@ -882,6 +927,7 @@ def main(
             tar_path.unlink(missing_ok=True)
 
         new_img_id = client.inspect_image_id(endpoint_id, target_image)
+        record_test_image_id(state_file, target_key, new_img_id)
         print(f"==> [3/4] 正在更新 Portainer Stack「{stack_name}」切换到测试镜像 {target_image} …")
         client.update_stack(stack_id, endpoint_id, new_compose, stack.get("Env") or [], pull_image=False)
 
@@ -905,7 +951,10 @@ def main(
             ) from exc
 
         if old_img_id and new_img_id and old_img_id != new_img_id:
-            client.remove_old_image(endpoint_id, old_img_id)
+            if is_removable_test_image(state_file, target_key, old_img_id, target_image=target_image):
+                client.remove_old_image(endpoint_id, old_img_id)
+            else:
+                print(f"    已保留服务器上原来名为 {target_image} 的镜像（编号 {old_img_id}），未删除。")
 
         print(f"==> 部署完成且服务健康就绪！（当前测试镜像：{target_image}，标识：{ver_label}）")
         print(f"    提示：测试结束后执行 `make p-official` 可恢复回原镜像 {restore_hint_img}。")

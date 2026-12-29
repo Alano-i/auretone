@@ -189,6 +189,7 @@ class _MockPortainerServer:
         self.deleted_images: list[str] = []
         self.stack_updates: list[dict[str, Any]] = []
         self.load_count = 0
+        self.load_tag = "auretone:dev-test"
         # Sequence of (state_status, health_status, restart_count) returned on successive container detail polls
         self.container_poll_plan: list[tuple[str, str, int]] = [("running", "healthy", 0)]
         self.active_image = initial_image
@@ -299,8 +300,8 @@ class _MockPortainerServer:
                 _ = self._read_body()
                 if parsed.path == "/api/endpoints/2/docker/images/load":
                     outer.load_count += 1
-                    outer.images["auretone:dev-test"] = f"sha256:test_build_{outer.load_count}"
-                    raw = b'{"stream":"Loaded image: auretone:dev-test\\n"}\n'
+                    outer.images[outer.load_tag] = f"sha256:test_build_{outer.load_count}"
+                    raw = (json.dumps({"stream": f"Loaded image: {outer.load_tag}\n"}) + "\n").encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(raw)))
@@ -738,3 +739,113 @@ def test_dotenv_test_image_reuses_official_latest_without_changing_compose(
             current_image="my-local-only:dev",
             test_image="my-local-only:dev",
         ) is None
+
+
+def _write_env(tmp_path: Path, base_url: str, *extra: str) -> tuple[Path, list[str]]:
+    env_file = tmp_path / ".env"
+    state_file = tmp_path / ".portainer-deploy-state.json"
+    env_file.write_text(
+        "\n".join([f'PORTAINER_URL = "{base_url}"', 'PORTAINER_TOKEN = "ptr_test_token"', *extra]) + "\n",
+        encoding="utf-8",
+    )
+    return state_file, [
+        "--env-file", str(env_file), "--state-file", str(state_file),
+        "--wait-timeout", "0.2", "--poll-interval", "0.01",
+    ]
+
+
+def _fake_builder(tmp_path: Path):
+    def build(_root: Path, _platform: str, _tag: str, _label: str, _builder: str) -> Path:
+        tar_p = tmp_path / "img.tar"
+        tar_p.write_bytes(b"tar-stream-data")
+        return tar_p
+
+    return build
+
+
+def test_same_tag_deploys_keep_the_original_image_and_only_remove_test_builds(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    dp = _load_script("auretone_deploy_portainer_keep_original", "scripts/deploy_portainer.py")
+    monkeypatch.setattr(dp, "build_image_tar", _fake_builder(tmp_path))
+    official = "ghcr.io/anlostyle/auretone:latest"
+
+    with _MockPortainerServer(initial_image=official) as mock_ptr:
+        mock_ptr.load_tag = official
+        state_file, common = _write_env(tmp_path, mock_ptr.base_url, f'TEST_IMAGE = "{official}"')
+        key = f"{mock_ptr.base_url}|local|auretone|auretone"
+
+        def deploy() -> int:
+            return dp.main([*common, "--yes"], sleep_fn=lambda _s: None)
+
+        def original_id() -> str:
+            return dp.get_recorded_deploy_entry(state_file, key)["original_image_id"]
+
+        # First replacement moves the shared tag; the official image behind it must survive
+        assert deploy() == 0
+        assert mock_ptr.active_image_id == "sha256:test_build_1"
+        assert mock_ptr.deleted_images == []
+        assert original_id() == "sha256:orig_v075"
+        assert "sha256:orig_v075" in capsys.readouterr().out
+
+        # Later replacements remove the previous test build only and keep the first record
+        assert deploy() == 0
+        assert mock_ptr.deleted_images == ["sha256:test_build_1"]
+        assert original_id() == "sha256:orig_v075"
+
+        # A failed rollout deletes nothing and its image is still recognised as a test build
+        mock_ptr.container_poll_plan = [("restarting", "starting", 2)]
+        assert deploy() == 1
+        assert mock_ptr.deleted_images == ["sha256:test_build_1"]
+        mock_ptr.container_poll_plan = [("running", "healthy", 0)]
+        assert deploy() == 0
+        assert mock_ptr.deleted_images == ["sha256:test_build_1", "sha256:test_build_3"]
+        assert original_id() == "sha256:orig_v075"
+
+        # The official image was pulled again in Portainer: it becomes the new original and is kept too
+        mock_ptr.images[official] = mock_ptr.active_image_id = "sha256:orig_v079"
+        assert deploy() == 0
+        assert "sha256:orig_v079" not in mock_ptr.deleted_images
+        assert original_id() == "sha256:orig_v079"
+
+        # The preflight check and the restore both show the recorded ID
+        capsys.readouterr()
+        assert dp.main([*common, "--dry-run"]) == 0
+        assert "sha256:orig_v079" in capsys.readouterr().out
+        assert dp.main([*common, "--restore-official"], input_fn=lambda _p: "yes", sleep_fn=lambda _s: None) == 0
+        assert "sha256:orig_v079" in capsys.readouterr().out
+        assert not state_file.exists()
+        assert not [i for i in mock_ptr.deleted_images if "orig" in i]
+
+
+def test_unrecognised_image_behind_the_test_tag_is_kept(tmp_path: Path, monkeypatch, capsys) -> None:
+    dp = _load_script("auretone_deploy_portainer_keep_unknown", "scripts/deploy_portainer.py")
+    monkeypatch.setattr(dp, "build_image_tar", _fake_builder(tmp_path))
+    official = "ghcr.io/anlostyle/auretone:latest"
+
+    # The stack is pinned to a version while the server also holds an official image named like TEST_IMAGE
+    with _MockPortainerServer(initial_image="ghcr.io/anlostyle/auretone:v0.7.8") as mock_ptr:
+        mock_ptr.load_tag = official
+        mock_ptr.images[official] = "sha256:official_latest"
+        _state, common = _write_env(tmp_path, mock_ptr.base_url, f'TEST_IMAGE = "{official}"')
+        assert dp.main([*common, "--yes"], sleep_fn=lambda _s: None) == 0
+        assert mock_ptr.deleted_images == []
+        assert "sha256:official_latest" in capsys.readouterr().out
+
+
+def test_state_file_from_v078_still_cleans_up_default_test_tag(tmp_path: Path, monkeypatch) -> None:
+    dp = _load_script("auretone_deploy_portainer_old_state", "scripts/deploy_portainer.py")
+    monkeypatch.setattr(dp, "build_image_tar", _fake_builder(tmp_path))
+
+    with _MockPortainerServer(initial_image="auretone:dev-test") as mock_ptr:
+        mock_ptr.images["auretone:dev-test"] = mock_ptr.active_image_id = "sha256:old_test"
+        state_file, common = _write_env(tmp_path, mock_ptr.base_url)
+        key = f"{mock_ptr.base_url}|local|auretone|auretone"
+        original = "ghcr.io/anlostyle/auretone:v0.7.8"
+        # v0.7.8 stored no image IDs
+        dp.save_deploy_state(
+            state_file, {key: {"original_image": original, "test_image": "auretone:dev-test", "saved_at": 1}}
+        )
+        assert dp.main([*common, "--yes"], sleep_fn=lambda _s: None) == 0
+        assert mock_ptr.deleted_images == ["sha256:old_test"]
+        assert dp.get_recorded_original_image(state_file, key) == original
