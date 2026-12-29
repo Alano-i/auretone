@@ -714,8 +714,17 @@ def test_transient_network_error_backoff_and_unexpected_exception_isolation(tmp_
         assert d1["import"]["warning"] != ""
         assert d1["items"][0]["state"] == "pending"
 
-        # Calling again before 5s elapses must NOT retry yet
+        # While item 0 is in 5s backoff, item 1 (unexpected error) and item 2 (healthy) are NOT blocked!
         clock.advance(2.0)
+        assert rt.imports.process_next_pending() is True
+        assert calls["s1"] == 1
+        assert admin.get(f"/api/playlist-imports/{imp_id}").json()["items"][1]["state"] == "failed"
+
+        assert rt.imports.process_next_pending() is True
+        assert calls["s2"] == 1
+        assert admin.get(f"/api/playlist-imports/{imp_id}").json()["items"][2]["state"] == "matched"
+
+        # Now ONLY item 0 remains pending and is still in its 5s backoff -> returns False without retrying early!
         assert rt.imports.process_next_pending() is False
         assert calls["s0"] == 1
 
@@ -731,20 +740,10 @@ def test_transient_network_error_backoff_and_unexpected_exception_isolation(tmp_
         assert calls["s0"] == 3
         assert admin.get(f"/api/playlist-imports/{imp_id}").json()["items"][0]["state"] == "pending"
 
-        # Attempt 4 (after 120s) -> retries exhausted -> marks item 0 failed and moves on!
+        # Attempt 4 (after 120s) -> retries exhausted -> marks item 0 failed!
         clock.advance(121.0)
         assert rt.imports.process_next_pending() is True
         assert calls["s0"] == 4
-        assert admin.get(f"/api/playlist-imports/{imp_id}").json()["items"][0]["state"] == "failed"
-
-        # Next item raises unexpected ValueError -> isolated to item 1 only, does NOT wedge queue!
-        assert rt.imports.process_next_pending() is True
-        assert calls["s1"] == 1
-        assert admin.get(f"/api/playlist-imports/{imp_id}").json()["items"][1]["state"] == "failed"
-
-        # Item 2 still proceeds and matches cleanly!
-        assert rt.imports.process_next_pending() is True
-        assert calls["s2"] == 1
         final = admin.get(f"/api/playlist-imports/{imp_id}").json()
         assert [it["state"] for it in final["items"]] == ["failed", "failed", "matched"]
         assert final["import"]["status"] == "ready"
@@ -845,3 +844,139 @@ def test_qq_playlist_pagination_uses_raw_count_not_parsed_count() -> None:
     pl = ExternalSourceClient(http_fetch=fake_qq).fetch_qq_playlist("7707261125")
     assert seen_begins == [0, 3]
     assert [s["title"] for s in pl.songs] == ["Song 1", "Song 3", "Song 4", "Song 5"]
+
+
+def test_backoff_skips_to_other_imports_and_returns_shortest_wait(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    rt = app.state.rt
+    clock = FakeClock(50_000.0)
+    rt.imports._clock = clock
+
+    from backend.imports.itunes import ItunesSearchError
+
+    song_ok = _catalog_song("6101", "正常曲B", "歌手B", isrc="ISRC_6101")
+    fail_a = {"a": True, "c": True}
+
+    def fake_match(song: dict[str, Any], **_kw: Any) -> MatchDecision:
+        if song["title"] == "退避曲A" and fail_a["a"]:
+            raise ItunesSearchError("连接超时A")
+        if song["title"] == "退避曲C" and fail_a["c"]:
+            raise ItunesSearchError("连接超时C")
+        return MatchDecision(state="matched", match=song_ok, candidates=[song_ok])
+
+    rt.imports.matcher.match_song = fake_match  # type: ignore[method-assign]
+
+    with _login(app) as admin:
+        imp_a = admin.post("/api/playlist-imports", json={"text": "退避曲A - 歌手A", "name": "导入A"}).json()["import"]["id"]
+        imp_b = admin.post("/api/playlist-imports", json={"text": "正常曲B - 歌手B", "name": "导入B"}).json()["import"]["id"]
+        imp_c = admin.post("/api/playlist-imports", json={"text": "退避曲C - 歌手C", "name": "导入C"}).json()["import"]["id"]
+
+        # Import A item 0 enters 5s backoff
+        assert rt.imports.process_next_pending() is True
+        # Next call MUST NOT block on A: it skips to Import B item 0 and matches it immediately!
+        assert rt.imports.process_next_pending() is True
+        assert admin.get(f"/api/playlist-imports/{imp_b}").json()["items"][0]["state"] == "matched"
+
+        # Advance 2s so A has 3s left, then C enters 5s backoff -> shortest wait must be ~3s (from A), not 5s (from C)
+        clock.advance(2.0)
+        assert rt.imports.process_next_pending() is True  # C enters 5s backoff
+        work, wait_secs = rt.imports._next_pending_work()
+        assert work is None
+        assert 2.5 <= wait_secs <= 3.5
+
+        # Cleanup reference
+        assert imp_a and imp_c
+
+
+def test_apple_429_cooldown_marks_all_pending_imports_paused_and_auto_recovers(tmp_path: Path) -> None:
+    from backend.apple.amp_client import AmpHttpError
+
+    app = _make_app(tmp_path)
+    rt = app.state.rt
+    clock = FakeClock(60_000.0)
+    rt.imports._clock = clock
+
+    def hit_429(_song: dict[str, Any], **_kw: Any) -> MatchDecision:
+        raise AmpHttpError(429)
+
+    rt.imports.matcher.match_song = hit_429  # type: ignore[method-assign]
+
+    with _login(app) as admin:
+        imp1 = admin.post("/api/playlist-imports", json={"text": "歌1 - 歌手1", "name": "歌单1"}).json()["import"]["id"]
+        imp2 = admin.post("/api/playlist-imports", json={"text": "歌2 - 歌手2", "name": "歌单2"}).json()["import"]["id"]
+
+        # Trigger Apple 429 on imp1
+        assert rt.imports.process_next_pending() is True
+
+        # BOTH imp1 and imp2 (every import with pending items) must report status="paused" + warning!
+        listed = {it["id"]: it for it in admin.get("/api/playlist-imports").json()["items"]}
+        assert listed[imp1]["status"] == "paused" and listed[imp1]["warning"] != ""
+        assert listed[imp2]["status"] == "paused" and listed[imp2]["warning"] != ""
+        assert admin.get(f"/api/playlist-imports/{imp2}").json()["import"]["status"] == "paused"
+
+        # Once Apple 429 cooldown expires (60s), BOTH automatically report status="matching" and clear warning!
+        clock.advance(61.0)
+        listed_after = {it["id"]: it for it in admin.get("/api/playlist-imports").json()["items"]}
+        assert listed_after[imp1]["status"] == "matching" and listed_after[imp1]["warning"] == ""
+        assert listed_after[imp2]["status"] == "matching" and listed_after[imp2]["warning"] == ""
+
+
+def test_old_v1_not_found_cache_invalidated_while_v1_matched_kept(tmp_path: Path) -> None:
+    import hashlib
+    from backend.imports.matcher import base_album, base_title, extract_version_tags, split_artist_tokens
+
+    app = _make_app(tmp_path)
+    rt = app.state.rt
+
+    def _v1_key(song: dict[str, Any], sfs: list[str], lang: str) -> str:
+        tb = base_title(song["title"])
+        arts = sorted(split_artist_tokens(song["artists"]))
+        dur = str(round(int(song["duration_ms"]) / 1000))
+        vtags = ",".join(sorted(extract_version_tags(song["title"], song["album"])))
+        alb = base_album(song["album"])
+        raw = f"v1|{','.join(sfs)}|{lang}|{tb}|{','.join(arts)}|{dur}|{vtags}|{alb}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    ghost_song = {"title": "到底要怎么样", "artists": ["Ghost (王琳凯)"], "album": "从M到W的高速公路", "duration_ms": 210000}
+    matched_song = {"title": "晴天", "artists": ["周杰伦"], "album": "叶惠美", "duration_ms": 269000}
+    cached_hit = _catalog_song("7777", "晴天", "周杰伦", isrc="TW7777", duration_ms=269000)
+
+    now = int(time.time())
+    with rt.db.write() as conn:
+        conn.execute(
+            "INSERT INTO playlist_match_cache (cache_key, outcome, match_json, candidates_json, reason, created_at, expires_at) "
+            "VALUES (?, 'not_found', '', '[]', '仅找到同名不同歌手曲目', ?, ?)",
+            (_v1_key(ghost_song, ["CN"], "zh-Hans-CN"), now, now + 86400 * 7),
+        )
+        conn.execute(
+            "INSERT INTO playlist_match_cache (cache_key, outcome, match_json, candidates_json, reason, created_at, expires_at) "
+            "VALUES (?, 'matched', ?, '[]', '', ?, 0)",
+            (_v1_key(matched_song, ["CN"], "zh-Hans-CN"), json.dumps(cached_hit, ensure_ascii=False), now),
+        )
+
+    itunes_calls = {"n": 0}
+
+    def fake_itunes(url: str, _t: float) -> tuple[int, bytes]:
+        itunes_calls["n"] += 1
+        return 200, json.dumps({
+            "results": [{"trackId": 9901, "trackName": "到底要怎么样", "artistName": "Lil Ghost小鬼", "collectionName": "从m到w的高速公路 - EP", "trackTimeMillis": 210000}]
+        }).encode()
+
+    rt.itunes = ItunesSearchClient(min_interval_secs=0.0, http_get=fake_itunes)
+    rt.imports.matcher.itunes = rt.itunes
+    rt.amp._get_json = lambda path, params=None: (  # type: ignore[method-assign]
+        {"data": [{"id": "9901", "attributes": {"name": "到底要怎么样", "artistName": "Lil Ghost小鬼", "albumName": "从m到w的高速公路 - EP", "durationInMillis": 210000, "isrc": "CN_GHOST", "playParams": {"id": "9901"}, "url": "https://music.apple.com/cn/album/x/1?i=9901"}}]}
+        if "songs" in path else {"data": []}
+    )
+
+    # Legacy v1 matched entry STILL serves from cache (0 iTunes calls)
+    d_cached = rt.imports.matcher.match_song(matched_song, storefronts=["CN"], lang="zh-Hans-CN")
+    assert d_cached.state == "matched" and d_cached.match["apple_song_id"] == "7777"
+    assert itunes_calls["n"] == 0
+
+    # Legacy v1 not_found entry MUST be invalidated -> re-queries and returns review!
+    d_ghost = rt.imports.matcher.match_song(ghost_song, storefronts=["CN"], lang="zh-Hans-CN")
+    assert itunes_calls["n"] >= 1
+    assert d_ghost.state == "review"
+    assert d_ghost.match is None
+    assert d_ghost.reason == "歌手写法不同，请确认"

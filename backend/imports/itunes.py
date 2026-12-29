@@ -13,6 +13,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
+from backend.apple.amp_client import read_http_body_limited
+
 logger = logging.getLogger(__name__)
 
 ITUNES_SEARCH_URL = "https://itunes.apple.com/search"
@@ -56,24 +58,30 @@ class ItunesCancelledError(ItunesSearchError):
     """Raised when caller's stop_event was signalled while waiting for a slot."""
 
 
-def _default_http_get(url: str, timeout: float) -> tuple[int, bytes]:
+def _real_default_http_get(url: str, timeout: float) -> tuple[int, bytes]:
     req = urllib.request.Request(
         url,
         headers={
             "User-Agent": ITUNES_USER_AGENT,
             "Accept": "application/json",
+            "Accept-Encoding": "gzip",
         },
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(ITUNES_MAX_BYTES + 1)
-            if len(raw) > ITUNES_MAX_BYTES:
-                raise ItunesSearchError("iTunes 搜索响应超过体积上限")
+            raw = read_http_body_limited(
+                resp,
+                ITUNES_MAX_BYTES,
+                overflow_error=lambda: ItunesSearchError("iTunes 搜索响应超过体积上限"),
+            )
             return int(getattr(resp, "status", 200)), raw
     except urllib.error.HTTPError as exc:
         return int(exc.code), b""
     except (OSError, http.client.HTTPException, urllib.error.URLError) as exc:
         raise ItunesSearchError(f"iTunes 搜索请求失败：{type(exc).__name__}") from exc
+
+
+_default_http_get = _real_default_http_get
 
 
 class ItunesSearchClient:

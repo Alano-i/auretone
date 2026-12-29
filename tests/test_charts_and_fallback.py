@@ -606,3 +606,123 @@ def test_search_fallback_preserves_itunes_order_and_prefers_matching_album(tmp_p
     songs = amp.search_songs("周杰伦", "CN", "zh-Hans-CN", limit=10)
     assert [s["apple_song_id"] for s in songs] == ["2001", "2002", "2003"]
     assert songs[0]["album"] == "叶惠美"
+
+
+def test_amp_and_itunes_streaming_gzip_decompression_size_cap_and_corrupt_handling(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import gzip
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import pytest
+    from backend.apple import amp_client
+    from backend.imports import itunes as itunes_mod
+    from backend.imports.itunes import ItunesSearchError
+
+    seen_encodings: dict[str, str] = {}
+    big_plain = b"A" * 100_000  # compresses to ~200 bytes in gzip!
+    big_gzip = gzip.compress(big_plain)
+    assert len(big_gzip) < 1024
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            seen_encodings[self.path] = str(self.headers.get("Accept-Encoding") or "")
+            if self.path == "/gzip-text":
+                body = gzip.compress("<html>token-script</html>".encode("utf-8"))
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/plain-text":
+                body = b"<html>plain-ok</html>"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/v1/catalog/us/songs/1":
+                body = gzip.compress(json.dumps({"data": [{"id": "1", "ok": True}]}).encode("utf-8"))
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/v1/catalog/us/songs/2":
+                body = json.dumps({"data": [{"id": "2", "plain": True}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/v1/catalog/us/songs/bomb":
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(big_gzip)))
+                self.end_headers()
+                self.wfile.write(big_gzip)
+            elif self.path == "/v1/catalog/us/songs/corrupt":
+                body = b"\x1f\x8b\x08\x00not-valid-gzip-stream"
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/itunes-gzip":
+                body = gzip.compress(json.dumps({"results": [{"trackId": 42}]}).encode("utf-8"))
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        cfg = AuretoneConfig(
+            data_dir=tmp_path / "d",
+            music_dir=tmp_path / "m",
+            amp_api_base=base,
+            amp_web_base=base,
+            amp_token_override="test-token",
+            start_worker=False,
+        )
+        amp = AmpCatalogClient(cfg)
+
+        # 1. _get_text handles both gzip and uncompressed, sending Accept-Encoding: gzip
+        assert amp._get_text(f"{base}/gzip-text") == "<html>token-script</html>"
+        assert "gzip" in seen_encodings["/gzip-text"]
+        assert amp._get_text(f"{base}/plain-text") == "<html>plain-ok</html>"
+
+        # 2. _get_json handles both gzip and uncompressed, sending Accept-Encoding: gzip
+        assert amp._get_json("/v1/catalog/us/songs/1") == {"data": [{"id": "1", "ok": True}]}
+        assert "gzip" in seen_encodings["/v1/catalog/us/songs/1"]
+        assert amp._get_json("/v1/catalog/us/songs/2") == {"data": [{"id": "2", "plain": True}]}
+
+        # 3. Decompressed size strictly enforced against MAX_AMP_BYTES even when compressed body is tiny
+        monkeypatch.setattr(amp_client, "MAX_AMP_BYTES", 2048)
+        with pytest.raises(RuntimeError, match="上限"):
+            amp._get_json("/v1/catalog/us/songs/bomb")
+
+        # 4. Corrupt gzip stream surfaces as OSError (network error)
+        with pytest.raises(OSError):
+            amp._get_json("/v1/catalog/us/songs/corrupt")
+
+        # 5. itunes real default HTTP helper also sends Accept-Encoding: gzip, decompresses, enforces cap & corrupt error
+        # Restore the real function temporarily for loopback server only
+        real_itunes_get = itunes_mod._real_default_http_get
+        status, raw = real_itunes_get(f"{base}/itunes-gzip", 5.0)
+        assert status == 200 and json.loads(raw.decode("utf-8")) == {"results": [{"trackId": 42}]}
+        assert "gzip" in seen_encodings["/itunes-gzip"]
+        with pytest.raises(ItunesSearchError):
+            real_itunes_get(f"{base}/v1/catalog/us/songs/corrupt", 5.0)
+    finally:
+        server.shutdown()
+        server.server_close()

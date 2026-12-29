@@ -65,6 +65,7 @@ _ACOUSTIC_RE = re.compile(rf"(?:{_LB}acoustic{_RB}|吉他版|钢琴版|木吉他
 _VER_TAG_RE = re.compile(rf"(?:{_LB}ver\.?{_RB}|{_LB}version{_RB})")
 
 NEGATIVE_CACHE_TTL_SECS = 7 * 86400
+MATCH_CACHE_VERSION = "v2"
 CN_ARTIST_CACHE_TTL_SECS = 3600.0
 CN_ARTIST_MAX_PAGES = 10
 CN_ARTIST_PAGE_SIZE = 20
@@ -238,11 +239,25 @@ def evaluate_candidate(source_song: dict[str, Any], cand: dict[str, Any]) -> Eva
     if not src_arts:
         return EvaluatedCandidate(cand, "review", "缺少歌手信息，请确认", same_alb, is_comp, cand_live, rel_date, dt_ms, 3)
 
+    same_ver = src_tags == cand_tags
     if not artists_match(src_arts, cand_arts):
+        # Different artist spelling (e.g. Ghost (王琳凯) vs Lil Ghost小鬼), but exact same base title,
+        # same version tags, same album, and both durations present within <=3s -> review (NEVER auto-matched!).
+        if same_ver and same_alb and src_ms > 0 and cand_ms > 0 and dt_ms <= 3000:
+            return EvaluatedCandidate(
+                cand,
+                "review",
+                "歌手写法不同，请确认",
+                same_alb,
+                is_comp,
+                cand_live,
+                rel_date,
+                dt_ms,
+                2,
+            )
         sc = 2 if (src_ms > 0 and cand_ms > 0 and dt_ms <= 3000) else 1
         return EvaluatedCandidate(cand, "diff_artist", "歌手不同", same_alb, is_comp, cand_live, rel_date, dt_ms, sc)
 
-    same_ver = src_tags == cand_tags
     if not same_ver:
         return EvaluatedCandidate(
             cand,
@@ -506,7 +521,13 @@ class SongMatchEngine:
         self._cn_artist_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
     @staticmethod
-    def build_cache_key(song: dict[str, Any], storefronts: list[str], lang: str) -> str:
+    def build_cache_key(
+        song: dict[str, Any],
+        storefronts: list[str],
+        lang: str,
+        *,
+        version: str = MATCH_CACHE_VERSION,
+    ) -> str:
         title_b = base_title(song.get("title"))
         arts = sorted(split_artist_tokens(_song_artists(song)))
         dur_ms = int(song.get("duration_ms") or 0)
@@ -514,13 +535,20 @@ class SongMatchEngine:
         vtags = ",".join(sorted(extract_version_tags(song.get("title"), song.get("album"))))
         alb = base_album(song.get("album")) if dur_ms > 0 else ""
         sfs = ",".join(sf.upper() for sf in storefronts)
-        raw = f"v1|{sfs}|{lang}|{title_b}|{','.join(arts)}|{dur_bucket}|{vtags}|{alb}"
+        raw = f"{version}|{sfs}|{lang}|{title_b}|{','.join(arts)}|{dur_bucket}|{vtags}|{alb}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-    def _read_cache(self, cache_key: str) -> MatchDecision | None:
+    def _read_cache(self, cache_key: str, *, legacy_matched_key: str = "") -> MatchDecision | None:
         now = int(self._clock())
         with self.db.read() as conn:
             row = conn.execute("SELECT * FROM playlist_match_cache WHERE cache_key = ?", (cache_key,)).fetchone()
+            if not row and legacy_matched_key and legacy_matched_key != cache_key:
+                # Rule updates invalidate old v1 not_found/review cache entries while keeping valid v1 matched hits.
+                legacy = conn.execute(
+                    "SELECT * FROM playlist_match_cache WHERE cache_key = ? AND outcome = 'matched'",
+                    (legacy_matched_key,),
+                ).fetchone()
+                row = legacy
         if not row:
             return None
         expires_at = int(row["expires_at"] or 0)
@@ -755,7 +783,8 @@ class SongMatchEngine:
         cache_key = self.build_cache_key(source_song, sfs, lang)
 
         if not bypass_cache:
-            cached = self._read_cache(cache_key)
+            legacy_key = self.build_cache_key(source_song, sfs, lang, version="v1")
+            cached = self._read_cache(cache_key, legacy_matched_key=legacy_key)
             if cached is not None:
                 return cached
 

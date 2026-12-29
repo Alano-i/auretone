@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any, Callable
 
@@ -58,6 +59,60 @@ class AmpHttpError(RuntimeError):
     def __init__(self, status: int) -> None:
         super().__init__(f"Apple Music amp-api HTTP {status}")
         self.status = status
+
+
+def read_http_body_limited(
+    resp: Any,
+    max_bytes: int,
+    *,
+    overflow_error: Callable[[], Exception],
+    chunk_size: int = 65536,
+) -> bytes:
+    """Read an HTTP response body with streaming gzip decompression and strict decompressed byte ceiling.
+
+    Never expands the full payload in memory before checking ``max_bytes``. Corrupt or truncated gzip data
+    raises ``OSError`` so callers treat it identically to a transport/network failure.
+    """
+    headers = getattr(resp, "headers", None)
+    raw_enc = str(headers.get("Content-Encoding") or "").strip().lower() if headers is not None else ""
+    encodings = [part.strip() for part in raw_enc.split(",") if part.strip()]
+    if "gzip" not in encodings:
+        raw = resp.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise overflow_error()
+        return raw
+
+    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while True:
+            comp = resp.read(chunk_size)
+            if not comp:
+                break
+            buf = comp
+            while buf:
+                remaining = (max_bytes + 1) - total
+                out = decomp.decompress(buf, remaining)
+                if out:
+                    chunks.append(out)
+                    total += len(out)
+                    if total > max_bytes:
+                        raise overflow_error()
+                buf = decomp.unconsumed_tail
+                if not buf:
+                    break
+        tail = decomp.flush(max(1, (max_bytes + 1) - total))
+        if tail:
+            chunks.append(tail)
+            total += len(tail)
+            if total > max_bytes:
+                raise overflow_error()
+        if not decomp.eof:
+            raise OSError("gzip 响应数据不完整")
+    except zlib.error as exc:
+        raise OSError(f"gzip 响应解压失败：{exc}") from exc
+    return b"".join(chunks)
 
 
 class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
@@ -332,9 +387,21 @@ class AmpCatalogClient:
             return 0.0
 
     def _get_text(self, url: str) -> str:
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "*/*",
+                "Accept-Encoding": "gzip",
+            },
+        )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            return resp.read(MAX_AMP_BYTES).decode("utf-8", "replace")
+            raw = read_http_body_limited(
+                resp,
+                MAX_AMP_BYTES,
+                overflow_error=lambda: RuntimeError("Apple Music 网页响应超过上限"),
+            )
+            return raw.decode("utf-8", "replace")
 
     def _developer_token(self, *, force: bool = False) -> str:
         if self.cfg.amp_token_override:
@@ -371,13 +438,16 @@ class AmpCatalogClient:
                     "Referer": self.cfg.amp_web_base + "/",
                     "User-Agent": USER_AGENT,
                     "Accept": "application/json",
+                    "Accept-Encoding": "gzip",
                 },
             )
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    raw = resp.read(MAX_AMP_BYTES + 1)
-                if len(raw) > MAX_AMP_BYTES:
-                    raise RuntimeError("Apple Music 目录响应超过上限")
+                    raw = read_http_body_limited(
+                        resp,
+                        MAX_AMP_BYTES,
+                        overflow_error=lambda: RuntimeError("Apple Music 目录响应超过上限"),
+                    )
                 return json.loads(raw.decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 if exc.code == 401 and attempt == 0 and not self.cfg.amp_token_override:

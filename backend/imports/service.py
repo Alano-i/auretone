@@ -153,18 +153,53 @@ class PlaylistImportService:
                 skipped_count = cnt
 
         processed = total - counts["pending"]
-        cooldown_rem = int(round(self.itunes.cooldown_remaining()))
-        paused_rl = cooldown_rem > 0
+        now_mono = self._clock()
+        itunes_cd_rem = self.itunes.cooldown_remaining()
+        amp_cd_rem = max(0.0, self._amp_429_until - now_mono)
+        global_cd_rem = max(itunes_cd_rem, amp_cd_rem)
+        paused_rl = global_cd_rem > 0 and counts["pending"] > 0
+
+        cur_status = str(row["status"])
+        warning = str(row["warning"] or "")
+
+        if counts["pending"] > 0:
+            if paused_rl:
+                if not warning or (
+                    amp_cd_rem > 0
+                    and not warning.startswith(APPLE_429_WARNING_PREFIX)
+                    and not warning.startswith(RATE_LIMIT_WARNING_PREFIX)
+                ):
+                    if amp_cd_rem >= itunes_cd_rem and amp_cd_rem > 0:
+                        warning = f"{APPLE_429_WARNING_PREFIX}，已暂停匹配，约 {max(1, int(round(amp_cd_rem)))} 秒后自动继续"
+                    else:
+                        mins = max(1, int(round(itunes_cd_rem / 60.0)))
+                        warning = f"{RATE_LIMIT_WARNING_PREFIX}，已暂停匹配，约 {mins} 分钟后自动继续"
+            else:
+                # Auto-recover from expired global rate-limit pause or expired per-item transient backoff
+                imp_id = str(row["id"])
+                with self._retry_lock:
+                    has_active_backoff = any(
+                        k[0] == imp_id and until > now_mono for k, (_att, until) in self._item_retries.items()
+                    )
+                if warning.startswith((RATE_LIMIT_WARNING_PREFIX, APPLE_429_WARNING_PREFIX)):
+                    warning = ""
+                    if cur_status == "paused" and not has_active_backoff:
+                        cur_status = "matching"
+                elif warning.startswith(TRANSIENT_WARNING_PREFIX) and not has_active_backoff:
+                    warning = ""
+                    if cur_status == "paused":
+                        cur_status = "matching"
+
         status = self._compute_status(
             counts=counts,
-            current_status=str(row["status"]),
-            paused_by_ratelimit=paused_rl and counts["pending"] > 0,
+            current_status=cur_status,
+            paused_by_ratelimit=paused_rl,
         )
-        warning = str(row["warning"] or "")
-        if paused_rl and counts["pending"] > 0 and not warning:
-            mins = max(1, int(round(cooldown_rem / 60.0)))
-            warning = f"{RATE_LIMIT_WARNING_PREFIX}，已暂停匹配，约 {mins} 分钟后自动继续"
-        eta = (int(round(counts["pending"] * ETA_SECS_PER_SONG)) + (cooldown_rem if paused_rl else 0)) if counts["pending"] > 0 else 0
+        eta = (
+            int(round(counts["pending"] * ETA_SECS_PER_SONG)) + (int(round(global_cd_rem)) if paused_rl else 0)
+            if counts["pending"] > 0
+            else 0
+        )
         return {
             "id": str(row["id"]),
             "kind": str(row["kind"]),
@@ -1192,9 +1227,16 @@ class PlaylistImportService:
     # ---- Background Matching Loop -----------------------------------------
 
     def _next_pending_work(self) -> tuple[dict[str, Any] | None, float]:
-        """Return (work_row, wait_secs). Skips items still inside per-item transient retry backoff."""
+        """Return (work_row, wait_secs), skipping backed-off items so ready items proceed immediately.
+
+        Only returns (None, shortest_wait) when EVERY pending item is currently in retry backoff.
+        """
+        now_mono = self._clock()
+        with self._retry_lock:
+            backed_off = {k: until for k, (_att, until) in self._item_retries.items() if until > now_mono}
+        fetch_limit = len(backed_off) + 1
         with self.db.read() as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 """
                 SELECT i.import_id, i.position, i.song_json, i.force_rematch,
                        p.kind, p.priority, p.auto_enqueue, p.created_by_user_id, p.warning
@@ -1202,18 +1244,23 @@ class PlaylistImportService:
                 JOIN playlist_imports p ON p.id = i.import_id
                 WHERE i.state = 'pending'
                 ORDER BY p.priority ASC, p.created_at ASC, i.position ASC
-                LIMIT 1
-                """
-            ).fetchone()
-        if not row:
+                LIMIT ?
+                """,
+                (fetch_limit,),
+            ).fetchall()
+        if not rows:
             return None, 0.0
-        key = (str(row["import_id"]), int(row["position"]))
-        now_mono = self._clock()
-        with self._retry_lock:
-            entry = self._item_retries.get(key)
-        if entry is not None and entry[1] > now_mono:
-            return None, entry[1] - now_mono
-        return dict(row), 0.0
+
+        min_wait: float | None = None
+        for row in rows:
+            key = (str(row["import_id"]), int(row["position"]))
+            until = backed_off.get(key)
+            if until is None or until <= now_mono:
+                return dict(row), 0.0
+            rem = until - now_mono
+            if min_wait is None or rem < min_wait:
+                min_wait = rem
+        return None, (min_wait if min_wait is not None else 0.0)
 
     def _clear_retry_and_warning(self, conn: Any, imp_id: str, pos: int) -> None:
         with self._retry_lock:

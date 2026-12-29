@@ -489,6 +489,64 @@ def test_cn_artist_lookup_only_for_score_ge_2(tmp_path: Path) -> None:
     assert cn_artist_calls == ["/v1/catalog/cn/artists/88888/songs"]
 
 
+@pytest.mark.parametrize(
+    "source,candidate",
+    [
+        # 1) 到底要怎么样
+        (
+            {"title": "到底要怎么样", "artists": ["Ghost (王琳凯)"], "album": "从M到W的高速公路", "duration_ms": 210_000},
+            _amp_song("7001", "到底要怎么样", "Lil Ghost小鬼", "从m到w的高速公路 - EP", 210_000, storefront="CN"),
+        ),
+        # 2) 别叫我达芬奇
+        (
+            {"title": "别叫我达芬奇", "artists": ["Ghost (王琳凯)"], "album": "Lil Ghost 2.0", "duration_ms": 245_000},
+            _amp_song("7002", "别叫我达芬奇", "Lil Ghost小鬼", "Lil Ghost 2.0 - EP", 245_000, storefront="CN"),
+        ),
+        # 3) GOOD NIGHT
+        (
+            {"title": "GOOD NIGHT", "artists": ["Ghost (王琳凯)"], "album": "GOOD NIGHT", "duration_ms": 177_000},
+            _amp_song("7003", "Good Night", "Lil Ghost小鬼", "Good Night - Single", 177_000, storefront="CN"),
+        ),
+    ],
+)
+def test_calibration_different_artist_spelling_same_album_and_duration_is_review(
+    source: dict[str, Any], candidate: dict[str, Any]
+) -> None:
+    decision = decide_match(source, [candidate], primary_storefront="CN")
+    assert decision.state == "review", decision
+    assert decision.match is None  # MUST NEVER auto-match!
+    assert decision.reason == "歌手写法不同，请确认"
+    assert len(decision.candidates) == 1 and decision.candidates[0]["apple_song_id"] == candidate["apple_song_id"]
+
+
+@pytest.mark.parametrize(
+    "source,candidate",
+    [
+        # Different album AND different duration -> remains not_found
+        (
+            {"title": "心如止水", "artists": ["Ice Paper"], "album": "成语接龙", "duration_ms": 185_000},
+            _amp_song("7010", "心如止水", "刘德华", "相思成灾", 241_000, storefront="CN"),
+        ),
+        # Same album but duration diff > 3s -> remains not_found
+        (
+            {"title": "到底要怎么样", "artists": ["Ghost (王琳凯)"], "album": "从M到W的高速公路", "duration_ms": 210_000},
+            _amp_song("7011", "到底要怎么样", "其他歌手", "从m到w的高速公路 - EP", 215_000, storefront="CN"),
+        ),
+        # Same album & <= 3s but version tag differs (studio vs live) -> remains not_found
+        (
+            {"title": "到底要怎么样", "artists": ["Ghost (王琳凯)"], "album": "从M到W的高速公路", "duration_ms": 210_000},
+            _amp_song("7012", "到底要怎么样 (Live)", "其他歌手", "从m到w的高速公路 - EP", 210_000, storefront="CN"),
+        ),
+    ],
+)
+def test_calibration_different_artist_without_exact_album_version_duration_stays_not_found(
+    source: dict[str, Any], candidate: dict[str, Any]
+) -> None:
+    decision = decide_match(source, [candidate], primary_storefront="CN")
+    assert decision.state == "not_found", decision
+    assert decision.match is None
+
+
 def test_local_library_match_respects_t2s_and_rejects_live_for_studio(tmp_path: Path) -> None:
     db = Database(tmp_path / "test.db")
     with db.write() as conn:
