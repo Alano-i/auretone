@@ -666,3 +666,75 @@ def test_restore_prompts_when_compose_image_was_manually_changed(
         rc_auto = dp.main([*common, "--restore-official", "--yes"], input_fn=_forbid_prompt, sleep_fn=lambda _s: None)
         assert rc_auto == 0
         assert mock_ptr.current_compose_image() == "ghcr.io/anlostyle/auretone:v0.7.5"
+
+
+def test_dotenv_test_image_reuses_official_latest_without_changing_compose(
+    tmp_path: Path, monkeypatch
+) -> None:
+    dp = _load_script("auretone_deploy_portainer_same_tag", "scripts/deploy_portainer.py")
+    built_tags: list[str] = []
+
+    def fake_build_image_tar(repo_root: Path, platform: str, image_tag: str, version_label: str, builder: str) -> Path:
+        built_tags.append(image_tag)
+        tar_p = tmp_path / "same_tag.tar"
+        tar_p.write_bytes(b"tar-official-tag")
+        return tar_p
+
+    monkeypatch.setattr(dp, "build_image_tar", fake_build_image_tar)
+
+    official = "ghcr.io/anlostyle/auretone:latest"
+    with _MockPortainerServer(initial_image=official) as mock_ptr:
+        orig_compose = mock_ptr.compose
+        env_file = tmp_path / ".env"
+        state_file = tmp_path / ".portainer-deploy-state.json"
+        env_file.write_text(
+            f'PORTAINER_URL = "{mock_ptr.base_url}"\n'
+            'PORTAINER_TOKEN = "ptr_test_token"\n'
+            'PORTAINER_ENV_NAME = "local"\n'
+            'STACK_NAME = "auretone"\n'
+            f'TEST_IMAGE = "{official}"\n',
+            encoding="utf-8",
+        )
+        common = ["--env-file", str(env_file), "--state-file", str(state_file), "--poll-interval", "0.01"]
+
+        # Simulate loading the tar updating the remote image ID under the same `official` tag
+        orig_do_post = mock_ptr.images
+        mock_ptr.container_poll_plan = [("running", "healthy", 0)]
+
+        # Patch inspect_image_id after upload by hooking upload_image_tar
+        orig_upload = dp.PortainerClient.upload_image_tar
+
+        def _upload_same_tag(self, endpoint_id: int, tar_path: Path) -> str:
+            out = orig_upload(self, endpoint_id, tar_path)
+            orig_do_post[official] = "sha256:local_test_under_official_tag"
+            return out
+
+        monkeypatch.setattr(dp.PortainerClient, "upload_image_tar", _upload_same_tag)
+
+        assert dp.main([*common, "--yes"], sleep_fn=lambda _s: None) == 0
+        assert built_tags == [official]
+        # Compose file text stays 100% identical (still ghcr.io/anlostyle/auretone:latest)
+        assert mock_ptr.compose == orig_compose
+        assert mock_ptr.stack_updates[-1]["PullImage"] is False
+        target_key = f"{mock_ptr.base_url}|local|auretone|auretone"
+        assert dp.get_recorded_original_image(state_file, target_key) == official
+
+        # CLI --image overrides .env TEST_IMAGE while keeping recorded original_image intact
+        assert dp.main([*common, "--image", "custom-cli:test", "--yes"], sleep_fn=lambda _s: None) == 0
+        assert built_tags[-1] == "custom-cli:test"
+        assert mock_ptr.current_compose_image() == "custom-cli:test"
+        assert dp.get_recorded_original_image(state_file, target_key) == official
+
+        # Restore pulls the official image again cleanly
+        assert dp.main([*common, "--restore-official", "--yes"], sleep_fn=lambda _s: None) == 0
+        assert mock_ptr.compose == orig_compose
+        assert mock_ptr.stack_updates[-1]["PullImage"] is True
+        assert not state_file.exists()
+
+        # Pure local custom tag without state file must NOT record itself as original_image
+        assert dp.record_original_image_if_needed(
+            state_file,
+            target_key,
+            current_image="my-local-only:dev",
+            test_image="my-local-only:dev",
+        ) is None

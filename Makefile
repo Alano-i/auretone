@@ -15,7 +15,8 @@ HOST ?= 127.0.0.1
 PORT ?= 8780
 DATA_DIR ?= ./data
 MUSIC_DIR ?= ./music
-TEST_IMAGE ?= auretone:dev-test
+TEST_IMAGE ?=
+IMAGE_FLAG := $(if $(strip $(TEST_IMAGE)),--image "$(strip $(TEST_IMAGE))",)
 BUILDER ?=
 YES ?=
 YES_FLAG := $(if $(filter 1 true yes y YES,$(strip $(YES))),--yes,)
@@ -51,11 +52,11 @@ dev: venv
 
 # 打包本地测试镜像并直传替换 Portainer Stack 中的版本（不推送任何外部镜像仓库）
 p:
-	@python3 scripts/deploy_portainer.py --image "$(TEST_IMAGE)" $(YES_FLAG) $(if $(strip $(BUILDER)),--builder "$(strip $(BUILDER))",)
+	@python3 scripts/deploy_portainer.py $(IMAGE_FLAG) $(YES_FLAG) $(if $(strip $(BUILDER)),--builder "$(strip $(BUILDER))",)
 
 # 仅预检 .env 与 Portainer Stack 状态（不打包、不重启远端容器）
 p-check:
-	@python3 scripts/deploy_portainer.py --image "$(TEST_IMAGE)" --dry-run
+	@python3 scripts/deploy_portainer.py $(IMAGE_FLAG) --dry-run
 
 # 将 Portainer Stack 恢复为替换前记录的原镜像版本（无记录时经确认后切回官方 GHCR latest）
 p-official:
