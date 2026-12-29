@@ -1119,6 +1119,87 @@ def test_job_result_records_playable_secs(fast: Env, gate: Gate) -> None:
 # ---- 7. Real playback confirmation (scrobble now-playing) & completion dwell ----
 
 
+class _FakeTimer:
+    """Deterministic stand-in for threading.Timer driven by _FakeTimerClock."""
+
+    def __init__(
+        self,
+        clock: "_FakeTimerClock",
+        interval: float,
+        function: Callable[..., Any],
+        args: tuple[Any, ...] | None = None,
+        kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        self._clock = clock
+        self.interval = float(interval)
+        self.function = function
+        self.args = tuple(args or ())
+        self.kwargs = dict(kwargs or {})
+        self.daemon = False
+        self.started = False
+        self.cancelled = False
+        self.fired = False
+        self.deadline: float | None = None
+
+    def start(self) -> None:
+        with self._clock._lock:
+            self.started = True
+            self.deadline = self._clock.now + self.interval
+
+    def cancel(self) -> None:
+        with self._clock._lock:
+            self.cancelled = True
+
+
+class _FakeTimerClock:
+    """Virtual clock for ondemand's threading.Timer so tests never race with real wall-clock load."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._lock = threading.Lock()
+        self.now: float = 0.0
+        self.timers: list[_FakeTimer] = []
+        monkeypatch.setattr(ondemand_module.threading, "Timer", self._create)
+
+    def _create(
+        self,
+        interval: float,
+        function: Callable[..., Any],
+        args: tuple[Any, ...] | None = None,
+        kwargs: dict[str, Any] | None = None,
+    ) -> _FakeTimer:
+        timer = _FakeTimer(self, interval, function, args, kwargs)
+        with self._lock:
+            self.timers.append(timer)
+        return timer
+
+    def started_timers(self) -> list[_FakeTimer]:
+        with self._lock:
+            return [t for t in self.timers if t.started]
+
+    def advance(self, delta: float) -> int:
+        target = self.now + float(delta)
+        fired = 0
+        while True:
+            due: _FakeTimer | None = None
+            with self._lock:
+                candidates = [
+                    t
+                    for t in self.timers
+                    if t.started and not t.cancelled and not t.fired and t.deadline is not None and t.deadline <= target
+                ]
+                if candidates:
+                    due = min(candidates, key=lambda t: t.deadline or 0.0)
+                    due.fired = True
+                    self.now = max(self.now, due.deadline or self.now)
+                else:
+                    self.now = max(self.now, target)
+            if due is None:
+                break
+            due.function(*due.args, **due.kwargs)
+            fired += 1
+        return fired
+
+
 def scrobble_now_playing(env: Env, song: str | list[str], who: str = "admin", client: str = "Arpeggi") -> dict[str, Any]:
     ids = [song] if isinstance(song, str) else song
     formatted = [s if s.startswith(("trk_", "am-song-")) else f"am-song-{s}" for s in ids]
@@ -1127,6 +1208,7 @@ def scrobble_now_playing(env: Env, song: str | list[str], who: str = "admin", cl
 
 def test_scrobbling_client_ignores_ahead_stream_preloads(fast: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     """Log replay: after client is known to scrobble, 1 real play + 5 stream-only preloads only trigger song 1."""
+    clock = _FakeTimerClock(monkeypatch)
     monkeypatch.setattr(ondemand_module, "STREAM_CONFIRM_DELAY_SECS", 0.15)
     monkeypatch.setattr(ondemand_module, "ALBUM_COMPLETE_DWELL_SECS", 0.15)
     configure(fast, ondemand_prefetch_count=1, auto_complete_album_mode="all")
@@ -1139,11 +1221,15 @@ def test_scrobbling_client_ignores_ahead_stream_preloads(fast: Env, monkeypatch:
     # Song 1: stream + scrobble(submission=false)
     play(fast, f"{aids[0]}01", c="Arpeggi")
     scrobble_now_playing(fast, f"{aids[0]}01", client="Arpeggi")
+    fast.rt.ondemand._followups.submit(lambda: None).result(10)
+    timers_after_song1 = len(clock.timers)
+
     # Now Arpeggi preloads 5 more songs via /rest/stream WITHOUT sending scrobble?submission=false.
     for aid in aids[1:]:
         play(fast, f"{aid}01", c="Arpeggi")
+    assert len(clock.timers) == timers_after_song1  # known scrobbling client creates no new stream timers
 
-    time.sleep(0.35)
+    clock.advance(0.35)
     settled(fast)
 
     # Next-song prefetch triggered ONLY for song 1 (90001 -> 90002), not for 90101..90501.
@@ -1156,7 +1242,8 @@ def test_scrobbling_client_ignores_ahead_stream_preloads(fast: Env, monkeypatch:
 def test_first_time_client_scrobble_after_stream_cancels_pending_stream_timers(
     fast: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """First-time client: stream arrives first (+ 5 preloads), scrobble arrives 0.1s later -> only song 1 fires once."""
+    """First-time client: stream arrives first (+ 5 preloads), scrobble arrives later -> only song 1 fires once."""
+    clock = _FakeTimerClock(monkeypatch)
     monkeypatch.setattr(ondemand_module, "STREAM_CONFIRM_DELAY_SECS", 0.4)
     monkeypatch.setattr(ondemand_module, "ALBUM_COMPLETE_DWELL_SECS", 0.15)
     configure(fast, ondemand_prefetch_count=1, auto_complete_album_mode="all")
@@ -1165,19 +1252,32 @@ def test_first_time_client_scrobble_after_stream_cancels_pending_stream_timers(
     playlist_songs = [{"id": f"am-song-{a}0{n}"} for a in aids for n in (1, 2)]
     fast.rt.ondemand.contexts.remember(fast.user("admin")["id"], "playlist", "pl-first", playlist_songs, storefront="US")
 
+    client_key = (fast.user("admin")["id"], "subsonic:newarpeggi")
+
     # Client has NEVER been seen before: stream song 1 and 5 preloads before any scrobble arrives.
     for aid in aids:
         play(fast, f"{aid}01", c="NewArpeggi")
-    assert len(fast.rt.ondemand._pending_streams[(fast.user("admin")["id"], "subsonic:newarpeggi")]) == 6
+    pending_timers = list(fast.rt.ondemand._pending_streams[client_key])
+    assert len(pending_timers) == 6
+    assert all(t.started and not t.cancelled for t in pending_timers)
 
-    # 0.1s later, now-playing arrives for song 1 only.
-    time.sleep(0.1)
+    # 0.1s later (before STREAM_CONFIRM_DELAY_SECS), now-playing arrives for song 1 only.
+    assert clock.advance(0.1) == 0
     scrobble_now_playing(fast, f"{aids[0]}01", client="NewArpeggi")
-    assert (fast.user("admin")["id"], "subsonic:newarpeggi") in fast.rt.ondemand._scrobbling_clients
-    assert (fast.user("admin")["id"], "subsonic:newarpeggi") not in fast.rt.ondemand._pending_streams
+    assert client_key in fast.rt.ondemand._scrobbling_clients
+    assert client_key not in fast.rt.ondemand._pending_streams
+    assert all(t.cancelled for t in pending_timers)
+    fast.rt.ondemand._followups.submit(lambda: None).result(10)
 
-    # Wait past both STREAM_CONFIRM_DELAY_SECS and ALBUM_COMPLETE_DWELL_SECS.
-    time.sleep(0.55)
+    # Only song 1 scheduled a completion dwell timer.
+    comp_timer = fast.rt.ondemand._pending_completions[client_key][1]
+    assert comp_timer.started and not comp_timer.cancelled
+
+    # Advance past both STREAM_CONFIRM_DELAY_SECS and ALBUM_COMPLETE_DWELL_SECS:
+    # only song 1's completion timer fires; none of the 6 cancelled stream timers fire.
+    assert clock.advance(0.55) == 1
+    assert comp_timer.fired
+    assert not any(t.fired for t in pending_timers)
     settled(fast)
 
     assert songs_of(jobs(fast, "prefetch")) == [f"{aids[0]}02"]
@@ -1211,28 +1311,35 @@ def test_non_scrobbling_client_still_triggers_prefetch_and_completion_after_dela
 def test_rapid_skipping_only_completes_last_song_after_dwell(
     fast: Env, monkeypatch: pytest.MonkeyPatch, via: str
 ) -> None:
+    clock = _FakeTimerClock(monkeypatch)
     monkeypatch.setattr(ondemand_module, "STREAM_CONFIRM_DELAY_SECS", 0.2)
     monkeypatch.setattr(ondemand_module, "ALBUM_COMPLETE_DWELL_SECS", 0.35)
     configure(fast, ondemand_prefetch_count=1, auto_complete_album_mode="all")
 
     aids = _add_albums(fast, 3, start=920)
     web = fast.web(ADMIN)
+    client_key = (fast.user("admin")["id"], "subsonic:arpeggi" if via == "subsonic" else "web")
 
     # Rapidly skip across 3 songs (well within ALBUM_COMPLETE_DWELL_SECS).
+    seen_timers: list[_FakeTimer] = []
     for aid in aids:
         if via == "subsonic":
             scrobble_now_playing(fast, f"{aid}01", client="Arpeggi")
         else:
             assert web.post(f"/api/apple/ondemand/{aid}01", params={"context": "album"}).status_code == 200
             assert web.get(f"/api/apple/stream/{aid}01", params={"context": "album"}).status_code == 200
-        time.sleep(0.05)
+        fast.rt.ondemand._followups.submit(lambda: None).result(10)
+        seen_timers.append(fast.rt.ondemand._pending_completions[client_key][1])
+        assert clock.advance(0.05) == 0
 
-    # Before dwell expires, nothing has been auto-completed yet.
+    # Earlier two dwell timers were cancelled; only the 3rd song's timer remains active.
+    assert seen_timers[0].cancelled and seen_timers[1].cancelled and not seen_timers[2].cancelled
     settled(fast)
     assert jobs(fast, "album_autocomplete") == []
 
     # After dwell expires on song 3, ONLY album 3 (922) is completed; albums 1 & 2 were cancelled.
-    until(lambda: songs_of(jobs(fast, "album_autocomplete")) == [f"{aids[2]}02", f"{aids[2]}03"], timeout=5.0)
+    assert clock.advance(0.35) == 1
+    assert seen_timers[2].fired
     settled(fast)
     assert songs_of(jobs(fast, "album_autocomplete")) == [f"{aids[2]}02", f"{aids[2]}03"]
 
@@ -1334,6 +1441,7 @@ def test_switch_away_and_back_still_completes_a_without_re_prefetching(
     fast: Env, monkeypatch: pytest.MonkeyPatch, via: str
 ) -> None:
     """A -> B -> A within dwell: B is cancelled, A's album completes after staying on A, and A does not re-prefetch."""
+    clock = _FakeTimerClock(monkeypatch)
     monkeypatch.setattr(ondemand_module, "STREAM_CONFIRM_DELAY_SECS", 0.2)
     monkeypatch.setattr(ondemand_module, "ALBUM_COMPLETE_DWELL_SECS", 0.35)
     configure(fast, ondemand_prefetch_count=1, auto_complete_album_mode="all")
@@ -1358,22 +1466,28 @@ def test_switch_away_and_back_still_completes_a_without_re_prefetching(
     )
 
     web = fast.web(ADMIN)
+    client_key = (fast.user("admin")["id"], "subsonic:arpeggi" if via == "subsonic" else "web")
 
-    def start_song(aid: str) -> None:
+    def start_song(aid: str) -> _FakeTimer:
         if via == "subsonic":
             scrobble_now_playing(fast, f"{aid}01", client="Arpeggi")
         else:
             assert web.post(f"/api/apple/ondemand/{aid}01", params={"context": "album"}).status_code == 200
+        fast.rt.ondemand._followups.submit(lambda: None).result(10)
+        return fast.rt.ondemand._pending_completions[client_key][1]
 
     # Play A -> switch to B within dwell -> switch back to A and keep listening.
-    start_song(aid_a)
-    time.sleep(0.05)
-    start_song(aid_b)
-    time.sleep(0.05)
-    start_song(aid_a)
+    timer_a1 = start_song(aid_a)
+    assert clock.advance(0.05) == 0
+    timer_b = start_song(aid_b)
+    assert timer_a1.cancelled and not timer_b.cancelled
+    assert clock.advance(0.05) == 0
+    timer_a2 = start_song(aid_a)
+    assert timer_b.cancelled and not timer_a2.cancelled
 
-    # Wait until dwell finishes on A.
-    until(lambda: len(jobs(fast, "album_autocomplete")) > 0, timeout=5.0)
+    # Advance past dwell on A.
+    assert clock.advance(0.35) == 1
+    assert timer_a2.fired
     settled(fast)
 
     # Only A's album is completed; B's album was cancelled.
@@ -1386,31 +1500,52 @@ def test_switch_away_and_back_still_completes_a_without_re_prefetching(
 def test_repeated_same_song_report_does_not_reset_dwell_or_duplicate_completion(
     fast: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    clock = _FakeTimerClock(monkeypatch)
     monkeypatch.setattr(ondemand_module, "STREAM_CONFIRM_DELAY_SECS", 0.2)
     monkeypatch.setattr(ondemand_module, "ALBUM_COMPLETE_DWELL_SECS", 0.4)
     configure(fast, ondemand_prefetch_count=0, auto_complete_album_mode="all")
 
+    enqueue_calls = 0
+    orig_enqueue = fast.rt.ondemand._enqueue_album
+
+    def counted_enqueue(*args: Any, **kwargs: Any) -> bool:
+        nonlocal enqueue_calls
+        enqueue_calls += 1
+        return orig_enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(fast.rt.ondemand, "_enqueue_album", counted_enqueue)
+
     aid = _add_albums(fast, 1, start=950)[0]
     client_key = (fast.user("admin")["id"], "subsonic:arpeggi")
 
-    t0 = time.monotonic()
     scrobble_now_playing(fast, f"{aid}01", client="Arpeggi")
-    fast.rt.ondemand._followups.submit(lambda: None).result(5)
+    fast.rt.ondemand._followups.submit(lambda: None).result(10)
     first_timer = fast.rt.ondemand._pending_completions[client_key][1]
+    assert first_timer.started and not first_timer.cancelled
+    assert first_timer.deadline == pytest.approx(0.4)
 
-    # Repeated reports for the same song every 0.1s must NOT reset or replace the dwell timer.
+    # Repeated reports for the same song every 0.1s must NOT reset, cancel, or replace the dwell timer.
     for _ in range(2):
-        time.sleep(0.1)
+        assert clock.advance(0.1) == 0
         scrobble_now_playing(fast, f"{aid}01", client="Arpeggi")
-        fast.rt.ondemand._followups.submit(lambda: None).result(5)
+        fast.rt.ondemand._followups.submit(lambda: None).result(10)
         assert fast.rt.ondemand._pending_completions[client_key][1] is first_timer
+        assert not first_timer.cancelled
+        assert clock.started_timers() == [first_timer]
 
-    # Completion fires around the original 0.4s deadline (not pushed back to 0.6s+).
-    until(lambda: songs_of(jobs(fast, "album_autocomplete")) == [f"{aid}02", f"{aid}03"], timeout=5.0)
-    assert time.monotonic() - t0 < 0.65
+    # Completion fires right at the original 0.4s deadline (not pushed back to 0.6s+).
+    assert clock.advance(0.19) == 0
+    assert not first_timer.fired
+    assert clock.advance(0.01) == 1
+    assert first_timer.fired
+    settled(fast)
+    assert songs_of(jobs(fast, "album_autocomplete")) == [f"{aid}02", f"{aid}03"]
+    assert enqueue_calls == 1
 
     # Reporting the same song again after completion must NOT enqueue duplicate completion jobs.
     scrobble_now_playing(fast, f"{aid}01", client="Arpeggi")
-    time.sleep(0.45)
+    fast.rt.ondemand._followups.submit(lambda: None).result(10)
+    clock.advance(0.5)
     settled(fast)
     assert songs_of(jobs(fast, "album_autocomplete")) == [f"{aid}02", f"{aid}03"]
+    assert enqueue_calls == 1
