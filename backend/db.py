@@ -276,6 +276,19 @@ CREATE TABLE IF NOT EXISTS region_upgrade_checks (
     updated_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_region_upgrade_status_next ON region_upgrade_checks(status, next_check_at);
+
+CREATE TABLE IF NOT EXISTS deleted_recordings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    isrc TEXT NOT NULL DEFAULT '',
+    apple_song_id TEXT NOT NULL DEFAULT '',
+    title_norm TEXT NOT NULL DEFAULT '',
+    artist_norm TEXT NOT NULL DEFAULT '',
+    version_flags TEXT NOT NULL DEFAULT '',
+    deleted_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_deleted_recordings_isrc ON deleted_recordings(isrc);
+CREATE INDEX IF NOT EXISTS idx_deleted_recordings_apple_id ON deleted_recordings(apple_song_id);
+CREATE INDEX IF NOT EXISTS idx_deleted_recordings_title_artist ON deleted_recordings(title_norm, artist_norm);
 """
 
 
@@ -546,3 +559,120 @@ class Database:
             except Exception:
                 out[row["key"]] = row["value"]
         return out
+
+    # ---- deleted recording suppression helpers ----------------------------
+
+    @staticmethod
+    def _deleted_recording_identity(item: dict[str, Any]) -> tuple[str, str, str, tuple[str, ...], str]:
+        from backend.pipeline.filters import (
+            clean_one_line,
+            normalize_artist_token,
+            normalize_title,
+            track_version_flags,
+        )
+
+        isrc = clean_one_line(item.get("isrc"), 32).upper()
+        apple_id = clean_one_line(item.get("apple_song_id") or item.get("track_id"), 32)
+        title_raw = str(item.get("title") or "")
+        album_raw = clean_one_line(item.get("album"), 300)
+        title_norm = normalize_title(title_raw)
+        artist_norms: list[str] = []
+        for raw_art in (item.get("album_artist"), item.get("artist")):
+            tok = normalize_artist_token(raw_art)
+            if tok and tok not in artist_norms:
+                artist_norms.append(tok)
+        vflags = ",".join("1" if b else "0" for b in track_version_flags(title_raw, album_raw))
+        return isrc, apple_id, title_norm, tuple(artist_norms), vflags
+
+    def record_deleted_recording(self, item: dict[str, Any]) -> bool:
+        """Record a deleted recording so automatic sources do not re-download it."""
+        isrc, apple_id, title_norm, artist_norms, vflags = self._deleted_recording_identity(item)
+        artist_norm = artist_norms[0] if artist_norms else ""
+        if not (isrc or apple_id or (title_norm and artist_norm)):
+            return False
+        now = int(time.time())
+        with self.write() as conn:
+            exists = conn.execute(
+                """
+                SELECT 1 FROM deleted_recordings
+                WHERE isrc = ? AND apple_song_id = ? AND title_norm = ? AND artist_norm = ? AND version_flags = ?
+                LIMIT 1
+                """,
+                (isrc, apple_id, title_norm, artist_norm, vflags),
+            ).fetchone()
+            if exists:
+                conn.execute(
+                    """
+                    UPDATE deleted_recordings SET deleted_at = ?
+                    WHERE isrc = ? AND apple_song_id = ? AND title_norm = ? AND artist_norm = ? AND version_flags = ?
+                    """,
+                    (now, isrc, apple_id, title_norm, artist_norm, vflags),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO deleted_recordings (isrc, apple_song_id, title_norm, artist_norm, version_flags, deleted_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (isrc, apple_id, title_norm, artist_norm, vflags, now),
+                )
+        return True
+
+    def deleted_recording_matcher(self):
+        """Return a fast snapshot predicate checking if a catalog item matches any deleted recording."""
+        isrcs: set[str] = set()
+        apple_ids: set[str] = set()
+        songs: set[tuple[str, str, str]] = set()
+        songs_any_flags: set[tuple[str, str]] = set()
+        with self.read() as conn:
+            for r in conn.execute(
+                "SELECT UPPER(isrc) AS isrc, apple_song_id, title_norm, artist_norm, version_flags FROM deleted_recordings"
+            ):
+                if r["isrc"]:
+                    isrcs.add(str(r["isrc"]))
+                if r["apple_song_id"]:
+                    apple_ids.add(str(r["apple_song_id"]))
+                if r["title_norm"] and r["artist_norm"]:
+                    if r["version_flags"]:
+                        songs.add((str(r["title_norm"]), str(r["artist_norm"]), str(r["version_flags"])))
+                    else:
+                        songs_any_flags.add((str(r["title_norm"]), str(r["artist_norm"])))
+
+        def matches(item: dict[str, Any]) -> bool:
+            if not (isrcs or apple_ids or songs or songs_any_flags):
+                return False
+            isrc, apple_id, title_norm, artist_norms, vflags = self._deleted_recording_identity(item)
+            if isrc and isrc in isrcs:
+                return True
+            if apple_id and apple_id in apple_ids:
+                return True
+            if title_norm:
+                for an in artist_norms:
+                    if (title_norm, an, vflags) in songs or (title_norm, an) in songs_any_flags:
+                        return True
+            return False
+
+        return matches
+
+    def is_recording_deleted(self, item: dict[str, Any]) -> bool:
+        return self.deleted_recording_matcher()(item)
+
+    def clear_deleted_recording(self, item: dict[str, Any]) -> int:
+        """Remove deletion suppression marks matching ``item`` (called on explicit user download/play)."""
+        isrc, apple_id, title_norm, artist_norms, vflags = self._deleted_recording_identity(item)
+        clauses: list[str] = []
+        args: list[Any] = []
+        if isrc:
+            clauses.append("UPPER(isrc) = ?")
+            args.append(isrc)
+        if apple_id:
+            clauses.append("apple_song_id = ?")
+            args.append(apple_id)
+        if title_norm and artist_norms:
+            for an in artist_norms:
+                clauses.append("(title_norm = ? AND artist_norm = ? AND (version_flags = '' OR version_flags = ?))")
+                args.extend([title_norm, an, vflags])
+        if not clauses:
+            return 0
+        with self.write() as conn:
+            return int(conn.execute(f"DELETE FROM deleted_recordings WHERE {' OR '.join(clauses)}", args).rowcount)

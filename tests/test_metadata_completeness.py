@@ -582,6 +582,7 @@ def test_audit_hardening_png_mime_userdata_preservation_stale_lrc_and_ssrf_guard
         assert client.get("/api/me/history").json()["items"][0]["id"] == tk_new_id
 
         # 3) Same-path upgrade with default write_lrc=False retires stale sidecar .lrc so new embedded lyrics take effect!
+        rt.db.set_setting("delete_replaced_files", False)
         enq = rt.audit.enqueue_upgrades(
             [
                 {

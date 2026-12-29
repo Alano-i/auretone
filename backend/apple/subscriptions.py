@@ -239,6 +239,183 @@ def _dedup_rank(
     return (region_tier, non_studio_penalty, album_tier, kind_tier, 0 if rel else 1, rel, entry["ref_id"])
 
 
+def _subscription_recording_groups(
+    rows: list[Any], sub_name: str
+) -> list[list[Any]]:
+    """Group subscription_items rows belonging to the same recording via union-find (identical to _prune_and_reconcile)."""
+    if not rows:
+        return []
+    parent = list(range(len(rows)))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    by_base_key: dict[tuple[Any, ...], int] = {}
+    by_song_id: dict[str, int] = {}
+    by_tv_key: dict[tuple[Any, ...], list[int]] = {}
+    for idx, r in enumerate(rows):
+        bk = _dedup_key(r)
+        if bk in by_base_key:
+            _union(by_base_key[bk], idx)
+        else:
+            by_base_key[bk] = idx
+        sid = clean_one_line(r["apple_song_id"], 32)
+        if sid:
+            if sid in by_song_id:
+                _union(by_song_id[sid], idx)
+            else:
+                by_song_id[sid] = idx
+        tnorm = normalize_title(r["title"])
+        art_str = str(r["artist"] or "")
+        if tnorm and art_str.strip() and artist_matches(sub_name, art_str):
+            tvk = (tnorm, track_version_flags(str(r["title"] or ""), str(r["album"] or "")))
+            by_tv_key.setdefault(tvk, []).append(idx)
+
+    for idxs in by_tv_key.values():
+        if len(idxs) > 1:
+            sfs = {_storefront_from_ref_id(str(rows[i]["ref_id"])) for i in idxs} - {""}
+            if len(sfs) > 1:
+                first = idxs[0]
+                for other in idxs[1:]:
+                    _union(first, other)
+
+    groups: dict[int, list[Any]] = {}
+    for idx, r in enumerate(rows):
+        groups.setdefault(_find(idx), []).append(r)
+    return list(groups.values())
+
+
+def _item_matches_recording(r: Any, sub_name: str, target: dict[str, Any]) -> bool:
+    """Return True if subscription_items row ``r`` refers to the same recording as ``target``."""
+    t_isrc = clean_one_line(target.get("isrc"), 32).upper()
+    r_isrc = clean_one_line(r["isrc"], 32).upper()
+    if t_isrc and r_isrc and t_isrc == r_isrc:
+        return True
+    t_sid = clean_one_line(target.get("apple_song_id") or target.get("track_id"), 32)
+    r_sid = clean_one_line(r["apple_song_id"], 32)
+    if t_sid and r_sid and t_sid == r_sid:
+        return True
+    t_title_raw = str(target.get("title") or "")
+    t_album_raw = clean_one_line(target.get("album"), 300)
+    t_tnorm = normalize_title(t_title_raw)
+    r_tnorm = normalize_title(r["title"])
+    if not (t_tnorm and r_tnorm and t_tnorm == r_tnorm):
+        return False
+    if track_version_flags(t_title_raw, t_album_raw) != track_version_flags(str(r["title"] or ""), str(r["album"] or "")):
+        return False
+    t_artists = [str(target.get("album_artist") or ""), str(target.get("artist") or "")]
+    r_artist = str(r["artist"] or "")
+    return any(
+        ta.strip() and (artist_matches(ta, r_artist) or (sub_name and artist_matches(ta, sub_name)))
+        for ta in t_artists
+    )
+
+
+def is_recording_in_subscriptions(db: Database, target: dict[str, Any]) -> bool:
+    """Return True if ``target`` matches any existing subscription item."""
+    with db.read() as conn:
+        sub_map = {str(r["artist_id"]): str(r["name"] or "") for r in conn.execute("SELECT artist_id, name FROM subscriptions").fetchall()}
+        if not sub_map:
+            return False
+        rows = conn.execute(
+            "SELECT artist_id, ref_id, apple_song_id, isrc, title, artist, album FROM subscription_items"
+        ).fetchall()
+    return any(_item_matches_recording(r, sub_map.get(str(r["artist_id"]), ""), target) for r in rows)
+
+
+def mark_subscription_recording_skipped(db: Database, target: dict[str, Any]) -> list[str]:
+    """Set ``manual_override='skip'`` and ``state='skipped'`` on ALL subscription items in ``target``'s recording group.
+
+    Returns the list of affected ``artist_id``s.
+    """
+    with db.read() as conn:
+        sub_map = {str(r["artist_id"]): str(r["name"] or "") for r in conn.execute("SELECT artist_id, name FROM subscriptions").fetchall()}
+        if not sub_map:
+            return []
+        all_rows = conn.execute(
+            "SELECT artist_id, ref_id, apple_song_id, isrc, title, artist, album, manual_override, state FROM subscription_items"
+        ).fetchall()
+
+    by_artist: dict[str, list[Any]] = {}
+    for r in all_rows:
+        by_artist.setdefault(str(r["artist_id"]), []).append(r)
+
+    to_skip: list[tuple[str, str]] = []
+    affected_artists: set[str] = set()
+    for aid, rows in by_artist.items():
+        sub_name = sub_map.get(aid, "")
+        for group in _subscription_recording_groups(rows, sub_name):
+            if any(_item_matches_recording(r, sub_name, target) for r in group):
+                affected_artists.add(aid)
+                for r in group:
+                    to_skip.append((aid, str(r["ref_id"])))
+
+    if not to_skip:
+        return []
+    now = int(time.time())
+    with db.write() as conn:
+        conn.executemany(
+            """
+            UPDATE subscription_items
+            SET manual_override = 'skip', state = 'skipped', is_duplicate = 0, duplicate_of = '', updated_at = ?
+            WHERE artist_id = ? AND ref_id = ?
+            """,
+            [(now, aid, ref_id) for aid, ref_id in to_skip],
+        )
+    return sorted(affected_artists)
+
+
+def clear_subscription_recording_skip(db: Database, target: dict[str, Any]) -> list[str]:
+    """Clear ``manual_override='skip'`` on ALL subscription items in ``target``'s recording group.
+
+    Returns the list of affected ``artist_id``s.
+    """
+    with db.read() as conn:
+        sub_map = {str(r["artist_id"]): str(r["name"] or "") for r in conn.execute("SELECT artist_id, name FROM subscriptions").fetchall()}
+        if not sub_map:
+            return []
+        all_rows = conn.execute(
+            "SELECT artist_id, ref_id, apple_song_id, isrc, title, artist, album, manual_override, state FROM subscription_items"
+        ).fetchall()
+
+    by_artist: dict[str, list[Any]] = {}
+    for r in all_rows:
+        by_artist.setdefault(str(r["artist_id"]), []).append(r)
+
+    to_clear: list[tuple[str, str]] = []
+    affected_artists: set[str] = set()
+    for aid, rows in by_artist.items():
+        sub_name = sub_map.get(aid, "")
+        for group in _subscription_recording_groups(rows, sub_name):
+            if any(_item_matches_recording(r, sub_name, target) for r in group):
+                for r in group:
+                    if str(r["manual_override"] or "") == "skip":
+                        affected_artists.add(aid)
+                        to_clear.append((aid, str(r["ref_id"])))
+
+    if not to_clear:
+        return []
+    now = int(time.time())
+    with db.write() as conn:
+        conn.executemany(
+            """
+            UPDATE subscription_items
+            SET manual_override = '', updated_at = ?
+            WHERE artist_id = ? AND ref_id = ? AND manual_override = 'skip'
+            """,
+            [(now, aid, ref_id) for aid, ref_id in to_clear],
+        )
+    return sorted(affected_artists)
+
+
 class SubscriptionService:
     def __init__(
         self,
@@ -831,6 +1008,7 @@ class SubscriptionService:
             str(r[0])
             for r in conn.execute("SELECT ref_id FROM subscription_items WHERE artist_id = ?", (aid,)).fetchall()
         }
+        deleted_matcher = self.db.deleted_recording_matcher()
         added = 0
 
         def _upsert_track(alb: dict[str, Any], cid: str, tr: dict[str, Any], cats: list[str], is_single: int, is_comp: int) -> bool:
@@ -883,6 +1061,17 @@ class SubscriptionService:
 
             existing_refs.add(ref_id)
             init_ov = override_fn(cid, isrc, title, album_name, artist)
+            if not init_ov and deleted_matcher(
+                {
+                    "isrc": isrc,
+                    "apple_song_id": str(tr.get("apple_song_id") or ""),
+                    "title": title,
+                    "artist": artist,
+                    "album_artist": sub_name or artist,
+                    "album": album_name,
+                }
+            ):
+                init_ov = "skip"
             conn.execute(
                 """
                 INSERT INTO subscription_items (
@@ -1330,8 +1519,21 @@ class SubscriptionService:
 
         now = int(time.time())
         updated = 0
+        unskipped_items: list[dict[str, Any]] = []
         with self.db.write() as conn:
             for kind, target_id, ov in normalized:
+                if ov in ("allow", ""):
+                    if kind == "ref":
+                        rows = conn.execute(
+                            "SELECT isrc, apple_song_id, title, artist, album FROM subscription_items WHERE artist_id = ? AND ref_id = ?",
+                            (aid, target_id),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT isrc, apple_song_id, title, artist, album FROM subscription_items WHERE artist_id = ? AND album_id = ?",
+                            (aid, target_id),
+                        ).fetchall()
+                    unskipped_items.extend(dict(r) for r in rows)
                 if kind == "ref":
                     updated += conn.execute(
                         "UPDATE subscription_items SET manual_override = ?, updated_at = ? WHERE artist_id = ? AND ref_id = ?",
@@ -1342,6 +1544,9 @@ class SubscriptionService:
                         "UPDATE subscription_items SET manual_override = ?, updated_at = ? WHERE artist_id = ? AND album_id = ?",
                         (ov, now, aid, target_id),
                     ).rowcount
+
+        for it in unskipped_items:
+            self.db.clear_deleted_recording(it)
 
         self._prune_and_reconcile(aid)
         return {"updated": int(updated), "subscription": self._get_subscription_summary(aid)}

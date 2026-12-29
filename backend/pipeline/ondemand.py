@@ -643,6 +643,7 @@ class OnDemandStreamService:
             return
         if (
             self.find_local({"apple_song_id": adam_id})
+            or self.db.is_recording_deleted({"apple_song_id": adam_id})
             or self.streams.find([("id", adam_id)], include_failed=True)
             or self.queue.has_active_job({"apple_song_id": adam_id})
         ):
@@ -656,6 +657,7 @@ class OnDemandStreamService:
             return
         if (
             self.find_local(song)
+            or self.db.is_recording_deleted(song)
             or self.streams.find(recording_keys(song), include_failed=True)
             or self.queue.has_active_job(song)
         ):
@@ -858,7 +860,7 @@ class OnDemandStreamService:
             if not song_id.startswith("am-song-"):
                 continue
             song = self.lookup_song(song_id.removeprefix("am-song-"), ctx.storefront)
-            if self.find_local(song):
+            if self.find_local(song) or self.db.is_recording_deleted(song):
                 continue
             # Only a job actively downloading counts as on its way; queued auto-completion jobs are claimed by prefetch.
             if not self.streams.find(recording_keys(song)) and not self.queue.has_active_job(song, running_only=True):
@@ -868,7 +870,7 @@ class OnDemandStreamService:
                 return
 
     def _prefetch(self, song: dict[str, Any], user: dict[str, Any]) -> None:
-        if self._stopping or not self._quota_allows(self.queue.current_settings()):
+        if self._stopping or not self._quota_allows(self.queue.current_settings()) or self.db.is_recording_deleted(song):
             return
         try:
             self._fetch_remote(song["apple_song_id"], user=user, meta_hint=song, source="prefetch")
@@ -924,7 +926,12 @@ class OnDemandStreamService:
         if current is None:
             current = next((i for i, t in enumerate(tracks) if playing.intersection(song_keys(t))), -1)
         following = tracks[current + 1 :] + tracks[: max(current, 0)]
-        missing = [t for t, row in zip(following, match_library_tracks(self.db, following)) if not row]
+        deleted_matcher = self.db.deleted_recording_matcher()
+        missing = [
+            t
+            for t, row in zip(following, match_library_tracks(self.db, following))
+            if not row and not deleted_matcher(t)
+        ]
         result = self.queue.enqueue_batch(
             [{**t, "source": "album_autocomplete"} for t in missing], user_id=user["id"], priority=AUTOCOMPLETE_PRIORITY
         )

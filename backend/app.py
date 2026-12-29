@@ -277,6 +277,7 @@ class AuretoneRuntime:
         self.queue = JobQueueWorker(self.db, cfg, self.pool, self.amp, self.hiro, self.scanner)
         self.subs = SubscriptionService(self.db, self.pool, self.amp, self.queue)
         self.queue.auto_sync = self.subs.run_auto_sync
+        self.queue.reconcile_subscription = self.subs._prune_and_reconcile
         self.region_upgrade = RegionUpgradeService(self.db, self.pool, self.amp, self.queue)
         self.queue.region_upgrade = self.region_upgrade.run_once
         self.ondemand = OnDemandStreamService(self.db, cfg, self.pool, self.amp, self.queue)
@@ -612,6 +613,21 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
         from backend.pipeline.trash import trash_dir_stats
 
         return {"ok": True, **trash_dir_stats(rt.cfg.trash_dir)}
+
+    @app.post("/api/system/trash/empty")
+    def system_trash_empty(_admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        from backend.pipeline.trash import empty_auretone_trash
+
+        if rt.queue.has_running_replacement_job():
+            raise HTTPException(
+                status_code=409,
+                detail="当前有音质替换或洗版任务正在运行，为避免误删正在使用的备份，请稍后再清空回收站",
+            )
+        try:
+            res = empty_auretone_trash(rt.cfg.trash_dir)
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return {"ok": True, **res}
 
     @app.get("/api/auth/status")
     def auth_status(user: dict[str, Any] | None = Depends(get_optional_user)) -> dict[str, Any]:
@@ -1080,6 +1096,25 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="曲目不存在")
         source, text = read_track_lyrics(rt.cfg.music_dir, row)
         return {"ok": True, "source": source, "lyrics": text}
+
+    @app.get("/api/library/tracks/{track_id}/delete-info")
+    def library_track_delete_info(
+        track_id: str,
+        _admin: dict[str, Any] = Depends(require_admin),
+    ) -> dict[str, Any]:
+        return {"ok": True, **rt.audit.delete_track_info(track_id)}
+
+    @app.delete("/api/library/tracks/{track_id}")
+    def delete_library_track(
+        track_id: str,
+        _admin: dict[str, Any] = Depends(require_admin),
+    ) -> dict[str, Any]:
+        with rt.db.read() as conn:
+            exists = conn.execute("SELECT 1 FROM tracks WHERE id = ?", (track_id,)).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="曲目不存在")
+        res = rt.audit.trash_tracks([track_id])
+        return {"ok": True, "track_id": track_id, **res}
 
     @app.get("/api/covers/{cover_hash}")
     def get_cover(cover_hash: str, _user: dict[str, Any] = Depends(require_user)):

@@ -151,6 +151,68 @@ function qualityPillHtml(t) {
   return t.codec ? `<span class="pill neutral">${esc(t.codec.toUpperCase())}</span>` : "";
 }
 
+let _activeTrackMenu = null;
+function closeTrackMoreMenu() {
+  if (_activeTrackMenu) {
+    _activeTrackMenu.remove();
+    _activeTrackMenu = null;
+  }
+}
+document.addEventListener("click", (ev) => {
+  if (_activeTrackMenu && !_activeTrackMenu.contains(ev.target)) closeTrackMoreMenu();
+});
+window.addEventListener("resize", closeTrackMoreMenu);
+
+function openTrackMoreMenu(anchorBtn, track, onDelete) {
+  closeTrackMoreMenu();
+  const menu = document.createElement("div");
+  menu.className = "track-more-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML = `
+    <button type="button" role="menuitem" data-more-edit>编辑标签与路径</button>
+    <button type="button" role="menuitem" class="danger" data-more-delete>删除曲目</button>
+  `;
+  document.body.appendChild(menu);
+  const rect = anchorBtn.getBoundingClientRect();
+  const menuW = Math.max(menu.offsetWidth, 136);
+  const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, rect.right - menuW));
+  const top = Math.min(window.innerHeight - menu.offsetHeight - 8, rect.bottom + 4);
+  menu.style.left = `${left}px`;
+  menu.style.top = `${Math.max(8, top)}px`;
+  menu.querySelector("[data-more-edit]").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    closeTrackMoreMenu();
+    openTrackEditModal(track);
+  });
+  menu.querySelector("[data-more-delete]").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    closeTrackMoreMenu();
+    onDelete();
+  });
+  _activeTrackMenu = menu;
+}
+
+let _pendingDeleteCtx = null;
+
+function openTrackDeleteModal(track, { container = null, tracks = null } = {}) {
+  _pendingDeleteCtx = { track, container, tracks };
+  $("delTrackTitle").textContent = track.title || "";
+  $("delTrackArtist").textContent = [track.artist, track.album].filter(Boolean).join(" · ");
+  const noteEl = $("delTrackRedownloadNote");
+  noteEl.classList.toggle("hidden", !track.album);
+  $("trackDeleteMsg").textContent = "";
+  $("trackDeleteConfirm").disabled = false;
+  $("trackDeleteConfirm").textContent = "确认删除";
+  $("trackDeleteModal").classList.remove("hidden");
+
+  apiFetch(`/api/library/tracks/${encodeURIComponent(track.id)}/delete-info`)
+    .then((info) => {
+      if (!_pendingDeleteCtx || _pendingDeleteCtx.track.id !== track.id) return;
+      noteEl.classList.toggle("hidden", !info.suppresses_redownload);
+    })
+    .catch(() => {});
+}
+
 function renderTrackList(container, tracks, { showAlbum = true, context = "playlist" } = {}) {
   container.innerHTML = "";
   if (!tracks.length) {
@@ -177,10 +239,15 @@ function renderTrackList(container, tracks, { showAlbum = true, context = "playl
       <div>${qualityPillHtml(t)}</div>
       <div class="tr-actions">
         <button class="icon-btn fav-btn ${loved ? "loved" : ""}" data-fav-id="${esc(t.id)}" type="button" title="收藏">${loved ? "♥" : "♡"}</button>
-        ${isAdmin ? `<button class="icon-btn" data-edit-track type="button" title="编辑标签与路径">✎</button>` : ""}
+        ${isAdmin ? `
+          <button class="icon-btn tr-admin-inline" data-edit-track type="button" title="编辑标签与路径" aria-label="编辑标签与路径">✎</button>
+          <button class="icon-btn tr-admin-inline tr-del-btn" data-delete-track type="button" title="删除曲目" aria-label="删除曲目">🗑</button>
+          <button class="icon-btn tr-more-btn" data-track-more type="button" title="更多操作" aria-label="更多操作">⋯</button>
+        ` : ""}
       </div>
       <div class="tr-dur">${fmtDurationMs(t.duration_ms)}</div>
     `;
+    const triggerDelete = () => openTrackDeleteModal(t, { container, tracks });
     row.addEventListener("click", (ev) => {
       if (ev.target.closest("[data-fav-id]")) {
         ev.stopPropagation();
@@ -192,7 +259,19 @@ function renderTrackList(container, tracks, { showAlbum = true, context = "playl
         openTrackEditModal(t);
         return;
       }
-      player.playList(tracks, idx, context);
+      if (ev.target.closest("[data-delete-track]")) {
+        ev.stopPropagation();
+        triggerDelete();
+        return;
+      }
+      const moreBtn = ev.target.closest("[data-track-more]");
+      if (moreBtn) {
+        ev.stopPropagation();
+        openTrackMoreMenu(moreBtn, t, triggerDelete);
+        return;
+      }
+      const liveIdx = tracks.findIndex((x) => x.id === t.id);
+      player.playList(tracks, liveIdx >= 0 ? liveIdx : idx, context);
     });
     container.appendChild(row);
   });
@@ -251,8 +330,11 @@ async function loadVersionInfo() {
 async function loadTrashInfo() {
   setInfoValue("sysTrashPath", "获取中…", true);
   setInfoValue("sysTrashUsage", "获取中…", true);
+  const emptyBtn = $("emptyTrashBtn");
+  if (emptyBtn) emptyBtn.disabled = true;
   try {
     const info = await apiFetch("/api/system/trash");
+    state.trashInfo = info;
     const pathText = info.writable === false ? `${info.path}（目录不可写）` : info.path;
     setInfoValue("sysTrashPath", pathText || "未知", !info.path || info.writable === false);
     let usageText = "0 B（空）";
@@ -262,7 +344,9 @@ async function loadTrashInfo() {
       usageText = `${fmtBytes(info.total_bytes || 0)}（${Number(info.file_count)} 个文件）`;
     }
     setInfoValue("sysTrashUsage", usageText, false);
+    if (emptyBtn) emptyBtn.disabled = Number(info.clearable_count || 0) <= 0;
   } catch (_) {
+    state.trashInfo = null;
     setInfoValue("sysTrashPath", "暂时无法获取", true);
     setInfoValue("sysTrashUsage", "暂时无法获取", true);
   }
@@ -3512,12 +3596,30 @@ async function renderSettings(root) {
         <div class="info-row"><dt>Auretone 版本</dt><dd id="sysAuretoneVersion"></dd></div>
         <div class="info-row"><dt>Hiro 引擎版本</dt><dd id="sysHiroVersion"></dd></div>
         <div class="info-row"><dt>回收站目录</dt><dd id="sysTrashPath"></dd></div>
-        <div class="info-row"><dt>回收站占用</dt><dd id="sysTrashUsage"></dd></div>
+        <div class="info-row">
+          <dt>回收站占用</dt>
+          <dd class="sys-trash-row">
+            <span id="sysTrashUsage"></span>
+            <button class="btn btn-sm btn-danger-ghost" id="emptyTrashBtn" type="button" disabled>清空回收站</button>
+          </dd>
+        </div>
       </dl>
     </div>
   `;
   loadVersionInfo();
   loadTrashInfo();
+
+  $("emptyTrashBtn").addEventListener("click", () => {
+    const info = state.trashInfo;
+    if (!info || Number(info.clearable_count || 0) <= 0) return;
+    const countLabel = info.truncated ? `至少 ${Number(info.clearable_count)}` : String(Number(info.clearable_count));
+    const sizeLabel = info.truncated ? `≥ ${fmtBytes(info.clearable_bytes || 0)}` : fmtBytes(info.clearable_bytes || 0);
+    $("emptyTrashSummary").textContent = `确认永久删除回收站中的 ${countLabel} 个文件（共 ${sizeLabel}）？`;
+    $("emptyTrashMsg").textContent = "";
+    $("emptyTrashConfirm").disabled = false;
+    $("emptyTrashConfirm").textContent = "确认清空";
+    $("emptyTrashModal").classList.remove("hidden");
+  });
 
   renderAccountList(accRes.accounts);
 
@@ -4500,6 +4602,67 @@ function bindGlobalEvents() {
       msg.textContent = err.message;
     } finally {
       $("trackEditSave").disabled = false;
+    }
+  });
+
+  // Single-track delete confirmation modal
+  const closeDeleteModal = () => {
+    $("trackDeleteModal").classList.add("hidden");
+    _pendingDeleteCtx = null;
+  };
+  $("trackDeleteClose").addEventListener("click", closeDeleteModal);
+  $("trackDeleteCancel").addEventListener("click", closeDeleteModal);
+  $("trackDeleteConfirm").addEventListener("click", async () => {
+    if (!_pendingDeleteCtx) return;
+    const { track, container, tracks } = _pendingDeleteCtx;
+    const msg = $("trackDeleteMsg");
+    const btn = $("trackDeleteConfirm");
+    msg.textContent = "";
+    btn.disabled = true;
+    btn.textContent = "删除中…";
+    try {
+      await apiFetch(`/api/library/tracks/${encodeURIComponent(track.id)}`, { method: "DELETE" });
+      player.removeTrack(track.id);
+      state.favorites.delete(track.id);
+      if (Array.isArray(tracks)) {
+        const idx = tracks.findIndex((x) => x.id === track.id);
+        if (idx >= 0) tracks.splice(idx, 1);
+      }
+      if (container) {
+        const row = container.querySelector(`.track-row[data-track-id="${CSS.escape(track.id)}"]`);
+        if (row) row.remove();
+        if (!container.querySelector(".track-row")) {
+          container.innerHTML = `<div class="empty-state">暂无曲目</div>`;
+        }
+      }
+      closeDeleteModal();
+      toast(`已删除「${track.title}」，文件已移入回收站`, "ok");
+    } catch (err) {
+      msg.textContent = err.message;
+      btn.disabled = false;
+      btn.textContent = "确认删除";
+    }
+  });
+
+  // Empty trash confirmation modal
+  const closeEmptyTrashModal = () => $("emptyTrashModal").classList.add("hidden");
+  $("emptyTrashClose").addEventListener("click", closeEmptyTrashModal);
+  $("emptyTrashCancel").addEventListener("click", closeEmptyTrashModal);
+  $("emptyTrashConfirm").addEventListener("click", async () => {
+    const msg = $("emptyTrashMsg");
+    const btn = $("emptyTrashConfirm");
+    msg.textContent = "";
+    btn.disabled = true;
+    btn.textContent = "清空中…";
+    try {
+      const r = await apiFetch("/api/system/trash/empty", { method: "POST" });
+      closeEmptyTrashModal();
+      toast(`已清空回收站：删除 ${Number(r.deleted_files || 0)} 个文件，释放 ${fmtBytes(r.freed_bytes || 0)}`, "ok");
+      loadTrashInfo();
+    } catch (err) {
+      msg.textContent = err.message;
+      btn.disabled = false;
+      btn.textContent = "确认清空";
     }
   });
 }

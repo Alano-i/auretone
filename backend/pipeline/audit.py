@@ -602,9 +602,32 @@ class LibraryAuditService:
             prepared.append(payload)
         return self.queue.enqueue_batch(prepared, user_id=user_id, priority=80)
 
-    # ---- Module ②: Safe duplicate cleanup to trash directory --------------
+    # ---- Module ②: Safe duplicate cleanup & single-track deletion ---------
+
+    def delete_track_info(self, track_id: str) -> dict[str, Any]:
+        """Return confirmation details for deleting a single track."""
+        from backend.apple.subscriptions import is_recording_in_subscriptions
+
+        with self.db.read() as conn:
+            row = conn.execute("SELECT * FROM tracks WHERE id = ?", (track_id,)).fetchone()
+        if not row:
+            raise AuditError("not_found", "曲目不存在", 404)
+        track = dict(row)
+        in_sub = is_recording_in_subscriptions(self.db, track)
+        in_album = bool(str(track.get("album") or "").strip())
+        return {
+            "id": track["id"],
+            "title": track["title"],
+            "artist": track["artist"],
+            "album": track["album"],
+            "in_subscription": in_sub,
+            "in_album": in_album,
+            "suppresses_redownload": in_sub or in_album,
+        }
 
     def trash_tracks(self, track_ids: list[str]) -> dict[str, Any]:
+        from backend.apple.subscriptions import mark_subscription_recording_skipped
+
         clean_ids = list(dict.fromkeys(str(tid).strip() for tid in track_ids if str(tid).strip()))
         if not clean_ids:
             raise AuditError("empty_selection", "请选择需要移入回收站的曲目")
@@ -615,9 +638,9 @@ class LibraryAuditService:
 
         with self.db.read() as conn:
             placeholders = ",".join("?" for _ in clean_ids)
-            rows = [dict(r) for r in conn.execute(f"SELECT id, file_path, file_size FROM tracks WHERE id IN ({placeholders})", clean_ids).fetchall()]
+            rows = [dict(r) for r in conn.execute(f"SELECT * FROM tracks WHERE id IN ({placeholders})", clean_ids).fetchall()]
 
-        removed_ids: list[str] = []
+        removed_rows: list[dict[str, Any]] = []
         try:
             for r in rows:
                 fpath = (music_root / r["file_path"]).resolve()
@@ -632,15 +655,61 @@ class LibraryAuditService:
                     if moved:
                         freed_bytes += sz
                         trash_paths.append(moved.name)
-                removed_ids.append(r["id"])
+                removed_rows.append(r)
                 trashed += 1
         finally:
-            if removed_ids:
+            if removed_rows:
+                now = int(time.time())
+                removed_ids = [r["id"] for r in removed_rows]
                 with self.db.write() as conn:
                     for rid in removed_ids:
                         conn.execute("DELETE FROM tracks WHERE id = ?", (rid,))
+                        # Cancel any queued replacement jobs targeting this deleted track.
+                        conn.execute(
+                            """
+                            UPDATE jobs
+                            SET status = 'cancelled', error = '目标曲目已删除', updated_at = ?
+                            WHERE status = 'queued'
+                              AND json_extract(payload_json, '$.replace_track_id') = ?
+                            """,
+                            (now, rid),
+                        )
 
-        return {"trashed": trashed, "freed_bytes": freed_bytes, "trash_files": trash_paths}
+        # Suppress automatic re-downloads ONLY when no copy of the same recording remains in the library
+        # (so duplicate cleanup keeping a higher-res copy never marks the recording as deleted).
+        suppressed = 0
+        affected_artists: set[str] = set()
+        for r in removed_rows:
+            still_present = self.queue.find_existing_track(
+                {
+                    "isrc": r.get("isrc"),
+                    "apple_song_id": r.get("apple_song_id"),
+                    "title": r.get("title"),
+                    "artist": r.get("artist"),
+                    "album_artist": r.get("album_artist"),
+                    "album": r.get("album"),
+                }
+            )
+            if still_present is not None:
+                continue
+            self.db.record_deleted_recording(r)
+            suppressed += 1
+            for aid in mark_subscription_recording_skipped(self.db, r):
+                affected_artists.add(aid)
+
+        if affected_artists and self.queue.reconcile_subscription:
+            for aid in sorted(affected_artists):
+                try:
+                    self.queue.reconcile_subscription(aid)
+                except Exception:
+                    logger.debug("Reconciling subscription %s after trash_tracks failed", aid)
+
+        return {
+            "trashed": trashed,
+            "freed_bytes": freed_bytes,
+            "trash_files": trash_paths,
+            "suppressed_recordings": suppressed,
+        }
 
     # ---- Module ③: Light metadata editor + optional path normalization ----
 

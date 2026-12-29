@@ -223,6 +223,40 @@ export class AuretonePlayer {
     this._loadCurrent();
   }
 
+  /** Remove a deleted track from the queue; advance or stop cleanly if it is currently playing. */
+  removeTrack(trackId) {
+    if (!trackId) return;
+    const wasCurrent = Boolean(this.currentTrack && this.currentTrack.id === trackId);
+    const wasPlaying = !this.audio.paused;
+    for (let i = this.queue.length - 1; i >= 0; i -= 1) {
+      if (this.queue[i].id === trackId) {
+        this.queue.splice(i, 1);
+        if (i < this.index) this.index -= 1;
+      }
+    }
+    if (wasCurrent) {
+      if (this.queue.length > 0) {
+        if (this.index < 0 || this.index >= this.queue.length) this.index = 0;
+        this._loadCurrent();
+        if (!wasPlaying) this.audio.pause();
+      } else {
+        this.audio.pause();
+        this.audio.removeAttribute("src");
+        this.audio.load();
+        this.currentTrack = null;
+        this.index = -1;
+        this.lyricsData = { timed: false, lines: [] };
+        this.activeLyricIdx = -1;
+        this._renderNowPlaying();
+        this._renderLyrics();
+        this._renderQueueDrawer();
+        this.onStateChange();
+      }
+    } else {
+      this._renderQueueDrawer();
+    }
+  }
+
   async _loadCurrent() {
     const track = this.queue[this.index];
     if (!track) return;

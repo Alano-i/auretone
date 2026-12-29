@@ -107,6 +107,7 @@ class JobQueueWorker:
         self._auto_sync_thread: threading.Thread | None = None
         self.region_upgrade: Callable[[threading.Event], None] | None = None
         self._region_upgrade_thread: threading.Thread | None = None
+        self.reconcile_subscription: Callable[[str | None], int] | None = None
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -475,11 +476,40 @@ class JobQueueWorker:
             row = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
         return bool(row) and row["status"] == "running"
 
+    def has_running_replacement_job(self) -> bool:
+        """True if any track replacement job (upgrade/audit/lyrics refresh) is actively running."""
+        with self.db.read() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM jobs
+                WHERE status = 'running'
+                  AND COALESCE(json_extract(payload_json, '$.replace_track_id'), '') != ''
+                LIMIT 1
+                """
+            ).fetchone()
+        return row is not None
+
+    def clear_deleted_recording(self, item: dict[str, Any]) -> None:
+        """Clear deletion suppression and subscription manual_override='skip' when a user explicitly requests a song."""
+        from backend.apple.subscriptions import clear_subscription_recording_skip
+
+        if hasattr(self.db, "clear_deleted_recording"):
+            self.db.clear_deleted_recording(item)
+        affected_artists = clear_subscription_recording_skip(self.db, item)
+        if affected_artists and self.reconcile_subscription:
+            for aid in affected_artists:
+                try:
+                    self.reconcile_subscription(aid)
+                except Exception:
+                    logger.debug("Reconciling subscription %s after clear_deleted_recording failed", aid)
+
     def claim_song(self, payload: dict[str, Any], *, user_id: str, priority: int) -> tuple[str, bool]:
         """Reserve a song for an immediate download outside the queue: (job ID, whether the caller has to run it).
 
         If the song is being downloaded already, that job's ID is returned. A job still waiting in the queue is taken over.
         """
+        if payload.get("source") not in AUTOMATIC_SOURCES:
+            self.clear_deleted_recording(payload)
         now = int(time.time())
         with self.db.write() as conn:
             jobs = self._active_jobs_of(conn, payload)
@@ -573,6 +603,12 @@ class JobQueueWorker:
         now = int(time.time())
         queued_ids: list[str] = []
         skipped = 0
+        deleted_matcher = (
+            self.db.deleted_recording_matcher()
+            if hasattr(self.db, "deleted_recording_matcher")
+            else (lambda _it: False)
+        )
+        to_clear_deleted: list[dict[str, Any]] = []
         with self.db.write() as conn:
             active: set[tuple[str, str]] = set()
             automatic: dict[tuple[str, str], str] = {}  # songs waiting in jobs nobody asked for explicitly
@@ -590,10 +626,16 @@ class JobQueueWorker:
                 keys = self._dedupe_keys(raw)
                 # An upgrade is only a repeat of the same upgrade: the song it replaces is in the library anyway.
                 upgrade = bool(raw.get("replace_track_id"))
+                is_auto = raw.get("source") in AUTOMATIC_SOURCES
+                if is_auto and not upgrade and deleted_matcher(raw):
+                    skipped += 1
+                    continue
+                if not is_auto and not upgrade:
+                    to_clear_deleted.append(raw)
                 repeated = active.intersection(k for k in keys if k[0] == "replace" or not upgrade)
                 if repeated or (not upgrade and self.find_existing_track(raw)):
                     waiting = next((automatic[k] for k in keys if k in automatic), None)
-                    if waiting and not upgrade and raw.get("source") not in AUTOMATIC_SOURCES:  # now it is asked for
+                    if waiting and not upgrade and not is_auto:  # now it is asked for
                         conn.execute(
                             "UPDATE jobs SET priority = MIN(priority, ?), payload_json = json_set(payload_json, '$.source', ?), "
                             "scheduled_at = ?, updated_at = ? WHERE id = ?",
@@ -614,6 +656,8 @@ class JobQueueWorker:
                     (jid, int(priority), user_id, json.dumps(raw, ensure_ascii=False), now, now, now),
                 )
                 queued_ids.append(jid)
+        for item in to_clear_deleted:
+            self.clear_deleted_recording(item)
         if queued_ids:
             self._wake.set()
         return {"queued": len(queued_ids), "skipped": skipped, "job_ids": queued_ids}
@@ -990,6 +1034,13 @@ class JobQueueWorker:
                         note="磁盘文件与索引不一致，待扫盘后重检",
                     )
                 return {"ok": True, **res}
+        elif replace_track_id:
+            with self.db.read() as conn:
+                old_exists = conn.execute("SELECT 1 FROM tracks WHERE id = ?", (replace_track_id,)).fetchone()
+            if not old_exists:
+                res = {"action": "aborted_missing_target", "replaced_track_id": replace_track_id}
+                self._mark_succeeded(job_id, "", res)
+                return {"ok": True, **res}
 
         # Enforce strict storefront and primary quota reserve BEFORE incrementing attempts or touching Hiro.
         preferred_sf = strict_sf or str(payload.get("storefront") or "").upper()
@@ -1233,6 +1284,12 @@ class JobQueueWorker:
                     raw_old = conn.execute("SELECT * FROM tracks WHERE id = ?", (replace_track_id,)).fetchone()
                 old_row = dict(raw_old) if raw_old else None
                 old_file = resolve_music_file(self.cfg.music_dir, old_row["file_path"]) if old_row else None
+
+                # If the replacement target track was deleted while this job was running, never re-install it.
+                if not old_row:
+                    res = {"action": "aborted_missing_target", "replaced_track_id": replace_track_id}
+                    self._mark_succeeded(job_id, winning_acc["id"], res)
+                    return {"ok": True, **res}
 
                 # Abort safely if original track was deleted, moved, or concurrently modified during download.
                 if source.preserve_existing_identity or source.job_source == "auto_region_upgrade":
