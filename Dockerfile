@@ -30,8 +30,10 @@ RUN pip install --no-cache-dir -r /app/requirements.txt \
 ARG AURETONE_VERSION=0.8.2
 ENV AURETONE_VERSION=${AURETONE_VERSION}
 LABEL org.opencontainers.image.title="Auretone" \
+      org.opencontainers.image.licenses="AGPL-3.0-only" \
       org.opencontainers.image.version="${AURETONE_VERSION}"
 
+COPY LICENSE /app/LICENSE
 COPY backend /app/backend
 COPY frontend /app/frontend
 

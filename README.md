@@ -94,3 +94,9 @@ docker compose up -d
 ```
 
 > 如需从源码自行构建镜像，克隆本仓库后运行 `docker compose up -d --build` 即可。
+
+## 许可证
+
+Auretone 以 [GNU Affero General Public License v3.0](LICENSE)（`AGPL-3.0-only`）发布：可以自由使用、修改和再分发；分发修改版，或把修改版作为网络服务提供给他人使用时，需要以同样的许可证公开对应源码。向本仓库提交贡献即表示同意以同一许可证授权。
+
+Docker 镜像中包含未经修改的 [Hiro](https://github.com/SyngUp/Hiro)（AGPL-3.0），所用的确切版本见 [Dockerfile](Dockerfile) 中的 `HIRO_REF`。
