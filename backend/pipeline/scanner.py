@@ -591,7 +591,7 @@ class LibraryScanner:
 
         先全部移到临时 ID 再移到新 ID，两首歌互换文件名时才不会混在一起；新曲目已有的收藏等不重复添加。
         """
-        moves = [(f"moving:{old}", old, new) for old, new in pairs if old and new and old != new]
+        moves = [(f"moving:{old}", old, new) for old, new in dict(pairs).items() if old and new and old != new]
         if not moves:
             return
         if not conn.in_transaction:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Any, Iterator
@@ -344,3 +345,44 @@ def test_interrupted_conflict_rename_keeps_same_name_in_another_format(
     with rt.db.read() as conn:
         isrc = {Path(r["file_path"]).name: r["isrc"] for r in conn.execute("SELECT file_path, isrc FROM tracks").fetchall()}
     assert (isrc[names[0]], isrc[names[1]]) == ("TWK970701501", "TWK970799999")
+
+
+def test_symlink_to_a_replaced_song_does_not_break_the_scan(lib: tuple[Any, Path]) -> None:
+    rt, album = lib
+    _add_songs(album)
+    song, second = album / "01 - 歌1.flac", album / "01 - 歌1 (2).flac"
+    (album / "99 - 链接.flac").symlink_to(song)
+    rt.scanner.scan()
+    _attach_userdata(rt, "歌1")
+    shutil.copy2(song, second)
+    rt.scanner.scan()
+    _write_tagged_flac(song, title="歌1", isrc="TWK970700001", apple_song_id="88000")
+    rt.scanner.scan()
+    assert _userdata_files(rt) == [second.name] * 3
+
+
+def test_target_deleted_while_scanning_keeps_userdata_for_the_next_scan(
+    lib: tuple[Any, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt, album = lib
+    _add_songs(album)
+    old, new = album / "01 - 歌1.flac", album / "01. 歌1.flac"
+    rt.scanner.scan()
+    _attach_userdata(rt, "歌1")
+    shutil.copy2(old, new)
+    rt.scanner.scan(auto=True)
+    old.unlink()
+
+    real = scanner_mod.load_disk_tombstones
+
+    def delete_target_meanwhile(root: Path) -> Any:
+        with rt.db.write() as conn:
+            conn.execute("DELETE FROM tracks WHERE file_path = ?", (_rel(rt, new),))
+        return real(root)
+
+    monkeypatch.setattr(scanner_mod, "load_disk_tombstones", delete_target_meanwhile)
+    with pytest.raises(sqlite3.IntegrityError):
+        rt.scanner.scan(auto=True)
+    monkeypatch.setattr(scanner_mod, "load_disk_tombstones", real)
+    rt.scanner.scan(auto=True)
+    assert _userdata_files(rt) == [new.name] * 3
