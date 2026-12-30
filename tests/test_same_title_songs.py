@@ -208,6 +208,26 @@ def test_replacing_one_song_never_writes_over_another(env: Env) -> None:
     assert (env.music / ALBUM_DIR / BASE).read_bytes() == before
 
 
+@pytest.mark.parametrize("old_name", [BASE, "测试歌手 - 同名歌.m4a"])
+def test_a_failed_replacement_brings_back_the_old_lyrics(env: Env, monkeypatch: pytest.MonkeyPatch, old_name: str) -> None:
+    env.rt.db.set_setting("write_lrc", True)
+    env.lyrics = "[00:01.00]新词\n"
+    old = _flac(env.music / ALBUM_DIR / old_name, 30, isrc=FULL["isrc"])
+    old.with_suffix(".lrc").write_text("[00:01.00]旧词\n", encoding="utf-8")
+    env.rt.scanner.scan()
+    before = old.read_bytes()
+    track_id = env.tracks()[old_name]["id"]
+
+    def fail(_path: Path) -> dict[str, Any]:
+        raise RuntimeError("index failed")
+
+    monkeypatch.setattr(env.rt.scanner, "index_single_file", fail)
+    assert env.run(FULL, replace_track_id=track_id)["ok"] is False
+    assert sorted(p.name for p in old.parent.iterdir()) == sorted([old_name, old.with_suffix(".lrc").name])
+    assert old.read_bytes() == before
+    assert old.with_suffix(".lrc").read_text(encoding="utf-8") == "[00:01.00]旧词\n"
+
+
 def test_a_failed_replacement_removes_only_its_own_files(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     env.rt.db.set_setting("write_lrc", True)
     env.lyrics = "[00:01.00]新词\n"
@@ -268,6 +288,7 @@ def test_a_song_of_unknown_length_does_not_make_two_songs_copies_of_each_other(e
 def test_only_songs_of_the_same_name_wait_for_each_other(env: Env) -> None:
     lock = env.rt.queue.install_lock
     assert lock(env.music / ALBUM_DIR / BASE) is lock(env.music / ALBUM_DIR / SECOND)
+    assert lock(env.music / ALBUM_DIR / "歌 (2024).flac") is lock(env.music / ALBUM_DIR / "歌 (2024) (2).flac")
     assert len({id(lock(env.music / ALBUM_DIR / f"歌{n}.flac")) for n in range(40)}) > 10
 
 

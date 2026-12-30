@@ -864,7 +864,7 @@ class JobQueueWorker:
 
     def install_lock(self, path: Path) -> threading.Lock:
         """Hold while choosing the file name of a song and putting it there; "x.flac" and "x (2).flac" share a lock."""
-        name = re.sub(r" \(\d+\)$", "", path.stem)
+        name = re.sub(r"( \(\d+\))+$", "", path.stem)  # all of them, as a title may end in "(2024)" itself
         return self._install_locks[hash((path.parent.name, name)) % len(self._install_locks)]
 
     def _backup_file_to_trash(self, audio_path: Path, *, tag: str) -> Path:
@@ -1601,8 +1601,6 @@ class JobQueueWorker:
                     if same_path and trash_backup and trash_backup.is_file():
                         try:
                             atomic_install_track(trash_backup, old_file, write_lrc=False)
-                            if trash_lrc_backup:
-                                atomic_install_track(trash_lrc_backup, old_file.with_suffix(".lrc"), write_lrc=False)
                         except OSError:
                             pass
                     elif not same_path:
@@ -1611,6 +1609,11 @@ class JobQueueWorker:
                                 created.unlink(missing_ok=True)
                             except OSError:
                                 pass
+                    if trash_lrc_backup:  # the new lyrics may have been written over the old ones
+                        try:
+                            atomic_install_track(trash_lrc_backup, old_file.with_suffix(".lrc"), write_lrc=False)
+                        except OSError:
+                            pass
                     raise
 
             if replace_track_id:
