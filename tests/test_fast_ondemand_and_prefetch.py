@@ -1289,19 +1289,27 @@ def test_first_time_client_scrobble_after_stream_cancels_pending_stream_timers(
 def test_non_scrobbling_client_still_triggers_prefetch_and_completion_after_delay(
     fast: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    clock = _FakeTimerClock(monkeypatch)
     monkeypatch.setattr(ondemand_module, "STREAM_CONFIRM_DELAY_SECS", 0.15)
     monkeypatch.setattr(ondemand_module, "ALBUM_COMPLETE_DWELL_SECS", 0.15)
     configure(fast, ondemand_prefetch_count=1, auto_complete_album_mode="album_only")
 
     open_album(fast, "601")
     play(fast, "60101", c="SilentPlayer")
-    # Immediately after stream, delayed timer has not fired yet.
+    # Shortly after the stream, the delayed timer has not fired yet.
+    assert clock.advance(0.1) == 0
     settled(fast)
     assert jobs(fast, "prefetch") == [] and jobs(fast, "album_autocomplete") == []
 
-    # After STREAM_CONFIRM_DELAY_SECS + ALBUM_COMPLETE_DWELL_SECS, both prefetch and album completion fire.
-    until(lambda: songs_of(jobs(fast, "prefetch")) == ["60102"], timeout=5.0)
-    until(lambda: songs_of(jobs(fast, "album_autocomplete")) == ["60102", "60103", "60104", "60105"] or songs_of(jobs(fast, "album_autocomplete")) == ["60103", "60104", "60105"], timeout=5.0)
+    # After STREAM_CONFIRM_DELAY_SECS the next song is prefetched; the album still waits for the dwell time.
+    assert clock.advance(0.1) == 1
+    settled(fast)
+    assert songs_of(jobs(fast, "prefetch")) == ["60102"]
+    assert jobs(fast, "album_autocomplete") == []
+
+    # After ALBUM_COMPLETE_DWELL_SECS on top of that, the rest of the album follows.
+    assert clock.advance(0.1) == 0
+    assert clock.advance(0.1) == 1
     settled(fast)
     assert songs_of(jobs(fast, "prefetch")) == ["60102"]
     assert set(songs_of(jobs(fast, "album_autocomplete"))) >= {"60103", "60104", "60105"}
