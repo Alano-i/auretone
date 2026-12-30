@@ -246,7 +246,7 @@ def remove_matching_tombstones_batch(music_dir: Path, items: list[dict[str, Any]
                 data = json.loads(fp.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and any(tombstone_matches_item(data, it) for it in items):
                     matched = True
-            except (OSError, json.JSONDecodeError):
+            except (OSError, ValueError):  # ValueError 含 JSON 格式错误和非 UTF-8 内容
                 continue
         if matched:
             try:
@@ -284,7 +284,7 @@ def load_disk_tombstones(music_dir: Path) -> dict[str, dict[str, Any]]:
             conflict_files.append(fp)
         try:
             data = json.loads(fp.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):  # ValueError 含 JSON 格式错误和非 UTF-8 内容
             continue
         if not isinstance(data, dict):
             continue

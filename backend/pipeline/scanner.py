@@ -44,6 +44,9 @@ logger = logging.getLogger(__name__)
 
 _TIER_SCORES = {"HIRES": 3, "LOSSLESS": 2, "LOSSY": 1}
 
+# 自动扫描发现文件消失后，先保留索引这么久再删除，等改名或转格式后的新文件到达（须小于 10 分钟的兜底复检间隔）
+MISSING_GRACE_SECS = 300.0
+
 
 def _is_temp_or_hidden_filename(name: str) -> bool:
     lower = name.lower()
@@ -91,6 +94,35 @@ def _are_same_recording(info_a: dict[str, Any], info_b: dict[str, Any]) -> bool:
     return bool(dur_a > 0 and dur_b > 0 and duration_matches(dur_a, dur_b))
 
 
+class _RecordingIndex:
+    """按 ISRC、Apple ID、歌名分桶，快速查找与某行同一录音的曲目，避免整库改名时两两比较。"""
+
+    def __init__(self, tracks: list[dict[str, Any]]) -> None:
+        self._buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for track in tracks:
+            for key in self._keys(track):
+                self._buckets.setdefault(key, []).append(track)
+
+    @staticmethod
+    def _keys(track: dict[str, Any]) -> list[tuple[str, str]]:
+        keys = (
+            ("isrc", str(track.get("isrc") or "").strip().upper()),
+            ("apple", str(track.get("apple_song_id") or "").strip()),
+            ("title", str(track.get("title_norm") or "") or normalize_title(track.get("title"))),
+        )
+        return [key for key in keys if key[1]]
+
+    def find(self, old_row: dict[str, Any], claimed_paths: set[str]) -> dict[str, Any] | None:
+        """返回未被占用的同一录音；同一首歌收录在多张专辑时优先同专辑。"""
+        matches = [
+            track
+            for key in self._keys(old_row)
+            for track in self._buckets.get(key, ())
+            if track["file_path"] not in claimed_paths and _are_same_recording(old_row, track)
+        ]
+        return min(matches, key=lambda track: track.get("album") != old_row.get("album"), default=None)
+
+
 def _recording_order_key(info: dict[str, Any], path: Path) -> tuple[Any, ...]:
     """为同名不同录音生成与当前文件名无关的双端确定性排序键，确保多端独立重命名结果一致。"""
     disc = int(info.get("disc_no") or 0)
@@ -117,6 +149,7 @@ class LibraryScanner:
         self._scan_lock = threading.RLock()
         self._last_fingerprint: tuple[Any, ...] | None = None
         self._last_scan_monotonic: float = 0.0
+        self._missing_since: dict[str, float] = {}  # 自动扫描发现文件消失、仍在等待期内的曲目路径
         # 可选回调 `(changed_summary_dict) -> None`，当 scan() 发现曲库或墓碑发生实际变更时触发。
         self.on_library_changed: Callable[[dict[str, Any]], None] | None = None
 
@@ -499,27 +532,30 @@ class LibraryScanner:
 
                         slot_num += 1
 
-                # 两阶段同目录原子重命名，安全支持原位互换（如主文件退居 `(2)`、冲突副本进驻主文件名）
+                # 两阶段同目录原子重命名，安全支持原位互换（如主文件退居 `(2)`、冲突副本进驻主文件名）。
+                # 中转名沿用 Syncthing 冲突副本格式：中途出错或进程退出时，下次扫描会当作冲突副本继续处理
                 staged_moves: list[tuple[Path, Path | None, Path, bool]] = []
                 for src_audio, src_lrc, dst_audio, has_emb_lyrics in move_plan:
                     if src_audio.resolve() == dst_audio.resolve():
                         continue
-                    tmp_token = uuid.uuid4().hex[:12]
-                    tmp_audio = cur_dir / f".tmp-conflict-{tmp_token}{src_audio.suffix.lower()}.part"
-                    os.replace(str(src_audio), str(tmp_audio))
+                    tmp_stem = f"{canonical_path.stem}.sync-conflict-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:7]}"
+                    tmp_audio = cur_dir / f"{tmp_stem}{src_audio.suffix.lower()}"
                     tmp_lrc: Path | None = None
                     if src_lrc is not None and src_lrc.is_file():
-                        tmp_lrc = cur_dir / f".tmp-conflict-{tmp_token}.lrc.part"
+                        tmp_lrc = cur_dir / f"{tmp_stem}.lrc"
                         os.replace(str(src_lrc), str(tmp_lrc))
+                    os.replace(str(src_audio), str(tmp_audio))
                     staged_moves.append((tmp_audio, tmp_lrc, dst_audio, has_emb_lyrics))
 
+                # 主文件名最后落位：中途出错时原录音已在新文件名上，收藏能跟着它走
+                staged_moves.sort(key=lambda move: move[2] == canonical_path)
                 for tmp_audio, tmp_lrc, dst_audio, has_emb_lyrics in staged_moves:
-                    os.replace(str(tmp_audio), str(dst_audio))
                     dst_lrc = dst_audio.with_suffix(".lrc")
                     if tmp_lrc is not None and tmp_lrc.is_file():
                         os.replace(str(tmp_lrc), str(dst_lrc))
                     elif has_emb_lyrics and dst_lrc.is_file():
                         move_file_to_trash(dst_lrc, trash_dir, music_root, tag="sync-conflict")
+                    os.replace(str(tmp_audio), str(dst_audio))
                     resolved += 1
             except OSError as exc:
                 logger.warning("Aborting sync-conflict resolution for %s (trash unavailable?): %s", canonical_path, exc)
@@ -662,18 +698,23 @@ class LibraryScanner:
             migrated_pairs: list[tuple[str, str]] = []
             migrated_missing_paths: set[str] = set()
             claimed_new_paths: set[str] = set()
-            if displaced_old_rows and newly_added_infos:
+            if displaced_old_rows:
+                updated_paths = {info["file_path"] for info in to_upsert}
+                new_index = _RecordingIndex(newly_added_infos)
+                # 新文件可能在上一次扫描时就已入库，旧文件这次才消失，因此也要在现有曲目里找
+                live_index = _RecordingIndex(
+                    [row for fp, row in existing_rows.items() if fp in seen_paths and fp not in updated_paths]
+                )
                 for rel, old_row, is_missing_path in displaced_old_rows:
-                    for cand_info in newly_added_infos:
-                        cand_fp = cand_info["file_path"]
-                        if cand_fp in claimed_new_paths:
-                            continue
-                        if _are_same_recording(old_row, cand_info):
-                            claimed_new_paths.add(cand_fp)
-                            migrated_pairs.append((str(old_row["id"]), str(cand_info["id"])))
-                            if is_missing_path:
-                                migrated_missing_paths.add(rel)
-                            break
+                    target = new_index.find(old_row, claimed_new_paths)
+                    if target is None and is_missing_path:
+                        target = live_index.find(old_row, set())
+                    if target is None:
+                        continue
+                    claimed_new_paths.add(target["file_path"])
+                    migrated_pairs.append((str(old_row["id"]), str(target["id"])))
+                    if is_missing_path:
+                        migrated_missing_paths.add(rel)
 
             truly_missing = [p for p in missing if p not in migrated_missing_paths]
             disk_tombstones = load_disk_tombstones(music_root)
@@ -681,6 +722,7 @@ class LibraryScanner:
             # 自动扫描防脱挂保护：当曲库变空，或大量曲目在无删除墓碑解释的情况下同时消失时，不删索引也不撤销删除记录
             guarded_missing = 0
             allow_clear_missing_tombstones = True
+            pending_missing: set[str] = set()
             if auto:
                 existing_total = len(existing_rows)
                 unexplained = [
@@ -705,10 +747,16 @@ class LibraryScanner:
                         guarded_missing,
                         existing_total,
                     )
+                else:
+                    # 有删除墓碑的立即移除；其余先等一段时间，改名后的新文件稍后到达时仍能接上收藏和歌单
+                    seen_missing_at = time.monotonic()
+                    self._missing_since = {p: self._missing_since.get(p, seen_missing_at) for p in unexplained}
+                    pending_missing = {
+                        p for p, since in self._missing_since.items() if seen_missing_at - since < MISSING_GRACE_SECS
+                    }
 
-            paths_to_delete = list(migrated_missing_paths)
-            if guarded_missing == 0:
-                paths_to_delete.extend(truly_missing)
+            removable = [] if guarded_missing > 0 else [p for p in truly_missing if p not in pending_missing]
+            paths_to_delete = [*migrated_missing_paths, *removable]
 
             now = int(time.time())
             if to_upsert or paths_to_delete or migrated_pairs:
@@ -752,7 +800,7 @@ class LibraryScanner:
             self._last_fingerprint = pre_scan_fingerprint
             self._last_scan_monotonic = time.monotonic()
 
-            removed_count = 0 if guarded_missing > 0 else len(truly_missing)
+            removed_count = len(removable)
             summary = {
                 "scanned": len(seen_paths),
                 "added_or_updated": len(to_upsert),
