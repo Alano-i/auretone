@@ -21,6 +21,8 @@ services:
       AURETONE_METADATA_LANG: "zh-Hans-CN"
       # flac（默认，通用 24-bit Hi-Res / 无损）或 alac（零转码苹果 M4A 原盘）
       AURETONE_OUTPUT_FORMAT: "flac"
+      # 后台自动增量检查 /music 外部变更（如 Syncthing 同步或外部拷歌）的间隔秒数；默认 30 秒，设为 0 可关闭
+      # AURETONE_AUTO_SCAN_INTERVAL_SECS: "30"
       AURETONE_HIRO_BIN: "hiro"
     volumes:
       - ./data:/data

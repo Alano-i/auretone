@@ -623,20 +623,16 @@ class JobQueueWorker:
     def clear_deleted_recordings(self, items: list[dict[str, Any]]) -> None:
         """Undo the deletion marks and subscription skips of songs that a user explicitly asked for."""
         from backend.apple.subscriptions import clear_subscription_recording_skips
-        from backend.pipeline.tombstones import remove_matching_tombstones, tombstones_dir_for
 
         if not items:
             return
-        music_dir = getattr(self.db, "music_dir", None)
-        has_tombstone_dir = bool(music_dir and tombstones_dir_for(Path(music_dir)).is_dir())
-        if hasattr(self.db, "deleted_recording_matcher"):
+        if hasattr(self.db, "clear_deleted_recordings_batch"):
+            self.db.clear_deleted_recordings_batch(items)
+        elif hasattr(self.db, "deleted_recording_matcher"):
             is_deleted = self.db.deleted_recording_matcher()
             for item in items:
                 if is_deleted(item):
                     self.db.clear_deleted_recording(item)
-                elif has_tombstone_dir and music_dir is not None:
-                    # 防止对端刚同步来墓碑文件、本端尚未执行增量扫盘时用户就主动重下导致残留墓碑
-                    remove_matching_tombstones(Path(music_dir), item)
         affected_artists = clear_subscription_recording_skips(self.db, items)
         if self.reconcile_subscription:
             for aid in affected_artists:
@@ -2209,7 +2205,7 @@ class JobQueueWorker:
             return {"skipped": True, "reason": "busy_or_stopped"}
         if not force and not self.scanner.has_external_changes():
             return {"skipped": True, "reason": "unchanged"}
-        summary = self.scanner.scan()
+        summary = self.scanner.scan(auto=True)
         if (
             summary.get("added_or_updated")
             or summary.get("removed")

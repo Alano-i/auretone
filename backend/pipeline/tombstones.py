@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -28,6 +29,7 @@ from backend.pipeline.filters import (
     normalize_title,
     track_version_flags,
 )
+from backend.pipeline.matcher import _coerce_duration_ms, duration_matches
 
 logger = logging.getLogger(__name__)
 
@@ -99,22 +101,55 @@ def compute_tombstone_id(item: dict[str, Any]) -> str:
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
 
 
+def _parse_positive_ts(raw: Any) -> int | None:
+    """安全解析正整数 Unix 秒级时间戳；遇到损坏格式（如日期字符串、NaN、非正数）返回 None。"""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        if isinstance(raw, int):
+            val = raw
+        elif isinstance(raw, float):
+            if not math.isfinite(raw):
+                return None
+            val = int(raw)
+        elif isinstance(raw, str):
+            s = raw.strip()
+            if not s:
+                return None
+            fval = float(s)
+            if not math.isfinite(fval):
+                return None
+            val = int(fval)
+        else:
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return val if val > 0 else None
+
+
 def tombstone_matches_item(tombstone: dict[str, Any], item: dict[str, Any]) -> bool:
-    """判断磁盘墓碑记录 ``tombstone`` 与曲目 ``item`` 是否指向同一录音版本。"""
+    """判断磁盘墓碑记录 ``tombstone`` 与曲目 ``item`` 是否指向同一录音版本。
+
+    - 若两边都有 ISRC 或都有 Apple ID，必须严格相等，不同时绝不退回按歌名匹配（避免同名长短版误判）。
+    - 仅靠歌名+歌手+版本标记判断时，额外使用 ``duration_matches`` 核对时长。
+    """
     t_isrc = clean_one_line(tombstone.get("isrc"), 32).upper()
     t_apple = clean_one_line(tombstone.get("apple_song_id"), 32)
+    i_isrc, i_apple, i_title, i_artists, i_vflags = extract_recording_identity(item)
+
+    if t_isrc and i_isrc:
+        return t_isrc == i_isrc
+    if t_apple and i_apple:
+        return t_apple == i_apple
+
     t_title = clean_one_line(tombstone.get("title_norm"), 300) or normalize_title(str(tombstone.get("title") or ""))
     t_artist = clean_one_line(tombstone.get("artist_norm"), 200) or normalize_artist_token(tombstone.get("artist"))
     t_vflags = str(tombstone.get("version_flags") or "").strip()
 
-    i_isrc, i_apple, i_title, i_artists, i_vflags = extract_recording_identity(item)
-    if t_isrc and i_isrc and t_isrc == i_isrc:
-        return True
-    if t_apple and i_apple and t_apple == i_apple:
-        return True
     if t_title and t_artist and i_title and t_title == i_title and t_artist in i_artists:
-        if not t_vflags or not i_vflags or t_vflags == i_vflags:
-            return True
+        if t_vflags and i_vflags and t_vflags != i_vflags:
+            return False
+        return duration_matches(tombstone.get("duration_ms"), item.get("duration_ms"))
     return False
 
 
@@ -124,7 +159,8 @@ def build_tombstone_payload(item: dict[str, Any], *, deleted_at: int | None = No
         return None
     isrc, apple_id, title_norm, artist_norms, vflags = extract_recording_identity(item)
     primary_artist = artist_norms[0] if artist_norms else ""
-    ts = int(deleted_at if deleted_at is not None else time.time())
+    parsed_ts = _parse_positive_ts(deleted_at) if deleted_at is not None else None
+    ts = parsed_ts if parsed_ts is not None else int(time.time())
     payload = {
         "v": 1,
         "id": tid,
@@ -136,6 +172,7 @@ def build_tombstone_payload(item: dict[str, Any], *, deleted_at: int | None = No
         "title_norm": title_norm,
         "artist_norm": primary_artist,
         "version_flags": vflags,
+        "duration_ms": _coerce_duration_ms(item.get("duration_ms")),
         "deleted_at": ts,
     }
     return tid, payload
@@ -178,19 +215,23 @@ def write_deletion_tombstone(
                 pass
 
 
-def remove_matching_tombstones(music_dir: Path, item: dict[str, Any]) -> list[str]:
-    """删除 ``/music/.auretone/tombstones/`` 中所有与 ``item`` 匹配的墓碑 JSON 文件。"""
+def remove_matching_tombstones_batch(music_dir: Path, items: list[dict[str, Any]]) -> list[str]:
+    """批量删除 ``/music/.auretone/tombstones/`` 中匹配 ``items`` 任意一首的墓碑文件（每个墓碑文件最多读取一次）。"""
+    if not items:
+        return []
     tdir = tombstones_dir_for(music_dir)
     if not tdir.is_dir():
         return []
-
-    removed_ids: list[str] = []
-    direct_id = compute_tombstone_id(item)
 
     try:
         entries = list(tdir.iterdir())
     except OSError:
         return []
+    if not entries:
+        return []
+
+    direct_ids = {cid for it in items if (cid := compute_tombstone_id(it))}
+    removed_ids: list[str] = []
 
     for fp in entries:
         name = fp.name
@@ -198,12 +239,12 @@ def remove_matching_tombstones(music_dir: Path, item: dict[str, Any]) -> list[st
             continue
         matched = False
         stem_id = fp.stem.split(".sync-conflict-", 1)[0]
-        if direct_id and stem_id == direct_id:
+        if stem_id and stem_id in direct_ids:
             matched = True
         else:
             try:
                 data = json.loads(fp.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and tombstone_matches_item(data, item):
+                if isinstance(data, dict) and any(tombstone_matches_item(data, it) for it in items):
                     matched = True
             except (OSError, json.JSONDecodeError):
                 continue
@@ -217,8 +258,13 @@ def remove_matching_tombstones(music_dir: Path, item: dict[str, Any]) -> list[st
     return removed_ids
 
 
-def _load_disk_tombstones(music_dir: Path) -> dict[str, dict[str, Any]]:
-    """读取磁盘上所有有效墓碑，自动合并清理可能出现的 Syncthing 冲突 JSON 副本。"""
+def remove_matching_tombstones(music_dir: Path, item: dict[str, Any]) -> list[str]:
+    """删除 ``/music/.auretone/tombstones/`` 中所有与 ``item`` 匹配的墓碑 JSON 文件。"""
+    return remove_matching_tombstones_batch(music_dir, [item])
+
+
+def load_disk_tombstones(music_dir: Path) -> dict[str, dict[str, Any]]:
+    """读取磁盘上所有有效墓碑，跳过损坏记录并自动合并可能出现的 Syncthing 冲突 JSON 副本。"""
     tdir = tombstones_dir_for(music_dir)
     if not tdir.is_dir():
         return {}
@@ -245,9 +291,14 @@ def _load_disk_tombstones(music_dir: Path) -> dict[str, dict[str, Any]]:
         tid = clean_one_line(data.get("id"), 64) or fp.stem.split(".sync-conflict-", 1)[0]
         if not tid:
             continue
+        ts = _parse_positive_ts(data.get("deleted_at"))
+        if ts is None:
+            logger.warning("跳过 deleted_at 无效的删除墓碑文件 %s: %r", fp, data.get("deleted_at"))
+            continue
         data["id"] = tid
+        data["deleted_at"] = ts
         prev = by_id.get(tid)
-        if prev is None or int(data.get("deleted_at") or 0) > int(prev.get("deleted_at") or 0):
+        if prev is None or ts > int(prev["deleted_at"]):
             by_id[tid] = data
 
     # 合并保留最新 deleted_at 后，清理多余的 `.sync-conflict-*.json` 墓碑冲突文件
@@ -272,13 +323,16 @@ def reconcile_disk_tombstones(
     db: Any,
     music_dir: Path,
     live_tracks: list[dict[str, Any]],
+    *,
+    allow_clear_missing: bool = True,
+    preloaded_disk_map: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """将 ``/music/.auretone/tombstones/`` 与本端 ``deleted_recordings`` 及歌手订阅状态双向对齐。
 
     1. 时间戳自愈：若磁盘存活音频文件匹配某条墓碑且 ``mtime >= deleted_at + 2``，视为用户拷入新文件恢复，
        自动清理过期墓碑并解除本地删除抑制。
     2. 应用新增墓碑：将对端新增的删除墓碑写入本端 ``deleted_recordings``，并将对应订阅曲目标记为跳过。
-    3. 解除已撤销墓碑：当此前已同步的墓碑文件在磁盘上消失（被任一端主动重下或取消跳过），同步解除本端抑制。
+    3. 解除已撤销墓碑：当 ``allow_clear_missing=True`` 且此前已同步的墓碑文件从磁盘消失时，同步解除本端抑制。
     """
     if not hasattr(db, "get_setting") or not hasattr(db, "record_deleted_recording"):
         return {"applied": 0, "cleared": 0, "healed": 0, "affected_artists": set()}
@@ -288,7 +342,7 @@ def reconcile_disk_tombstones(
         mark_subscription_recording_skipped,
     )
 
-    disk_map = _load_disk_tombstones(music_dir)
+    disk_map = dict(preloaded_disk_map) if preloaded_disk_map is not None else load_disk_tombstones(music_dir)
     raw_known = db.get_setting(SYNCED_TOMBSTONES_SETTING_KEY, {})
     known_map: dict[str, dict[str, Any]] = (
         {str(k): dict(v) for k, v in raw_known.items() if isinstance(v, dict)}
@@ -299,7 +353,7 @@ def reconcile_disk_tombstones(
     if not disk_map and not known_map:
         return {"applied": 0, "cleared": 0, "healed": 0, "affected_artists": set()}
 
-    # 若当前有活跃的手动重下任务（created_at >= deleted_at），保护该任务不被延迟同步到达的旧墓碑反向抑制
+    # 若当前有活跃的手动重下任务（created_at >= deleted_at + 2），保护该任务不被延迟同步到达的旧墓碑反向抑制
     active_manual_jobs: list[tuple[int, dict[str, Any]]] = []
     if disk_map and hasattr(db, "read"):
         try:
@@ -325,7 +379,9 @@ def reconcile_disk_tombstones(
     upserted_known: dict[str, dict[str, Any]] = {}
 
     for tid, tdata in list(disk_map.items()):
-        deleted_at = int(tdata.get("deleted_at") or 0)
+        deleted_at = _parse_positive_ts(tdata.get("deleted_at"))
+        if deleted_at is None:
+            continue
         # 检查磁盘上是否有时间戳更新的同曲存活音频文件（手动拷回恢复自愈），或正在排队的显式手动重下任务
         newer_live = any(
             (int(tr.get("mtime_ns") or 0) // 1_000_000_000) >= (deleted_at + 2)
@@ -346,20 +402,26 @@ def reconcile_disk_tombstones(
 
         upserted_known[tid] = tdata
         prev_known = known_map.get(tid)
-        if prev_known is None or int(prev_known.get("deleted_at") or 0) < deleted_at or not db.is_recording_deleted(tdata):
+        prev_ts = (_parse_positive_ts(prev_known.get("deleted_at")) or 0) if isinstance(prev_known, dict) else 0
+        if prev_known is None or prev_ts < deleted_at or not db.is_recording_deleted(tdata):
             db.record_deleted_recording(tdata, sync_tombstone=False)
             for aid in mark_subscription_recording_skipped(db, tdata):
                 affected_artists.add(aid)
             applied += 1
 
     # 此前已在磁盘同步过（记录在 known_map）、如今已从磁盘移除的墓碑，说明已被某端显式重下或恢复
-    for old_tid, old_data in known_map.items():
-        if old_tid not in disk_map and old_tid not in upserted_known:
-            removed_rows = db.clear_deleted_recording(old_data, sync_tombstone=False)
-            healed_or_cleared_ids.add(old_tid)
-            to_unskip.append(old_data)
-            if removed_rows > 0:
-                cleared += 1
+    if allow_clear_missing:
+        for old_tid, old_data in known_map.items():
+            if old_tid not in disk_map and old_tid not in upserted_known:
+                removed_rows = db.clear_deleted_recording(old_data, sync_tombstone=False)
+                healed_or_cleared_ids.add(old_tid)
+                to_unskip.append(old_data)
+                if removed_rows > 0:
+                    cleared += 1
+    else:
+        for old_tid, old_data in known_map.items():
+            if old_tid not in upserted_known:
+                upserted_known[old_tid] = old_data
 
     if to_unskip:
         for aid in clear_subscription_recording_skips(db, to_unskip):
@@ -369,10 +431,10 @@ def reconcile_disk_tombstones(
         base = {str(k): dict(v) for k, v in cur.items() if isinstance(v, dict)} if isinstance(cur, dict) else {}
         for drop_id in healed_or_cleared_ids:
             base.pop(drop_id, None)
-        # 保留并发期间本端刚刚新写入（不在初始 known_map 中）的墓碑，同时写入本次对齐的磁盘墓碑
-        for old_tid in known_map:
-            if old_tid not in upserted_known:
-                base.pop(old_tid, None)
+        if allow_clear_missing:
+            for old_tid in known_map:
+                if old_tid not in upserted_known:
+                    base.pop(old_tid, None)
         base.update(upserted_known)
         return base
 

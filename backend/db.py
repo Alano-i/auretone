@@ -762,6 +762,54 @@ class Database:
     def is_recording_deleted(self, item: dict[str, Any]) -> bool:
         return self.deleted_recording_matcher()(item)
 
+    def clear_deleted_recordings_batch(self, items: list[dict[str, Any]], *, sync_tombstone: bool = True) -> int:
+        """批量清除匹配的删除抑制记录与共享墓碑文件（整批仅扫描一次墓碑目录，避免 O(N×M) 读文件）。"""
+        if not items:
+            return 0
+        is_deleted = self.deleted_recording_matcher()
+        removed = 0
+        matched_db_items = [it for it in items if is_deleted(it)]
+        if matched_db_items:
+            with self.write() as conn:
+                for item in matched_db_items:
+                    isrc, apple_id, title_norm, artist_norms, vflags = self._deleted_recording_identity(item)
+                    clauses: list[str] = []
+                    args: list[Any] = []
+                    if isrc:
+                        clauses.append("UPPER(isrc) = ?")
+                        args.append(isrc)
+                    if apple_id:
+                        clauses.append("apple_song_id = ?")
+                        args.append(apple_id)
+                    if title_norm and artist_norms:
+                        for an in artist_norms:
+                            clauses.append("(title_norm = ? AND artist_norm = ? AND (version_flags = '' OR version_flags = ?))")
+                            args.extend([title_norm, an, vflags])
+                    if clauses:
+                        removed += int(
+                            conn.execute(f"DELETE FROM deleted_recordings WHERE {' OR '.join(clauses)}", args).rowcount
+                        )
+        if sync_tombstone and self.music_dir is not None:
+            from backend.pipeline.tombstones import (
+                SYNCED_TOMBSTONES_SETTING_KEY,
+                remove_matching_tombstones_batch,
+                tombstone_matches_item,
+            )
+
+            removed_ids = set(remove_matching_tombstones_batch(self.music_dir, items))
+            if removed_ids or matched_db_items:
+                self.update_setting(
+                    SYNCED_TOMBSTONES_SETTING_KEY,
+                    {},
+                    lambda cur: {
+                        str(k): v
+                        for k, v in (cur.items() if isinstance(cur, dict) else ())
+                        if str(k) not in removed_ids
+                        and not (isinstance(v, dict) and any(tombstone_matches_item(v, it) for it in items))
+                    },
+                )
+        return removed
+
     def clear_deleted_recording(self, item: dict[str, Any], *, sync_tombstone: bool = True) -> int:
         """Remove deletion suppression marks matching ``item`` (called on explicit user download/play)."""
         isrc, apple_id, title_norm, artist_norms, vflags = self._deleted_recording_identity(item)
@@ -784,11 +832,11 @@ class Database:
         if sync_tombstone and self.music_dir is not None:
             from backend.pipeline.tombstones import (
                 SYNCED_TOMBSTONES_SETTING_KEY,
-                remove_matching_tombstones,
+                remove_matching_tombstones_batch,
                 tombstone_matches_item,
             )
 
-            removed_ids = set(remove_matching_tombstones(self.music_dir, item))
+            removed_ids = set(remove_matching_tombstones_batch(self.music_dir, [item]))
             self.update_setting(
                 SYNCED_TOMBSTONES_SETTING_KEY,
                 {},
