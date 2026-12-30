@@ -70,7 +70,7 @@ def test_health_reports_version_and_html_has_version_elements(tmp_path: Path) ->
         assert 'id="authVersion"' in html
 
         js = client.get("/static/app.js").text
-        assert "系统与版本" in js
+        assert '["system", "系统"]' in js
         assert 'id="sysAuretoneVersion"' in js
         assert 'id="sysHiroVersion"' in js
 

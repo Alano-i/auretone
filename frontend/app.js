@@ -17,7 +17,173 @@ const state = {
   libSearchOpen: false,
   libSearchQuery: "",
   mobileLibSearchBridge: null,
+  beforeLeaveView: null,
+  onSameViewParam: null,
 };
+
+function bindTablistArrows(tablist) {
+  if (!tablist) return;
+  tablist.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+    if (tabs.length < 2) return;
+    const curIdx = tabs.indexOf(document.activeElement);
+    if (curIdx < 0) return;
+    e.preventDefault();
+    const nextIdx = (curIdx + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+    tabs[nextIdx].focus();
+    tabs[nextIdx].click();
+  });
+}
+
+let activeActionMenu = null;
+
+function closeActionMenu({ returnFocus = false } = {}) {
+  if (!activeActionMenu) return;
+  const { el, trigger, onDocDown, onDocKey, onScroll, onResize } = activeActionMenu;
+  activeActionMenu = null;
+  document.removeEventListener("pointerdown", onDocDown, true);
+  document.removeEventListener("keydown", onDocKey, true);
+  window.removeEventListener("scroll", onScroll, true);
+  window.removeEventListener("resize", onResize);
+  const canvas = $("mainCanvas");
+  if (canvas) canvas.removeEventListener("scroll", onScroll);
+  el.remove();
+  if (trigger) {
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.classList.remove("is-open");
+    if (returnFocus && trigger.isConnected) trigger.focus();
+  }
+}
+
+function openActionMenu(trigger, items, { align = "right", ariaLabel = "更多操作" } = {}) {
+  if (!trigger) return;
+  if (activeActionMenu && activeActionMenu.trigger === trigger) {
+    closeActionMenu({ returnFocus: true });
+    return;
+  }
+  closeActionMenu();
+
+  const el = document.createElement("div");
+  el.className = "action-menu";
+  el.setAttribute("role", "menu");
+  el.setAttribute("aria-label", ariaLabel);
+  el.style.visibility = "hidden";
+  el.style.top = "0px";
+  el.style.left = "0px";
+
+  items.forEach((item) => {
+    if (!item) return;
+    if (item.type === "divider") {
+      const hr = document.createElement("hr");
+      hr.className = "action-menu-sep";
+      hr.setAttribute("role", "separator");
+      el.appendChild(hr);
+      return;
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `action-menu-item${item.danger ? " danger" : ""}`;
+    if (item.disabled) btn.disabled = true;
+    if (item.type === "checkbox") {
+      btn.setAttribute("role", "menuitemcheckbox");
+      btn.setAttribute("aria-checked", item.checked ? "true" : "false");
+      btn.innerHTML = `<span>${esc(item.label)}</span><span class="action-menu-check" aria-hidden="true">${item.checked ? "✓" : ""}</span>`;
+    } else {
+      btn.setAttribute("role", "menuitem");
+      btn.innerHTML = `<span>${esc(item.label)}</span>`;
+    }
+    if (item.actionId) btn.dataset.menuAction = item.actionId;
+    btn.addEventListener("click", () => {
+      closeActionMenu({ returnFocus: false });
+      if (item.onSelect) item.onSelect();
+    });
+    el.appendChild(btn);
+  });
+
+  document.body.appendChild(el);
+
+  const safeTop = 8;
+  let safeBottom = window.innerHeight - 8;
+  for (const sel of [".player-bar", ".m-mini-player", ".mobile-tabbar-wrap"]) {
+    const chrome = document.querySelector(sel);
+    if (!chrome || chrome.classList.contains("hidden")) continue;
+    const cs = getComputedStyle(chrome);
+    if (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0") continue;
+    const r = chrome.getBoundingClientRect();
+    if (r.height > 0 && r.top > safeTop && r.top < safeBottom) {
+      safeBottom = Math.min(safeBottom, r.top - 8);
+    }
+  }
+  const maxH = Math.max(120, safeBottom - safeTop);
+  el.style.maxHeight = `${Math.floor(maxH)}px`;
+
+  const triggerRect = trigger.getBoundingClientRect();
+  const menuW = el.offsetWidth;
+  const menuH = Math.min(el.scrollHeight, maxH);
+  let left = align === "left" ? triggerRect.left : triggerRect.right - menuW;
+  left = Math.max(8, Math.min(left, window.innerWidth - menuW - 8));
+  let top = triggerRect.bottom + 6;
+  if (top + menuH > safeBottom) {
+    top = triggerRect.top - menuH - 6;
+  }
+  top = Math.max(safeTop, Math.min(top, safeBottom - menuH));
+
+  el.style.left = `${Math.round(left)}px`;
+  el.style.top = `${Math.round(top)}px`;
+  el.style.visibility = "";
+
+  trigger.setAttribute("aria-expanded", "true");
+  trigger.classList.add("is-open");
+
+  const enabledItems = () => Array.from(el.querySelectorAll('[role="menuitem"]:not(:disabled), [role="menuitemcheckbox"]:not(:disabled)'));
+  const onDocDown = (e) => {
+    if (!el.contains(e.target) && !trigger.contains(e.target)) {
+      closeActionMenu({ returnFocus: false });
+    }
+  };
+  const onDocKey = (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeActionMenu({ returnFocus: true });
+      return;
+    }
+    if (e.key === "Tab") {
+      closeActionMenu({ returnFocus: false });
+      return;
+    }
+    const list = enabledItems();
+    if (!list.length) return;
+    const cur = list.indexOf(document.activeElement);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      list[(cur + 1 + list.length) % list.length].focus();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      list[(cur - 1 + list.length) % list.length].focus();
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      list[0].focus();
+    } else if (e.key === "End") {
+      e.preventDefault();
+      list[list.length - 1].focus();
+    }
+  };
+  const onScroll = () => closeActionMenu({ returnFocus: false });
+  const onResize = () => closeActionMenu({ returnFocus: false });
+
+  document.addEventListener("pointerdown", onDocDown, true);
+  document.addEventListener("keydown", onDocKey, true);
+  window.addEventListener("scroll", onScroll, true);
+  window.addEventListener("resize", onResize);
+  const canvas = $("mainCanvas");
+  if (canvas) canvas.addEventListener("scroll", onScroll, { passive: true });
+
+  activeActionMenu = { el, trigger, onDocDown, onDocKey, onScroll, onResize };
+  const first = enabledItems()[0];
+  if (first) first.focus();
+}
 
 const MOBILE_ICONS = {
   home: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V19a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9.5"/></svg>',
@@ -829,13 +995,20 @@ function syncMobileTopChrome() {
   bar.classList.remove("hidden");
   bar.innerHTML = `<button id="mSubBackBtn" class="m-back-pill" type="button">‹ ${esc(viewLabel(target.view))}</button>`;
   $("mSubBackBtn").addEventListener("click", () => {
-    const page = navTrail.back(state.view);
-    navigate(page.view, page.param, { isBack: true, scrollTop: page.scrollTop });
+    const prevView = state.view;
+    const page = navTrail.target(prevView);
+    if (!page) return;
+    if (navigate(page.view, page.param, { isBack: true, scrollTop: page.scrollTop }) && DETAIL_VIEWS.has(prevView)) {
+      navTrail.back(prevView);
+    }
   });
 }
 
 /** Stop what the open page still has running: its poll timer and whatever it registered itself. */
 function stopView() {
+  closeActionMenu();
+  state.beforeLeaveView = null;
+  state.onSameViewParam = null;
   if (state.jobsTimer) {
     clearTimeout(state.jobsTimer);
     state.jobsTimer = null;
@@ -868,6 +1041,7 @@ function resetSessionState() {
   importPlaylistNameDrafts.clear();
   importCreatePlaylistDrafts.clear();
   accountChecks.clear();
+  latestAccountsCache = [];
   _prevMobileTabIdx = 0;
   _prevMobileTabLayout = "";
   state.activeJobsCount = 0;
@@ -935,6 +1109,13 @@ async function pollJobBadge() {
 }
 
 function navigate(view, param = null, { isBack = false, scrollTop = null } = {}) {
+  if (view === state.view && state.onSameViewParam) {
+    state.onSameViewParam(param);
+    return true;
+  }
+  if (view !== state.view && state.beforeLeaveView && !state.beforeLeaveView()) {
+    return false;
+  }
   const left = { view: state.view, param: state.viewParam, scrollTop: viewReady ? $("mainCanvas").scrollTop : 0 };
   if (viewReady && !DETAIL_VIEWS.has(left.view)) viewScrollPositions.set(left.view, left.scrollTop);
   if (!isBack) navTrail.leave(left, { view, param });
@@ -952,6 +1133,7 @@ function navigate(view, param = null, { isBack = false, scrollTop = null } = {})
   syncMobileTopChrome();
   const remembered = isBack || LIBRARY_VIEWS.has(view) ? viewScrollPositions.get(view) : 0;
   renderView({ scrollTop: scrollTop ?? remembered ?? 0 });
+  return true;
 }
 
 async function renderView({ scrollTop = 0 } = {}) {
@@ -961,7 +1143,6 @@ async function renderView({ scrollTop = 0 } = {}) {
   const root = $("viewRoot").cloneNode(false);
   $("viewRoot").replaceWith(root);
   const canvas = $("mainCanvas");
-  delete root.dataset.mSettingsSec;
   root.innerHTML = `<div class="empty-state">加载中…</div>`;
   try {
     if (state.view === "home") await renderHome(root);
@@ -1036,11 +1217,11 @@ async function renderHome(root) {
   `;
 
   if (isAdmin) {
-    $("homeScanBtn").addEventListener("click", async () => {
-      toast("正在增量扫描 /music 曲库…", "ok");
-      const res = await apiFetch("/api/library/scan", { method: "POST" });
-      toast(`扫盘完成：新增/更新 ${res.scan.added_or_updated} 首，共 ${res.scan.scanned} 首`, "ok");
-      renderHome(root);
+    bindLibraryScanButton($("homeScanBtn"), {
+      idleLabel: "增量扫描曲库",
+      onDone: () => {
+        if (root.isConnected && state.view === "home") renderHome(root);
+      },
     });
     $("homeSubBtn").addEventListener("click", () => navigate("subscriptions"));
   }
@@ -4105,19 +4286,6 @@ async function renderDiscover(root) {
     }
   };
 
-  const bindTablistArrows = (tablist) => {
-    tablist.addEventListener("keydown", (e) => {
-      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-      const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
-      if (tabs.length < 2) return;
-      const curIdx = tabs.indexOf(document.activeElement);
-      if (curIdx < 0) return;
-      e.preventDefault();
-      const nextIdx = (curIdx + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
-      tabs[nextIdx].focus();
-      tabs[nextIdx].click();
-    });
-  };
   bindTablistArrows($("discoverSourceTabs"));
   bindTablistArrows(appleChipsEl);
   bindTablistArrows(chartChipsEl);
@@ -5130,11 +5298,38 @@ async function renderSubscriptions(root) {
 // Views: Library Audit Center (Apple Upgrade / Duplicates / Path Cleanup)
 // ---------------------------------------------------------------------------
 
+const simplifyLyricsTask = {
+  running: false,
+  label: "转换中…",
+  buttons: new Set(),
+};
+
+function syncSimplifyLyricsButtons() {
+  for (const entry of [...simplifyLyricsTask.buttons]) {
+    if (!entry.btn.isConnected) {
+      simplifyLyricsTask.buttons.delete(entry);
+      continue;
+    }
+    entry.btn.disabled = simplifyLyricsTask.running;
+    entry.btn.textContent = simplifyLyricsTask.running ? simplifyLyricsTask.label : entry.idleLabel;
+  }
+}
+
+function bindSimplifyLyricsButton(btn, { idleLabel = null, onDone = null } = {}) {
+  if (!btn) return;
+  const entry = { btn, idleLabel: idleLabel || btn.textContent };
+  simplifyLyricsTask.buttons.add(entry);
+  syncSimplifyLyricsButtons();
+  btn.addEventListener("click", () => runBulkSimplifyLyrics(btn, onDone));
+}
+
 async function runBulkSimplifyLyrics(btn, onDone) {
-  if (!confirm("确认扫描已入库曲目，将内嵌繁体中文歌词原位转换为简体中文？（已是简体、英文、韩文或日语原词会自动保持原样）")) return;
-  const origLabel = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = "转换中…";
+  if (simplifyLyricsTask.running) return;
+  if (!confirm("确认把曲库里已有的繁体中文歌词转成简体吗？这会直接改写歌曲文件和 .lrc 文件里的歌词，不留备份，不能撤销。（已是简体、英文、韩文或日语原词会保持原样）")) return;
+  if (simplifyLyricsTask.running) return;
+  simplifyLyricsTask.running = true;
+  simplifyLyricsTask.label = "转换中…";
+  syncSimplifyLyricsButtons();
   let totalScanned = 0;
   let totalConverted = 0;
   let totalUnchanged = 0;
@@ -5152,7 +5347,8 @@ async function runBulkSimplifyLyrics(btn, onDone) {
       totalErrors += (res.errors || []).length;
       if (!res.has_more || !res.next_after_id) break;
       afterId = res.next_after_id;
-      btn.textContent = `转换中 (已转 ${totalConverted} / 已查 ${totalScanned})…`;
+      simplifyLyricsTask.label = `转换中 (已转 ${totalConverted} / 已查 ${totalScanned})…`;
+      syncSimplifyLyricsButtons();
     }
     toast(
       `歌词繁转简完成：共检查 ${totalScanned} 首，已转简体 ${totalConverted} 首（未变跳过 ${totalUnchanged} 首）`,
@@ -5162,10 +5358,55 @@ async function runBulkSimplifyLyrics(btn, onDone) {
   } catch (err) {
     toast(err.message, "err");
   } finally {
-    if (btn.isConnected) {
-      btn.disabled = false;
-      btn.textContent = origLabel;
+    simplifyLyricsTask.running = false;
+    simplifyLyricsTask.label = "转换中…";
+    syncSimplifyLyricsButtons();
+  }
+}
+
+const libraryScanTask = {
+  running: false,
+  label: "扫描中…",
+  buttons: new Set(),
+};
+
+function syncLibraryScanButtons() {
+  for (const entry of [...libraryScanTask.buttons]) {
+    if (!entry.btn.isConnected) {
+      libraryScanTask.buttons.delete(entry);
+      continue;
     }
+    entry.btn.disabled = libraryScanTask.running;
+    const target = entry.labelEl || entry.btn;
+    target.textContent = libraryScanTask.running ? libraryScanTask.label : entry.idleLabel;
+  }
+}
+
+function bindLibraryScanButton(btn, { idleLabel = null, labelEl = null, onDone = null } = {}) {
+  if (!btn) return;
+  const target = labelEl || btn;
+  const entry = { btn, labelEl, idleLabel: idleLabel || target.textContent };
+  libraryScanTask.buttons.add(entry);
+  syncLibraryScanButtons();
+  btn.addEventListener("click", () => runLibraryScan(onDone));
+}
+
+async function runLibraryScan(onDone) {
+  if (libraryScanTask.running) return;
+  libraryScanTask.running = true;
+  libraryScanTask.label = "扫描中…";
+  syncLibraryScanButtons();
+  toast("正在扫描音乐目录…", "ok");
+  try {
+    const r = await apiFetch("/api/library/scan", { method: "POST" });
+    toast(`扫描完成：共 ${r.scan.scanned} 首，新增/更新 ${r.scan.added_or_updated} 首`, "ok");
+    if (onDone) await onDone(r);
+  } catch (err) {
+    toast(err.message, "err");
+  } finally {
+    libraryScanTask.running = false;
+    libraryScanTask.label = "扫描中…";
+    syncLibraryScanButtons();
   }
 }
 
@@ -5277,12 +5518,14 @@ async function renderAudit(root) {
       toast("曲库体检已刷新", "ok");
       draw();
     });
-    $("auditSimplifyLyricsBtn").addEventListener("click", (e) =>
-      runBulkSimplifyLyrics(e.currentTarget, async () => {
+    bindSimplifyLyricsButton($("auditSimplifyLyricsBtn"), {
+      idleLabel: "存量歌词繁转简",
+      onDone: async () => {
+        if (!root.isConnected || state.view !== "audit") return;
         report = await fetchAuditReport();
         draw();
-      })
-    );
+      },
+    });
     const auditTabsOrder = ["upgrade", "duplicates", "paths", "metadata"];
     bindSegmentedSprings($("auditMobileSeg"), Math.max(0, auditTabsOrder.indexOf(activeTab)));
     root.querySelectorAll("[data-atab]").forEach((btn) => {
@@ -5866,8 +6109,16 @@ async function renderJobs(root) {
 // Views: Multi-Region Accounts, Global Settings & Multi-User Admin
 // ---------------------------------------------------------------------------
 
-const CHECK_PILLS = { valid: ["ok", "会话有效"], expired: ["danger", "会话已失效"], not_ready: ["warn", "尚未登录"], unknown: ["warn", "无法确认"] };
+const CHECK_PILLS = { valid: ["ok", "登录有效"], expired: ["danger", "登录已失效"], not_ready: ["warn", "未登录"], unknown: ["warn", "无法确认"] };
+const SF_SHORT = new Map([["US", "美区"], ["TW", "台区"], ["HK", "港区"], ["CN", "国区"], ["JP", "日区"]]);
 const accountChecks = new Map(); // account id -> last check result, kept across list re-renders
+let latestAccountsCache = [];
+
+function sfShortLabel(code) {
+  const sf = String(code || "").trim().toUpperCase();
+  if (!sf) return "地区待识别";
+  return SF_SHORT.get(sf) || sf;
+}
 
 async function withToast(fn) {
   try { return await fn(); } catch (err) { toast(err.message, "err"); return undefined; }
@@ -5883,27 +6134,31 @@ function patchAccount(id, body) {
 }
 
 function renderAccountList(accounts) {
+  latestAccountsCache = accounts;
+  closeActionMenu();
   const box = $("accListBox");
-  if (!box) return; // the user already left the settings page
-  $("accCount").textContent = accounts.length;
-  box.innerHTML = accounts.length ? "" : `<div class="empty-state">还没有 Apple Music 账号，点击「+ 登录 Apple 账号」开始。</div>`;
+  if (!box) return; // the user already left the accounts tab or settings page
+  if ($("accCount")) $("accCount").textContent = String(accounts.length);
+  box.innerHTML = accounts.length
+    ? ""
+    : `<div class="set-row"><div class="set-copy"><span class="set-desc">还没有 Apple Music 账号，点击「+ 登录 Apple 账号」开始。</span></div></div>`;
   accounts.forEach((a, idx) => box.appendChild(buildAccountCard(a, idx, accounts)));
 
   const savedOrder = accounts.map((a) => a.id).join();
-  const currentOrder = () => [...box.children].map((el) => el.dataset.accId);
+  const currentOrder = () => [...box.querySelectorAll(".set-acc-row")].map((el) => el.dataset.accId);
   let dropped = false;
   box.ondragover = (e) => {
-    const dragged = box.querySelector(".acc-card.dragging");
+    const dragged = box.querySelector(".set-acc-row.dragging");
     if (!dragged) return;
     e.preventDefault();
-    const next = [...box.children].find((el) => {
+    const next = [...box.querySelectorAll(".set-acc-row")].find((el) => {
       const r = el.getBoundingClientRect();
       return el !== dragged && e.clientY < r.top + r.height / 2;
     });
     if (next !== dragged.nextElementSibling) box.insertBefore(dragged, next || null);
   };
   box.ondrop = (e) => { e.preventDefault(); dropped = true; };
-  box.ondragend = () => { // fires after drop; without a drop (Esc, released outside) the old order returns
+  box.ondragend = () => {
     if (currentOrder().join() === savedOrder) box.querySelector(".dragging")?.classList.remove("dragging");
     else if (dropped) saveAccountOrder(currentOrder());
     else renderAccountList(accounts);
@@ -5911,21 +6166,22 @@ function renderAccountList(accounts) {
   };
 }
 
-async function saveAccountOrder(ids, focus) {
-  $("accListBox").inert = true;
+async function saveAccountOrder(ids, focusId = null) {
+  const box = $("accListBox");
+  if (box) box.inert = true;
   try {
     const res = await apiFetch("/api/accounts/reorder", { method: "POST", body: { account_ids: ids } });
     renderAccountList(res.accounts);
-    toast("账号优先级已更新", "ok");
+    toast("账号顺序已更新", "ok");
   } catch (err) {
     toast(err.message, "err");
     await withToast(reloadAccounts);
   } finally {
     if ($("accListBox")) $("accListBox").inert = false;
   }
-  if (focus) { // keep keyboard users on the card they are moving
-    const card = document.querySelector(`[data-acc-id="${CSS.escape(focus.id)}"]`);
-    const btn = card && (card.querySelector(`[data-move="${focus.move}"]:not(:disabled)`) || card.querySelector("[data-move]:not(:disabled)"));
+  if (focusId) {
+    const row = document.querySelector(`[data-acc-id="${CSS.escape(focusId)}"]`);
+    const btn = row && row.querySelector("[data-acc-menu]");
     if (btn) btn.focus();
   }
 }
@@ -5934,87 +6190,127 @@ function checkPillHtml(id) {
   const res = accountChecks.get(id);
   if (!res) return "";
   const [cls, text] = CHECK_PILLS[res.status] || CHECK_PILLS.unknown;
-  return `<span class="pill ${cls}" title="${esc(res.summary)}">${text} · ${new Date(res.checked_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>`;
+  return `<span class="set-tag ${cls}" title="${esc(res.summary)}">${text} · ${new Date(res.checked_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>`;
 }
 
 function buildAccountCard(a, idx, accounts) {
   const last = accounts.length - 1;
-  const card = document.createElement("div");
-  card.className = `acc-card${a.enabled ? "" : " disabled"}`;
-  card.dataset.accId = a.id;
-  card.innerHTML = `
-    <div class="acc-order">
-      <span class="acc-rank" title="优先级">#${idx + 1}</span>
-      <span class="drag-handle" draggable="true" title="拖动调整优先级" aria-hidden="true">⠿</span>
+  const pct = a.daily_limit > 0 ? Math.min(100, Math.max(0, (a.daily_used / a.daily_limit) * 100)) : 0;
+  const checkRes = accountChecks.get(a.id);
+  const row = document.createElement("div");
+  row.className = `set-row set-acc-row${a.enabled ? "" : " disabled"}`;
+  row.dataset.accId = a.id;
+  row.innerHTML = `
+    <div class="set-acc-grip" draggable="true" title="拖动调整顺序" aria-hidden="true">
+      <span class="set-acc-dots">⠿</span>
+      <span class="set-acc-rank">${idx + 1}</span>
     </div>
-    <div class="acc-main">
-      <div class="row-item-title">
-        ${esc(a.label)}
-        <span class="pill neutral">${esc(a.storefront || "区服待识别")}</span>
-        ${accountChecks.has(a.id) ? checkPillHtml(a.id) : `<span class="pill ${a.state_ready ? "ok" : "warn"}">${a.state_ready ? "已登录" : "尚未登录"}</span>`}
-        ${a.enabled ? "" : `<span class="pill neutral">已停用</span>`}
-        ${a.in_cooldown ? `<span class="pill danger">冷却中 ${a.cooldown_remaining_secs}s</span>` : ""}
-        ${a.region_tags.map((t) => `<span class="pill lossless">${esc(t)}</span>`).join("")}
+    <div class="set-copy">
+      <div class="set-title">
+        <span>${esc(a.label)}</span>
+        <span class="set-tag">${esc(sfShortLabel(a.storefront))}</span>
+        ${checkRes ? checkPillHtml(a.id) : `<span class="set-tag ${a.state_ready ? "ok" : "warn"}">${a.state_ready ? "已登录" : "未登录"}</span>`}
+        ${a.enabled ? "" : `<span class="set-tag">已停用</span>`}
+        ${a.in_cooldown ? `<span class="set-tag danger">冷却中 ${a.cooldown_remaining_secs}s</span>` : ""}
+        ${(a.region_tags || []).map((t) => `<span class="set-tag lossless">${esc(t)}</span>`).join("")}
       </div>
-      <div class="row-item-sub">今日 ${a.daily_used} / ${a.daily_limit} 首${a.last_error ? ` · 最近错误：${esc(a.last_error)}` : ""}</div>
+      <span class="set-desc">今天已用 ${a.daily_used} / ${a.daily_limit} 首</span>
+      ${checkRes && checkRes.summary ? `<span class="set-desc">检测结果：${esc(checkRes.summary)}</span>` : ""}
+      ${a.last_error ? `<span class="set-desc set-desc-err">最近错误：${esc(a.last_error)}</span>` : ""}
+      <div class="set-quota-bar" aria-hidden="true"><span style="width:${pct.toFixed(1)}%"></span></div>
     </div>
-    <div class="acc-moves">
-      <button class="icon-btn" data-move="top" type="button" title="置顶" aria-label="置顶" ${idx === 0 ? "disabled" : ""}>⤒</button>
-      <button class="icon-btn" data-move="up" type="button" title="上移" aria-label="上移" ${idx === 0 ? "disabled" : ""}>↑</button>
-      <button class="icon-btn" data-move="down" type="button" title="下移" aria-label="下移" ${idx === last ? "disabled" : ""}>↓</button>
-    </div>
-    <div class="acc-actions">
-      <button class="btn btn-sm" data-act="edit" type="button">编辑</button>
-      <button class="btn btn-sm" data-act="check" type="button">检测会话</button>
-      <button class="btn btn-sm" data-act="login" type="button">${a.state_ready ? "重新登录" : "登录"}</button>
-      <button class="btn btn-sm" data-act="toggle" type="button">${a.enabled ? "停用" : "启用"}</button>
-      ${a.in_cooldown ? `<button class="btn btn-sm" data-act="cooldown" type="button">清除冷却</button>` : ""}
-      <button class="btn btn-sm btn-danger-ghost" data-act="delete" type="button">删除</button>
+    <div class="set-ctrl">
+      ${!a.state_ready ? `<button class="btn btn-sm btn-primary" data-act="login" type="button">登录</button>` : ""}
+      <button class="set-more-btn" data-acc-menu type="button" aria-haspopup="menu" aria-expanded="false" aria-label="账号「${esc(a.label)}」更多操作">⋯</button>
     </div>
   `;
 
-  card.querySelector(".drag-handle").addEventListener("dragstart", (e) => {
+  row.querySelector(".set-acc-grip").addEventListener("dragstart", (e) => {
+    if (isMobileViewport()) {
+      e.preventDefault();
+      return;
+    }
+    closeActionMenu();
     e.dataTransfer.effectAllowed = "move";
     e.dataTransfer.setData("text/plain", a.id);
-    e.dataTransfer.setDragImage(card, 20, 20);
-    setTimeout(() => card.classList.add("dragging"), 0); // after the browser snapshots the drag image
+    e.dataTransfer.setDragImage(row, 20, 20);
+    setTimeout(() => row.classList.add("dragging"), 0);
   });
 
-  card.querySelectorAll("[data-move]").forEach((btn) => btn.addEventListener("click", () => {
+  const loginBtn = row.querySelector('[data-act="login"]');
+  if (loginBtn) {
+    loginBtn.addEventListener("click", () => openAppleLogin(a));
+  }
+
+  const moveAccount = (targetIdx) => {
     const ids = accounts.map((x) => x.id);
     ids.splice(idx, 1);
-    ids.splice({ top: 0, up: idx - 1, down: idx + 1 }[btn.dataset.move], 0, a.id);
-    saveAccountOrder(ids, { id: a.id, move: btn.dataset.move });
-  }));
-
-  const actions = {
-    edit: () => openAccountEditor(a),
-    login: () => openAppleLogin(a),
-    check: async (btn) => {
-      btn.textContent = "检测中…";
-      const res = await apiFetch(`/api/accounts/${encodeURIComponent(a.id)}/check-session`, { method: "POST" });
-      accountChecks.set(a.id, res);
-      toast(`「${a.label}」${res.summary}`, res.valid ? "ok" : "warn");
-      await reloadAccounts();
-    },
-    toggle: async () => { await patchAccount(a.id, { enabled: !a.enabled }); await reloadAccounts(); },
-    cooldown: async () => { await patchAccount(a.id, { clear_cooldown: true }); toast("已清除冷却", "ok"); await reloadAccounts(); },
-    delete: async () => {
-      if (!window.confirm(`删除账号「${a.label}」？\n\n账号会从列表移除；位于账号目录内的会话文件会改名为 .removed_* 保留。`)) return;
-      await apiFetch(`/api/accounts/${encodeURIComponent(a.id)}`, { method: "DELETE" });
-      accountChecks.delete(a.id);
-      toast("已删除账号", "ok");
-      await reloadAccounts();
-    },
+    ids.splice(targetIdx, 0, a.id);
+    saveAccountOrder(ids, a.id);
   };
-  card.querySelectorAll("[data-act]").forEach((btn) => btn.addEventListener("click", async () => {
-    const text = btn.textContent;
-    btn.disabled = true;
-    await withToast(() => actions[btn.dataset.act](btn));
-    btn.disabled = false;
-    btn.textContent = text;
-  }));
-  return card;
+
+  const menuBtn = row.querySelector("[data-acc-menu]");
+  menuBtn.addEventListener("click", () => {
+    const items = [
+      { label: "编辑", actionId: "edit", onSelect: () => openAccountEditor(a) },
+      {
+        label: "检测登录状态",
+        actionId: "check",
+        onSelect: () => withToast(async () => {
+          toast(`正在检测「${a.label}」的登录状态…`, "ok");
+          const res = await apiFetch(`/api/accounts/${encodeURIComponent(a.id)}/check-session`, { method: "POST" });
+          accountChecks.set(a.id, res);
+          toast(`「${a.label}」${res.summary}`, res.valid ? "ok" : "warn");
+          await reloadAccounts();
+        }),
+      },
+    ];
+    if (a.state_ready) {
+      items.push({ label: "重新登录", actionId: "relogin", onSelect: () => openAppleLogin(a) });
+    }
+    if (idx > 0) {
+      items.push({ label: "置顶", actionId: "top", onSelect: () => moveAccount(0) });
+      items.push({ label: "上移", actionId: "up", onSelect: () => moveAccount(idx - 1) });
+    }
+    if (idx < last) {
+      items.push({ label: "下移", actionId: "down", onSelect: () => moveAccount(idx + 1) });
+    }
+    if (a.in_cooldown) {
+      items.push({
+        label: "清除冷却",
+        actionId: "cooldown",
+        onSelect: () => withToast(async () => {
+          await patchAccount(a.id, { clear_cooldown: true });
+          toast("已清除冷却", "ok");
+          await reloadAccounts();
+        }),
+      });
+    }
+    items.push({ type: "divider" });
+    items.push({
+      label: a.enabled ? "停用" : "启用",
+      actionId: "toggle",
+      onSelect: () => withToast(async () => {
+        await patchAccount(a.id, { enabled: !a.enabled });
+        toast(a.enabled ? `已停用「${a.label}」` : `已启用「${a.label}」`, "ok");
+        await reloadAccounts();
+      }),
+    });
+    items.push({
+      label: "删除",
+      actionId: "delete",
+      danger: true,
+      onSelect: () => withToast(async () => {
+        if (!window.confirm(`删除账号「${a.label}」？\n\n账号会从列表移除；位于账号目录内的会话文件会改名为 .removed_* 保留。`)) return;
+        await apiFetch(`/api/accounts/${encodeURIComponent(a.id)}`, { method: "DELETE" });
+        accountChecks.delete(a.id);
+        toast("已删除账号", "ok");
+        await reloadAccounts();
+      }),
+    });
+    openActionMenu(menuBtn, items, { align: "right", ariaLabel: `账号「${a.label}」操作` });
+  });
+  return row;
 }
 
 // ---- Account editor ---------------------------------------------------------
@@ -6256,6 +6552,90 @@ function isPlainHttpNonLanUrl(raw) {
   }
 }
 
+const SETTINGS_TABS = [
+  ["accounts", "账号"],
+  ["download", "下载"],
+  ["playback", "播放"],
+  ["members", "成员"],
+  ["system", "系统"],
+];
+
+function normalizeSettingsSection(raw) {
+  const sec = String(raw || "").trim().toLowerCase();
+  if (sec === "policy" || sec === "download") return "download";
+  if (sec === "playback") return "playback";
+  if (sec === "users" || sec === "members") return "members";
+  if (sec === "system") return "system";
+  return "accounts";
+}
+
+const SETTINGS_FIELDS = [
+  { key: "output_format", tab: "download", type: "string", inputId: "cfgFormat" },
+  { key: "metadata_lang", tab: "download", type: "string", inputId: "cfgLang" },
+  { key: "simplify_lyrics", tab: "download", type: "bool", inputId: "cfgSimplifyLyrics" },
+  { key: "write_lrc", tab: "download", type: "bool", inputId: "cfgWriteLrc" },
+  { key: "auto_sync_subscriptions", tab: "download", type: "bool", inputId: "cfgAutoSync" },
+  { key: "auto_sync_interval_hours", tab: "download", type: "int", inputId: "cfgAutoSyncHours", min: 6, max: 168, label: "检查间隔" },
+  { key: "auto_enqueue_synced", tab: "download", type: "bool", inputId: "cfgAutoEnqueue" },
+  { key: "auto_region_upgrade", tab: "download", type: "bool", inputId: "cfgAutoRegionUpgrade" },
+  { key: "auto_region_upgrade_unknown_source", tab: "download", type: "bool", inputId: "cfgAutoRegionUpgradeUnknown" },
+  { key: "delete_replaced_files", tab: "download", type: "bool", inputId: "cfgDeleteReplacedFiles" },
+  { key: "concurrency", tab: "download", advanced: true, type: "int", inputId: "cfgConc", min: 1, max: 4, label: "同时下载几首" },
+  { key: "throttle_min_secs", tab: "download", advanced: true, type: "float", inputId: "cfgTMin", min: 0, max: 60, label: "最短间隔" },
+  { key: "throttle_max_secs", tab: "download", advanced: true, type: "float", inputId: "cfgTMax", min: 0, max: 120, label: "最长间隔" },
+  { key: "ondemand_prefetch_album_first", tab: "playback", type: "bool", inputId: "cfgAlbumFirst" },
+  { key: "ondemand_prefetch_count", tab: "playback", type: "select_int", inputId: "cfgPrefetch" },
+  { key: "auto_complete_album_mode", tab: "playback", type: "string", inputId: "cfgAlbumMode" },
+  { key: "auto_complete_album_max_tracks", tab: "playback", type: "int", inputId: "cfgAlbumMax", min: 1, max: 50, label: "不补齐的专辑曲目数" },
+  { key: "auto_quota_reserve", tab: "playback", type: "int", inputId: "cfgQuotaReserve", min: 0, max: 400, label: "留给手动下载的额度" },
+  { key: "subsonic_storefront", tab: "playback", type: "string", inputId: "cfgSubsonicSf" },
+  { key: "subsonic_chart_storefronts", tab: "playback", type: "sf_list", inputId: "cfgChartSfs" },
+];
+
+function extractSettingsSnapshot(raw) {
+  const s = raw || {};
+  return {
+    output_format: String(s.output_format || "flac"),
+    metadata_lang: String(s.metadata_lang || "zh-Hans-CN"),
+    simplify_lyrics: Boolean(s.simplify_lyrics),
+    write_lrc: Boolean(s.write_lrc),
+    auto_sync_subscriptions: Boolean(s.auto_sync_subscriptions),
+    auto_sync_interval_hours: Number(s.auto_sync_interval_hours ?? 24),
+    auto_enqueue_synced: Boolean(s.auto_enqueue_synced),
+    auto_region_upgrade: s.auto_region_upgrade !== false,
+    auto_region_upgrade_unknown_source: Boolean(s.auto_region_upgrade_unknown_source),
+    delete_replaced_files: Boolean(s.delete_replaced_files),
+    concurrency: Number(s.concurrency ?? 3),
+    throttle_min_secs: Number(s.throttle_min_secs ?? 0),
+    throttle_max_secs: Number(s.throttle_max_secs ?? 0),
+    ondemand_prefetch_album_first: Boolean(s.ondemand_prefetch_album_first),
+    ondemand_prefetch_count: Number(s.ondemand_prefetch_count ?? 1),
+    auto_complete_album_mode: String(s.auto_complete_album_mode || "off"),
+    auto_complete_album_max_tracks: Number(s.auto_complete_album_max_tracks ?? 20),
+    auto_quota_reserve: Number(s.auto_quota_reserve ?? 50),
+    subsonic_storefront: String(s.subsonic_storefront || ""),
+    subsonic_chart_storefronts: Array.isArray(s.subsonic_chart_storefronts)
+      ? s.subsonic_chart_storefronts.map((c) => String(c || "").trim().toUpperCase()).filter(Boolean)
+      : [],
+  };
+}
+
+function makeDraftFromSnapshot(snap) {
+  const d = {};
+  for (const spec of SETTINGS_FIELDS) {
+    if (spec.type === "int" || spec.type === "float") d[spec.key] = String(snap[spec.key]);
+    else if (spec.type === "sf_list") d[spec.key] = [...snap[spec.key]];
+    else d[spec.key] = snap[spec.key];
+  }
+  return d;
+}
+
+function formatChartSfsSummary(list) {
+  const ordered = SUBSONIC_SFS.filter((id) => (list || []).includes(id));
+  if (!ordered.length) return "跟随上面的区";
+  return ordered.map((id) => sfShortLabel(id)).join("、");
+}
+
 async function renderSettings(root) {
   const [accRes, setRes, usrRes, tokRes] = await Promise.all([
     apiFetch("/api/accounts"),
@@ -6264,475 +6644,789 @@ async function renderSettings(root) {
     apiFetch("/api/api-tokens"),
   ]);
   if (!root.isConnected) return; // another page was opened meanwhile
-  const s = setRes.settings;
-  state.settings = s;
-  const initSec = (state.viewParam && state.viewParam.section) || "accounts";
-  root.dataset.mSettingsSec = initSec;
-  const settingsSecOrder = ["accounts", "policy", "users"];
+
+  latestAccountsCache = accRes.accounts || [];
+  state.settings = setRes.settings;
+  let usersList = usrRes.users || [];
+  let tokensList = tokRes.tokens || [];
+
+  let activeTab = normalizeSettingsSection(state.viewParam && state.viewParam.section);
+  let manualBindOpen = false;
+  let advancedExpanded = false;
+  let chartPickerOpen = false;
+  let createUserOpen = false;
+  let publicUrlOpen = false;
+  let createTokOpen = false;
+  let revokedExpanded = false;
+  let activeShare = null;
+  let lastCreatedToken = null; // { raw, scopeLabel }
+  let openResetUserId = null;
+
+  let saved = extractSettingsSnapshot(setRes.settings);
+  let draft = makeDraftFromSnapshot(saved);
+  const editVersion = Object.fromEntries(SETTINGS_FIELDS.map((f) => [f.key, 0]));
+  const fieldErrors = {};
+  let saveError = "";
+  let saving = false;
+
+  const isFieldDirty = (spec) => {
+    const k = spec.key;
+    if (spec.type === "bool") return Boolean(draft[k]) !== Boolean(saved[k]);
+    if (spec.type === "string") return String(draft[k] ?? "") !== String(saved[k] ?? "");
+    if (spec.type === "select_int") return Number(draft[k]) !== Number(saved[k]);
+    if (spec.type === "sf_list") {
+      const a = new Set((draft[k] || []).map((x) => String(x).toUpperCase()));
+      const b = new Set((saved[k] || []).map((x) => String(x).toUpperCase()));
+      if (a.size !== b.size) return true;
+      for (const x of a) if (!b.has(x)) return true;
+      return false;
+    }
+    const raw = String(draft[k] ?? "").trim();
+    if (!raw) return true;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return true;
+    if (spec.type === "int" && !Number.isInteger(n)) return true;
+    return n !== Number(saved[k]);
+  };
+
+  const hasUnsavedChanges = () => SETTINGS_FIELDS.some(isFieldDirty);
+
+  const validateNumericField = (spec) => {
+    const raw = String(draft[spec.key] ?? "").trim();
+    if (!raw) return `请填写${spec.label}`;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return `${spec.label}必须是有效数字`;
+    if (spec.type === "int" && !Number.isInteger(n)) return `${spec.label}必须是 ${spec.min}–${spec.max} 的整数`;
+    if (n < spec.min || n > spec.max) {
+      return spec.type === "int"
+        ? `${spec.label}必须是 ${spec.min}–${spec.max} 的整数`
+        : `${spec.label}必须在 ${spec.min}–${spec.max} 之间`;
+    }
+    return "";
+  };
+
+  const computePatchAndErrors = () => {
+    const patch = {};
+    const invalid = [];
+    for (const spec of SETTINGS_FIELDS) {
+      if (!isFieldDirty(spec)) continue;
+      if (spec.type === "int" || spec.type === "float") {
+        const msg = validateNumericField(spec);
+        if (msg) {
+          invalid.push({ spec, message: msg });
+        } else {
+          patch[spec.key] = Number(String(draft[spec.key]).trim());
+        }
+      } else if (spec.type === "select_int") {
+        patch[spec.key] = Number(draft[spec.key]);
+      } else if (spec.type === "bool") {
+        patch[spec.key] = Boolean(draft[spec.key]);
+      } else if (spec.type === "sf_list") {
+        patch[spec.key] = SUBSONIC_SFS.filter((id) => (draft[spec.key] || []).includes(id));
+      } else {
+        patch[spec.key] = String(draft[spec.key] ?? "");
+      }
+    }
+    return { patch, invalid };
+  };
+
+  const onBeforeUnload = (e) => {
+    if (!hasUnsavedChanges()) return;
+    e.preventDefault();
+    e.returnValue = "";
+  };
+  window.addEventListener("beforeunload", onBeforeUnload);
+  state.beforeLeaveView = () => {
+    if (!hasUnsavedChanges()) return true;
+    return window.confirm("下载或播放设置还有改动没保存，确定要离开吗？");
+  };
+  state.onSameViewParam = (param) => {
+    if (param && param.section) switchTab(normalizeSettingsSection(param.section));
+  };
+  let saveBarResizeObs = null;
+  state.viewCleanup = () => {
+    window.removeEventListener("beforeunload", onBeforeUnload);
+    if (saveBarResizeObs) {
+      saveBarResizeObs.disconnect();
+      saveBarResizeObs = null;
+    }
+    closeActionMenu();
+  };
 
   root.innerHTML = `
-    <div class="page-head"><h1 class="page-title">设置、多区账号池与用户管理</h1></div>
-
-    <div id="settingsMobileSeg" class="seg-tabs m-only" style="--seg-count:3;" role="tablist" aria-label="设置分区">
-      <span class="seg-pill" aria-hidden="true"></span>
-      <button class="seg-btn ${initSec === "accounts" ? "active" : ""}" data-m-set-sec="accounts" role="tab" type="button">多区账号池</button>
-      <button class="seg-btn ${initSec === "policy" ? "active" : ""}" data-m-set-sec="policy" role="tab" type="button">策略与系统</button>
-      <button class="seg-btn ${initSec === "users" ? "active" : ""}" data-m-set-sec="users" role="tab" type="button">成员与令牌</button>
-    </div>
-
-    <div class="card" data-settings-group="accounts">
-      <div class="card-head">
-        <h3 class="card-title">多区 Apple Music 账号池（<span id="accCount">0</span>）</h3>
-        <div class="row-actions">
-          <button class="btn btn-sm" id="manualBindToggle" type="button" aria-expanded="false" aria-controls="manualBindBox">手动绑定目录</button>
-          <button class="btn btn-sm" id="discoverAccBtn" type="button">自动扫描目录</button>
-          <button class="btn btn-primary" id="loginAppleBtn" type="button">+ 登录 Apple 账号</button>
+    <div class="settings-shell" id="settingsShell">
+      <div class="page-head settings-head"><h1 class="page-title">设置</h1></div>
+      <div class="settings-tabs-bar">
+        <div class="discover-source-tabs" id="settingsTabs" role="tablist" aria-label="设置分类">
+          ${SETTINGS_TABS.map(([id, label]) => `
+            <button
+              class="discover-source-btn${activeTab === id ? " active" : ""}"
+              data-settings-tab="${id}"
+              role="tab"
+              aria-selected="${activeTab === id ? "true" : "false"}"
+              type="button"
+            >${esc(label)}</button>
+          `).join("")}
         </div>
       </div>
-      <div class="callout info">
-        排在前面的账号优先用于检索和下载；遇到某区灰歌时，会自动按 ISRC 切换到其他区服补齐。拖动左侧手柄或使用箭头即可调整顺序。
+      <div id="settingsTabPanel" class="settings-panel" role="tabpanel"></div>
+      <div id="settingsSaveDock" class="settings-save-dock hidden">
+        <div class="settings-save-dock-inner">
+          <div id="settingsSaveBar" class="settings-save-bar hidden" role="region" aria-label="未保存的改动">
+            <div class="settings-save-main">
+              <span class="settings-save-text" id="settingsSaveText">有改动还没保存</span>
+              <div class="settings-save-actions">
+                <button class="btn btn-sm" id="discardSettingsBtn" type="button">放弃</button>
+                <button class="btn btn-sm btn-primary" id="saveSettingsBtn" type="button">保存</button>
+              </div>
+            </div>
+            <div class="settings-save-err hidden" id="settingsSaveErr" role="alert"></div>
+          </div>
+        </div>
       </div>
-      <div class="manual-bind hidden" id="manualBindBox">
-        <div class="field-hint">适用于已在别处登录好的 Hiro 会话目录。放在 <span class="code-inline">/data/accounts/&lt;目录名&gt;</span> 且含 <span class="code-inline">session.json</span> 的会话可直接用「自动扫描目录」。</div>
+    </div>
+  `;
+
+  const shellEl = $("settingsShell");
+  const tabsEl = $("settingsTabs");
+  const panelEl = $("settingsTabPanel");
+  const saveDockEl = $("settingsSaveDock");
+  const saveBarEl = $("settingsSaveBar");
+  const saveTextEl = $("settingsSaveText");
+  const saveErrEl = $("settingsSaveErr");
+  const discardBtn = $("discardSettingsBtn");
+  const saveBtn = $("saveSettingsBtn");
+
+  function syncFieldErrorsUi() {
+    for (const spec of SETTINGS_FIELDS) {
+      if (spec.type !== "int" && spec.type !== "float") continue;
+      const errEl = $(`err_${spec.key}`);
+      const inp = $(spec.inputId);
+      const msg = fieldErrors[spec.key] || "";
+      if (errEl) {
+        errEl.textContent = msg;
+        errEl.classList.toggle("hidden", !msg);
+      }
+      if (inp) {
+        inp.classList.toggle("is-invalid", Boolean(msg));
+        if (msg) inp.setAttribute("aria-invalid", "true");
+        else inp.removeAttribute("aria-invalid");
+      }
+    }
+  }
+
+  const syncSaveBarReserve = () => {
+    if (!root.isConnected) return;
+    if (saveBarEl.classList.contains("hidden")) {
+      shellEl.style.removeProperty("--save-bar-reserve");
+      return;
+    }
+    const h = Math.ceil(saveBarEl.getBoundingClientRect().height || saveBarEl.offsetHeight || 56);
+    shellEl.style.setProperty("--save-bar-reserve", `${h + 16}px`);
+  };
+  if (typeof ResizeObserver === "function") {
+    saveBarResizeObs = new ResizeObserver(syncSaveBarReserve);
+    saveBarResizeObs.observe(saveBarEl);
+  }
+
+  function updateSaveBar() {
+    if (!root.isConnected) return;
+    const visible = hasUnsavedChanges() || saving;
+    saveDockEl.classList.toggle("hidden", !visible);
+    saveBarEl.classList.toggle("hidden", !visible);
+    shellEl.classList.toggle("has-save-bar", visible);
+    saveBtn.disabled = saving;
+    discardBtn.disabled = saving;
+    saveBtn.textContent = saving ? "保存中…" : "保存";
+    saveTextEl.textContent = saving ? "正在保存改动…" : "有改动还没保存";
+    saveErrEl.textContent = saveError;
+    saveErrEl.classList.toggle("hidden", !saveError);
+    syncSaveBarReserve();
+  }
+
+  function markDraftEdited(key, value) {
+    draft[key] = value;
+    editVersion[key] += 1;
+    if (fieldErrors[key]) {
+      fieldErrors[key] = "";
+      syncFieldErrorsUi();
+    }
+    if (saveError) saveError = "";
+    updateSaveBar();
+  }
+
+  function syncMountedControl(spec) {
+    const el = $(spec.inputId);
+    if (!el) return;
+    if (spec.type === "bool") {
+      el.checked = Boolean(draft[spec.key]);
+      if (spec.key === "auto_region_upgrade") {
+        const sub = $("cfgAutoRegionUpgradeUnknown");
+        if (sub) {
+          sub.disabled = !draft.auto_region_upgrade;
+          sub.closest(".set-row")?.classList.toggle("is-disabled", !draft.auto_region_upgrade);
+        }
+      }
+    } else if (spec.type === "sf_list") {
+      const selected = new Set(draft[spec.key] || []);
+      el.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+        cb.checked = selected.has(cb.value);
+      });
+      if ($("chartSfsSummary")) $("chartSfsSummary").textContent = formatChartSfsSummary(draft[spec.key]);
+    } else {
+      el.value = String(draft[spec.key] ?? "");
+      if (spec.key === "concurrency" && $("advSummaryVal")) {
+        const num = Number(String(draft.concurrency).trim());
+        $("advSummaryVal").textContent = `${Number.isFinite(num) && String(draft.concurrency).trim() !== "" ? num : saved.concurrency} 首`;
+      }
+    }
+  }
+
+  discardBtn.addEventListener("click", () => {
+    if (saving) return;
+    draft = makeDraftFromSnapshot(saved);
+    for (const k of Object.keys(fieldErrors)) fieldErrors[k] = "";
+    saveError = "";
+    for (const spec of SETTINGS_FIELDS) syncMountedControl(spec);
+    syncFieldErrorsUi();
+    updateSaveBar();
+  });
+
+  saveBtn.addEventListener("click", async () => {
+    if (saving) return;
+    for (const k of Object.keys(fieldErrors)) fieldErrors[k] = "";
+    saveError = "";
+    const { patch, invalid } = computePatchAndErrors();
+    if (invalid.length) {
+      invalid.forEach(({ spec, message }) => { fieldErrors[spec.key] = message; });
+      const first = invalid[0].spec;
+      if (activeTab !== first.tab) {
+        switchTab(first.tab);
+      }
+      if (first.advanced && !advancedExpanded) {
+        advancedExpanded = true;
+        renderActivePanel();
+      }
+      syncFieldErrorsUi();
+      const targetInput = $(first.inputId);
+      if (targetInput) {
+        targetInput.scrollIntoView({ behavior: "smooth", block: "center" });
+        targetInput.focus();
+      }
+      updateSaveBar();
+      return;
+    }
+    if (!Object.keys(patch).length) {
+      updateSaveBar();
+      return;
+    }
+
+    saving = true;
+    const sentVersions = { ...editVersion };
+    updateSaveBar();
+    try {
+      const res = await apiFetch("/api/settings", { method: "PATCH", body: patch });
+      if (!root.isConnected) return;
+      state.settings = res.settings;
+      saved = extractSettingsSnapshot(res.settings);
+      for (const spec of SETTINGS_FIELDS) {
+        if (editVersion[spec.key] === sentVersions[spec.key]) {
+          if (spec.type === "int" || spec.type === "float") draft[spec.key] = String(saved[spec.key]);
+          else if (spec.type === "sf_list") draft[spec.key] = [...saved[spec.key]];
+          else draft[spec.key] = saved[spec.key];
+          syncMountedControl(spec);
+        }
+      }
+      toast("设置已保存", "ok");
+    } catch (err) {
+      if (!root.isConnected) return;
+      saveError = err.message || "保存失败，请重试";
+      toast(saveError, "err");
+    } finally {
+      saving = false;
+      if (root.isConnected) updateSaveBar();
+    }
+  });
+
+  // ---- Tab 1: Accounts ----
+  function renderAccountsTab() {
+    panelEl.innerHTML = `
+      <p class="settings-note">排在前面的先用；一个区没有的歌，自动去其他区找。<span class="d-only">拖动左侧可调整顺序。</span></p>
+      <div class="set-group">
+        <div id="accListBox" class="set-list"></div>
+      </div>
+      <div class="set-actions-bar">
+        <button class="btn btn-primary" id="loginAppleBtn" type="button">+ 登录 Apple 账号</button>
+        <button class="btn" id="fromDirMenuBtn" type="button" aria-haspopup="menu" aria-expanded="false">从目录添加 ⌄</button>
+      </div>
+      <div class="manual-bind${manualBindOpen ? "" : " hidden"}" id="manualBindBox">
+        <div class="field-hint">如果已在别处登录好 Hiro，可在这里填写目录路径。放在 <span class="code-inline">/data/accounts/&lt;目录名&gt;</span> 且含 <span class="code-inline">session.json</span> 的目录可直接选「自动扫描」。</div>
         <div class="toolbar">
           <input type="text" id="newAccLabel" placeholder="账号别名，例如 美区主号" style="flex:1;min-width:170px;" />
-          <select id="newAccSf" style="width:120px;" aria-label="区服">
+          <select id="newAccSf" style="width:128px;" aria-label="地区">
             <option value="">自动识别</option>
             ${storefrontOptions("")}
           </select>
           <input type="text" id="newAccStateDir" placeholder="会话目录，如 /data/accounts/us-main" style="flex:1;min-width:210px;" />
-          <input type="number" id="newAccLimit" value="500" min="1" max="5000" style="width:100px;" title="每日配额" aria-label="每日配额" />
-          <button class="btn" id="addAccBtn" type="button">绑定</button>
+          <input type="number" id="newAccLimit" value="500" min="1" max="5000" style="width:100px;" title="每日额度" aria-label="每日额度" />
+          <button class="btn btn-primary" id="addAccBtn" type="button">添加</button>
+          <button class="btn" id="manualBindCancelBtn" type="button">取消</button>
         </div>
       </div>
-      <div id="accListBox" class="acc-list"></div>
-    </div>
+    `;
 
-    <div class="card" data-settings-group="policy">
-      <div class="card-head">
-        <h3 class="card-title">下载、格式与元数据策略</h3>
-        <div class="row-actions">
-          <button class="btn btn-sm" id="setSimplifyLyricsBtn" type="button">存量歌词繁转简</button>
-          <button class="btn btn-sm" id="setScanBtn" type="button">立即增量扫描 /music</button>
-        </div>
-      </div>
-      <div class="toolbar">
-        <label class="field" style="flex:1;min-width:170px;">
-          <span>输出音频格式</span>
-          <select id="cfgFormat">
-            <option value="flac" ${s.output_format === "flac" ? "selected" : ""}>FLAC（默认，通用 24-bit Hi-Res / 无损）</option>
-            <option value="alac" ${s.output_format === "alac" ? "selected" : ""}>原生 ALAC M4A（零转码苹果原盘）</option>
-          </select>
-        </label>
-        <label class="field" style="flex:1;min-width:170px;">
-          <span>标签语言偏好（与下载账号区解耦）</span>
-          <select id="cfgLang">
-            <option value="zh-Hans-CN" ${s.metadata_lang === "zh-Hans-CN" ? "selected" : ""}>简体中文 (zh-Hans-CN)</option>
-            <option value="zh-Hant-TW" ${s.metadata_lang === "zh-Hant-TW" ? "selected" : ""}>繁體中文 (zh-Hant-TW)</option>
-            <option value="en-US" ${s.metadata_lang === "en-US" ? "selected" : ""}>English (en-US)</option>
-            <option value="ja-JP" ${s.metadata_lang === "ja-JP" ? "selected" : ""}>日本語 (ja-JP)</option>
-          </select>
-        </label>
-        <label class="field" style="width:110px;">
-          <span>下载并发</span>
-          <input type="number" id="cfgConc" value="${s.concurrency}" min="1" max="4" />
-        </label>
-        <label class="field" style="width:110px;">
-          <span>防风控最小间隔(s)</span>
-          <input type="number" id="cfgTMin" value="${s.throttle_min_secs}" min="0" max="60" step="0.5" />
-        </label>
-        <label class="field" style="width:110px;">
-          <span>最大间隔(s)</span>
-          <input type="number" id="cfgTMax" value="${s.throttle_max_secs}" min="0" max="120" step="0.5" />
-        </label>
-      </div>
-      <div class="check-row">
-        <label><input type="checkbox" id="cfgSimplifyLyrics" ${s.simplify_lyrics ? "checked" : ""} /> 歌词繁体转简体（开启后写入内嵌及外置歌词时自动将繁体中文转为简体，智能跳过日语假名行）</label>
-        <label><input type="checkbox" id="cfgWriteLrc" ${s.write_lrc ? "checked" : ""} /> 额外写出同名外置 .lrc 文件（默认仅自动内嵌同步歌词与封面，目录更整洁）</label>
-      </div>
-      <div class="toolbar">
-        <label class="field" style="flex:1;min-width:260px;max-width:420px;">
-          <span>OpenSubsonic 客户端榜单映射区服</span>
-          <select id="cfgSubsonicSf">
-            <option value="">跟随首选账号区服</option>
-            ${SUBSONIC_SFS.map((id) => `<option value="${id}" ${s.subsonic_storefront === id ? "selected" : ""}>${esc(SF_LABELS.get(id))}</option>`).join("")}
-          </select>
-          <span class="field-hint">决定 Arpeggi 等客户端歌单页里的 [精选] 歌单、在线搜索与默认 [榜单] 来自哪个地区。</span>
-        </label>
-        <fieldset class="field" style="flex:1;min-width:260px;">
-          <legend>客户端展示的 Top 50 热门单曲榜（可多选）</legend>
-          <div class="check-row" id="cfgChartSfs">
-            ${SUBSONIC_SFS.map((id) => `<label><input type="checkbox" value="${id}" ${s.subsonic_chart_storefronts.includes(id) ? "checked" : ""} /> ${esc(SF_LABELS.get(id))}</label>`).join("")}
-          </div>
-          <span class="field-hint">勾选后，客户端歌单页顶部依次展示这些地区的榜单；全部不选则只展示「榜单映射区服」的一张。</span>
-        </fieldset>
-      </div>
-      <div class="check-row">
-        <label><input type="checkbox" id="cfgAutoSync" ${s.auto_sync_subscriptions ? "checked" : ""} /> 定时自动同步已启用的订阅歌手，发现新歌与缺口</label>
-        <label>每 <input type="number" id="cfgAutoSyncHours" value="${esc(s.auto_sync_interval_hours)}" min="6" max="168" style="width:76px;padding:6px 8px;" aria-label="自动同步间隔（小时）" /> 小时</label>
-        <label><input type="checkbox" id="cfgAutoEnqueue" ${s.auto_enqueue_synced ? "checked" : ""} /> 同步后自动把待补曲目加入下载队列</label>
-        <span class="field-hint">${s.last_auto_sync_at ? `上次自动同步：${esc(new Date(s.last_auto_sync_at * 1000).toLocaleString())}` : "尚未自动同步过"}</span>
-      </div>
-      <div class="field region-upgrade-toggle">
-        <label class="switch switch-title">
-          <input type="checkbox" role="switch" id="cfgAutoRegionUpgrade" ${s.auto_region_upgrade !== false ? "checked" : ""} />
-          <span>自动换成主区的更高音质版本</span>
-        </label>
-        <span class="field-hint">额度用完时先用其他区下载，恢复后只替换时长一致且音质更高的同一录音，旧文件进回收站。</span>
-        <div class="region-upgrade-subtoggle">
-          <label class="switch">
-            <input type="checkbox" role="switch" id="cfgAutoRegionUpgradeUnknown" ${s.auto_region_upgrade_unknown_source ? "checked" : ""} ${s.auto_region_upgrade === false ? "disabled" : ""} />
-            <span>同时检查来源未知的旧歌</span>
-          </label>
-          <span class="field-hint">开启后会一并检查没有来源记录的旧歌（需有 ISRC 且时长一致）；来源明确的其他区曲目仍优先检查。关闭主开关时此项不可用。</span>
-        </div>
-      </div>
-      <div class="field region-upgrade-toggle">
-        <label class="switch switch-title">
-          <input type="checkbox" role="switch" id="cfgDeleteReplacedFiles" ${s.delete_replaced_files ? "checked" : ""} />
-          <span>替换核对无误后立刻删除旧文件</span>
-        </label>
-        <span class="field-hint">开启后，自动升级、手动洗版或重抓歌词完成并完整解码核对无误时，会立刻删除本次换下的旧文件，无法找回（若时长不同或未通过核对仍留在回收站）；关闭则留在回收站。去重与单曲删除不受影响。</span>
-      </div>
-      <div><button class="btn btn-primary" id="saveSettingsBtn" type="button">保存全局配置</button></div>
-    </div>
+    renderAccountList(latestAccountsCache);
 
-    <div class="card" id="fastPlayCard" data-settings-group="policy">
-      <div class="card-head"><h3 class="card-title">在线点播提速与专辑自动补全</h3></div>
-      <div class="field fastplay-toggle">
-        <label class="switch switch-title">
-          <input type="checkbox" role="switch" id="cfgAlbumFirst" ${s.ondemand_prefetch_album_first ? "checked" : ""} />
-          <span>打开专辑时提前备好第 1 首</span>
-        </label>
-        <span class="field-hint">打开在线专辑时在后台提前下载第 1 首，点击即可秒播。每打开一张第 1 首未入库的专辑会用掉 1 首日配额，剩余低于保底值时自动暂停。</span>
-      </div>
-      <div class="settings-grid">
-        <label class="field">
-          <span>智能下一首预取</span>
-          <select id="cfgPrefetch">
-            ${[[0, "关闭"], [1, "预取下 1 首（推荐）"], [2, "预取下 2 首"]].map(([n, label]) => `<option value="${n}" ${s.ondemand_prefetch_count === n ? "selected" : ""}>${label}</option>`).join("")}
-          </select>
-          <span class="field-hint">听在线专辑、榜单或歌单时，提前备好后面未入库的歌，切歌即播。</span>
-        </label>
-        <label class="field">
-          <span>播放后自动补齐整张专辑</span>
-          <select id="cfgAlbumMode">
-            ${[["off", "关闭"], ["album_only", "仅从专辑页点播时补齐（推荐）"], ["all", "所有管理员点播均补齐"]].map(([id, label]) => `<option value="${id}" ${s.auto_complete_album_mode === id ? "selected" : ""}>${label}</option>`).join("")}
-          </select>
-          <span class="field-hint">仅管理员点播会触发，并以最低优先级排队；群星合辑自动跳过。</span>
-        </label>
-        <label class="field">
-          <span>单专辑自动补齐上限（首）</span>
-          <input type="number" id="cfgAlbumMax" value="${esc(s.auto_complete_album_max_tracks)}" min="1" max="50" step="1" inputmode="numeric" required />
-          <span class="field-hint">曲目数超过此值的精选集、豪华版不会自动补齐。</span>
-        </label>
-        <label class="field">
-          <span>自动任务日配额保底（首）</span>
-          <input type="number" id="cfgQuotaReserve" value="${esc(s.auto_quota_reserve)}" min="0" max="400" step="1" inputmode="numeric" required />
-          <span class="field-hint">可用账号今日剩余总额低于此值时，暂停打开专辑预备、预取、自动补全专辑与主区音质自动升级。</span>
-        </label>
-      </div>
-      <div class="form-msg" id="fastPlayMsg" role="alert"></div>
-      <div><button class="btn btn-primary" id="saveFastPlayBtn" type="button">保存点播配置</button></div>
-    </div>
-
-    <div class="card" id="publicUrlCard" data-settings-group="users">
-      <div class="card-head"><h3 class="card-title">对外访问地址</h3></div>
-      <form id="publicUrlForm" class="auth-form" autocomplete="off">
-        <label class="field">
-          <span>外网访问地址（可留空，如反向代理域名）</span>
-          <div class="public-url-row">
-            <input type="text" id="cfgPublicBaseUrl" inputmode="url" value="${esc(s.public_base_url || "")}" placeholder="例如 https://music.example.com（可留空）" />
-            <button class="btn btn-primary" id="savePublicUrlBtn" type="submit">保存地址</button>
-          </div>
-          <span class="field-hint">填写后，「发给对方」和账号弹窗里的服务器地址都会优先显示此地址；留空时默认使用当前访问地址（局域网地址在外面打不开）。仅支持 http:// 或 https://，会自动去掉末尾斜杠。</span>
-        </label>
-        <div class="callout warn hidden" id="publicUrlWarn" role="status"></div>
-        <div class="form-msg" id="publicUrlMsg" role="alert"></div>
-      </form>
-    </div>
-
-    <div class="card" id="usersManageCard" data-settings-group="users">
-      <div class="card-head"><h3 class="card-title">多用户管理（<span id="userCount">${usrRes.users.length}</span>）</h3></div>
-      <form id="createUserForm" class="user-create-form" autocomplete="off">
-        <div class="user-create-grid">
-          <label class="field">
-            <span>用户名</span>
-            <input type="text" id="newUsrName" placeholder="例如 alice" required />
-          </label>
-          <label class="field">
-            <span>显示名（可选）</span>
-            <input type="text" id="newUsrDisp" placeholder="例如 朋友小王" />
-          </label>
-          <label class="field">
-            <span>初始密码（≥6位）</span>
-            <input type="password" id="newUsrPass" autocomplete="new-password" minlength="6" placeholder="至少 6 位" required />
-          </label>
-          <label class="field">
-            <span>角色</span>
-            <select id="newUsrRole">
-              <option value="member">普通成员</option>
-              <option value="admin">管理员</option>
-            </select>
-          </label>
-          <label class="field" id="newUsrAccessWrap">
-            <span>访问范围</span>
-            <select id="newUsrAccess">
-              <option value="player_only" selected>仅播放器（默认）</option>
-              <option value="web_and_player">播放器和网页</option>
-            </select>
-          </label>
-          <button class="btn btn-primary" id="createUserBtn" type="submit">+ 新增用户</button>
-        </div>
-        <p class="field-hint" id="newUsrHint"></p>
-        <div class="form-msg" id="createUserMsg" role="alert"></div>
-      </form>
-      <div id="shareCredBox" class="hidden" aria-live="polite"></div>
-      <div id="userListBox" class="user-list"></div>
-    </div>
-
-    <div class="card" data-settings-group="users">
-      <div class="card-head"><h3 class="card-title">外部 API 令牌（Bot 巡检 / 建库接入 · ${(tokRes.tokens || []).filter((t) => !t.is_revoked).length} 有效）</h3></div>
-      <div class="callout info">
-        支持两档最小权限令牌：<span class="code-inline">at_ro_</span>（只读巡检，仅限 GET）与 <span class="code-inline">at_rw_</span>（受控建库读写：可搜歌、订阅、入队下载、重试与扫盘，但永久禁止碰用户、令牌、多区账号池与全局设置）。明文仅签发瞬间展示一次。
-      </div>
-      <div class="toolbar">
-        <input type="text" id="newTokLabel" placeholder="令牌用途，例如 音乐管家建库令牌" style="flex:1;min-width:180px;" />
-        <select id="newTokScope" style="width:190px;">
-          <option value="read_only">只读巡检 (at_ro_)</option>
-          <option value="library_write">受控建库读写 (at_rw_)</option>
-        </select>
-        <button class="btn btn-primary" id="createTokBtn" type="button">+ 签发令牌</button>
-      </div>
-      <div id="newTokRevealBox" class="hidden"></div>
-      <div id="tokListBox" style="display:flex;flex-direction:column;gap:8px;"></div>
-    </div>
-
-    <div class="card" data-settings-group="policy">
-      <div class="card-head"><h3 class="card-title">系统与版本</h3></div>
-      <dl class="info-list">
-        <div class="info-row"><dt>Auretone 版本</dt><dd id="sysAuretoneVersion"></dd></div>
-        <div class="info-row"><dt>Hiro 引擎版本</dt><dd id="sysHiroVersion"></dd></div>
-        <div class="info-row"><dt>回收站目录</dt><dd id="sysTrashPath"></dd></div>
-        <div class="info-row">
-          <dt>回收站占用</dt>
-          <dd class="sys-trash-row">
-            <span id="sysTrashUsage"></span>
-            <button class="btn btn-sm btn-danger-ghost" id="emptyTrashBtn" type="button" disabled>清空回收站</button>
-          </dd>
-        </div>
-      </dl>
-    </div>
-  `;
-  loadVersionInfo();
-  loadTrashInfo();
-
-  const setSegEl = $("settingsMobileSeg");
-  bindSegmentedSprings(setSegEl, Math.max(0, settingsSecOrder.indexOf(initSec)));
-  setSegEl.querySelectorAll("[data-m-set-sec]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const sec = btn.dataset.mSetSec;
-      root.dataset.mSettingsSec = sec;
-      const idx = Math.max(0, settingsSecOrder.indexOf(sec));
-      setSegEl.querySelectorAll(".seg-btn").forEach((b, i) => b.classList.toggle("active", i === idx));
-      bindSegmentedSprings(setSegEl, idx);
+    $("loginAppleBtn").addEventListener("click", () => openAppleLogin());
+    $("fromDirMenuBtn").addEventListener("click", (e) => {
+      openActionMenu(
+        e.currentTarget,
+        [
+          {
+            label: "自动扫描",
+            actionId: "discover",
+            onSelect: () => withToast(async () => {
+              const r = await apiFetch("/api/accounts/discover", { method: "POST" });
+              const n = (r.discovered || []).length;
+              toast(n ? `自动发现并添加了 ${n} 个已有账号` : "没有发现新的未添加目录", "ok");
+              renderAccountList(r.accounts);
+            }),
+          },
+          {
+            label: "手动填写",
+            actionId: "manual",
+            onSelect: () => {
+              manualBindOpen = true;
+              $("manualBindBox")?.classList.remove("hidden");
+              $("newAccLabel")?.focus();
+            },
+          },
+        ],
+        { align: "left", ariaLabel: "从目录添加账号" },
+      );
     });
-  });
 
-  $("emptyTrashBtn").addEventListener("click", () => {
-    const info = state.trashInfo;
-    if (!info || Number(info.clearable_count || 0) <= 0) return;
-    const countLabel = info.truncated ? `至少 ${Number(info.clearable_count)}` : String(Number(info.clearable_count));
-    const sizeLabel = info.truncated ? `≥ ${fmtBytes(info.clearable_bytes || 0)}` : fmtBytes(info.clearable_bytes || 0);
-    $("emptyTrashSummary").textContent = `确认永久删除回收站中的 ${countLabel} 个文件（共 ${sizeLabel}）？`;
-    $("emptyTrashMsg").textContent = "";
-    $("emptyTrashConfirm").disabled = false;
-    $("emptyTrashConfirm").textContent = "确认清空";
-    $("emptyTrashModal").classList.remove("hidden");
-  });
-
-  renderAccountList(accRes.accounts);
-
-  $("loginAppleBtn").addEventListener("click", () => openAppleLogin());
-
-  $("manualBindToggle").addEventListener("click", () => {
-    const hidden = $("manualBindBox").classList.toggle("hidden");
-    $("manualBindToggle").setAttribute("aria-expanded", String(!hidden));
-  });
-
-  $("discoverAccBtn").addEventListener("click", () => withToast(async () => {
-    const r = await apiFetch("/api/accounts/discover", { method: "POST" });
-    const n = (r.discovered || []).length;
-    toast(n ? `自动发现并绑定了 ${n} 个已有 Hiro 会话账号` : "未发现新的未绑定会话目录", "ok");
-    renderAccountList(r.accounts);
-  }));
-
-  $("addAccBtn").addEventListener("click", () => withToast(async () => {
-    const label = $("newAccLabel").value.trim();
-    if (!label) { toast("请输入账号别名", "warn"); return; }
-    await apiFetch("/api/accounts", {
-      method: "POST",
-      body: {
-        label,
-        storefront: $("newAccSf").value,
-        daily_limit: Number($("newAccLimit").value || 500),
-        state_dir: $("newAccStateDir").value.trim() || null,
-      },
+    $("manualBindCancelBtn").addEventListener("click", () => {
+      manualBindOpen = false;
+      $("manualBindBox")?.classList.add("hidden");
     });
-    toast(`已绑定账号「${label}」`, "ok");
-    $("newAccLabel").value = $("newAccStateDir").value = "";
-    await reloadAccounts();
-  }));
 
-  $("setScanBtn").addEventListener("click", async () => {
-    toast("正在扫描 /music…", "ok");
-    const r = await apiFetch("/api/library/scan", { method: "POST" });
-    toast(`扫盘完成：共 ${r.scan.scanned} 首，新增/更新 ${r.scan.added_or_updated} 首`, "ok");
-  });
-
-  $("setSimplifyLyricsBtn").addEventListener("click", (e) => runBulkSimplifyLyrics(e.currentTarget));
-
-  $("cfgAutoRegionUpgrade").addEventListener("change", () => {
-    $("cfgAutoRegionUpgradeUnknown").disabled = !$("cfgAutoRegionUpgrade").checked;
-  });
-
-  $("saveSettingsBtn").addEventListener("click", async () => {
-    const numOr = (raw, fb) => {
-      const s = String(raw ?? "").trim();
-      if (!s) return fb;
-      const n = Number(s);
-      return Number.isFinite(n) ? n : fb;
-    };
-    const saved = await apiFetch("/api/settings", {
-      method: "PATCH",
-      body: {
-        output_format: $("cfgFormat").value,
-        metadata_lang: $("cfgLang").value,
-        simplify_lyrics: $("cfgSimplifyLyrics").checked,
-        write_lrc: $("cfgWriteLrc").checked,
-        concurrency: numOr($("cfgConc").value, 3),
-        throttle_min_secs: numOr($("cfgTMin").value, 0),
-        throttle_max_secs: numOr($("cfgTMax").value, 0),
-        auto_sync_subscriptions: $("cfgAutoSync").checked,
-        auto_sync_interval_hours: numOr($("cfgAutoSyncHours").value, 24),
-        auto_enqueue_synced: $("cfgAutoEnqueue").checked,
-        auto_region_upgrade: $("cfgAutoRegionUpgrade").checked,
-        auto_region_upgrade_unknown_source: $("cfgAutoRegionUpgradeUnknown").checked,
-        delete_replaced_files: $("cfgDeleteReplacedFiles").checked,
-        subsonic_storefront: $("cfgSubsonicSf").value,
-        subsonic_chart_storefronts: Array.from($("cfgChartSfs").querySelectorAll("input:checked"), (c) => c.value),
-      },
-    });
-    $("cfgAutoSyncHours").value = saved.settings.auto_sync_interval_hours; // the server clamps it to 6–168
-    $("cfgAutoRegionUpgrade").checked = Boolean(saved.settings.auto_region_upgrade);
-    $("cfgAutoRegionUpgradeUnknown").checked = Boolean(saved.settings.auto_region_upgrade_unknown_source);
-    $("cfgAutoRegionUpgradeUnknown").disabled = !saved.settings.auto_region_upgrade;
-    $("cfgDeleteReplacedFiles").checked = Boolean(saved.settings.delete_replaced_files);
-    toast("全局配置已保存", "ok");
-  });
-
-  $("saveFastPlayBtn").addEventListener("click", async (ev) => {
-    const btn = ev.currentTarget;
-    const msg = $("fastPlayMsg");
-    msg.textContent = "";
-    for (const [id, label] of [["cfgAlbumMax", "单专辑自动补齐上限"], ["cfgQuotaReserve", "自动任务日配额保底"]]) {
-      const input = $(id);
-      if (!input.checkValidity()) {
-        msg.textContent = `${label}必须是 ${input.min}–${input.max} 的整数`;
-        input.focus();
+    $("addAccBtn").addEventListener("click", () => withToast(async () => {
+      const label = $("newAccLabel").value.trim();
+      if (!label) {
+        toast("请填写账号别名", "warn");
+        $("newAccLabel").focus();
         return;
       }
-    }
-    btn.disabled = true;
-    try {
-      const { settings } = await apiFetch("/api/settings", {
-        method: "PATCH",
+      await apiFetch("/api/accounts", {
+        method: "POST",
         body: {
-          ondemand_prefetch_album_first: $("cfgAlbumFirst").checked,
-          ondemand_prefetch_count: Number($("cfgPrefetch").value),
-          auto_complete_album_mode: $("cfgAlbumMode").value,
-          auto_complete_album_max_tracks: Number($("cfgAlbumMax").value),
-          auto_quota_reserve: Number($("cfgQuotaReserve").value),
+          label,
+          storefront: $("newAccSf").value,
+          daily_limit: Number($("newAccLimit").value || 500),
+          state_dir: $("newAccStateDir").value.trim() || null,
         },
       });
-      $("cfgAlbumFirst").checked = Boolean(settings.ondemand_prefetch_album_first);
-      $("cfgPrefetch").value = String(settings.ondemand_prefetch_count);
-      $("cfgAlbumMode").value = settings.auto_complete_album_mode;
-      $("cfgAlbumMax").value = settings.auto_complete_album_max_tracks;
-      $("cfgQuotaReserve").value = settings.auto_quota_reserve;
-      toast("点播配置已保存", "ok");
-    } catch (err) {
-      msg.textContent = err.message;
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  // ---- Public Base URL setting ----
-  let activeShare = null;
-
-  function syncPublicUrlWarn(raw, serverWarnings = null) {
-    const warnEl = $("publicUrlWarn");
-    if (!warnEl) return;
-    if (serverWarnings && serverWarnings.length) {
-      warnEl.textContent = serverWarnings.join(" ");
-      warnEl.classList.remove("hidden");
-      return;
-    }
-    if (isPlainHttpNonLanUrl(raw)) {
-      warnEl.textContent = "当前使用 HTTP 明文协议，外网访问时密码会明文传输，建议改用 HTTPS（不影响保存）。";
-      warnEl.classList.remove("hidden");
-    } else {
-      warnEl.textContent = "";
-      warnEl.classList.add("hidden");
-    }
+      toast(`已添加账号「${label}」`, "ok");
+      $("newAccLabel").value = "";
+      $("newAccStateDir").value = "";
+      manualBindOpen = false;
+      $("manualBindBox")?.classList.add("hidden");
+      await reloadAccounts();
+    }));
   }
-  syncPublicUrlWarn(s.public_base_url || "");
-  $("cfgPublicBaseUrl").addEventListener("input", () => {
-    $("publicUrlMsg").textContent = "";
-    syncPublicUrlWarn($("cfgPublicBaseUrl").value);
-  });
-  $("publicUrlForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const msg = $("publicUrlMsg");
-    msg.textContent = "";
-    const btn = $("savePublicUrlBtn");
-    btn.disabled = true;
-    try {
-      const res = await apiFetch("/api/settings", {
-        method: "PATCH",
-        body: { public_base_url: $("cfgPublicBaseUrl").value.trim() },
-      });
-      state.settings = res.settings;
-      $("cfgPublicBaseUrl").value = res.settings.public_base_url || "";
-      syncPublicUrlWarn($("cfgPublicBaseUrl").value, res.warnings || []);
-      if (activeShare) renderShareCard();
-      if (res.warnings && res.warnings.length) {
-        toast("对外访问地址已保存（提示：外网 HTTP 会明文传输密码，建议改用 HTTPS）", "warn");
-      } else {
-        toast(res.settings.public_base_url ? "对外访问地址已保存" : "已清空对外访问地址，将使用当前访问地址", "ok");
-      }
-    } catch (err) {
-      msg.textContent = err.message;
-    } finally {
-      btn.disabled = false;
-    }
-  });
 
-  // ---- Multi-user management ----
+  // ---- Tab 2: Download ----
+  function renderDownloadTab() {
+    const lastSyncText = state.settings.last_auto_sync_at
+      ? `上次检查：${new Date(state.settings.last_auto_sync_at * 1000).toLocaleString()}`
+      : "还没自动检查过";
+    const advConcDisplay = (() => {
+      const raw = String(draft.concurrency ?? "").trim();
+      const n = Number(raw);
+      return raw && Number.isFinite(n) ? n : saved.concurrency;
+    })();
+
+    panelEl.innerHTML = `
+      <section class="set-group">
+        <div class="set-group-head"><h2 class="set-group-title">格式</h2></div>
+        <div class="set-list">
+          <div class="set-row">
+            <label class="set-copy" for="cfgFormat">
+              <span class="set-title">音频格式</span>
+              <span class="set-desc">FLAC 通用无损，ALAC 为苹果原盘 M4A</span>
+            </label>
+            <div class="set-ctrl">
+              <span class="set-select-wrap">
+                <select class="set-select" id="cfgFormat">
+                  <option value="flac" ${draft.output_format === "flac" ? "selected" : ""}>FLAC</option>
+                  <option value="alac" ${draft.output_format === "alac" ? "selected" : ""}>ALAC</option>
+                </select>
+              </span>
+            </div>
+          </div>
+          <div class="set-row">
+            <label class="set-copy" for="cfgLang">
+              <span class="set-title">歌名和专辑名用什么语言</span>
+              <span class="set-desc">不论从哪个区下载，统一按这个语言写入歌名和专辑名</span>
+            </label>
+            <div class="set-ctrl">
+              <span class="set-select-wrap">
+                <select class="set-select" id="cfgLang">
+                  <option value="zh-Hans-CN" ${draft.metadata_lang === "zh-Hans-CN" ? "selected" : ""}>简体中文</option>
+                  <option value="zh-Hant-TW" ${draft.metadata_lang === "zh-Hant-TW" ? "selected" : ""}>繁體中文</option>
+                  <option value="en-US" ${draft.metadata_lang === "en-US" ? "selected" : ""}>English</option>
+                  <option value="ja-JP" ${draft.metadata_lang === "ja-JP" ? "selected" : ""}>日本語</option>
+                </select>
+              </span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="set-group">
+        <div class="set-group-head"><h2 class="set-group-title">歌词</h2></div>
+        <div class="set-list">
+          <div class="set-row">
+            <label class="set-copy" for="cfgSimplifyLyrics">
+              <span class="set-title">繁体转简体</span>
+              <span class="set-desc">写入歌词时自动把繁体中文转成简体，日语原词保持不变</span>
+            </label>
+            <div class="set-ctrl">
+              <label class="set-switch">
+                <input type="checkbox" role="switch" id="cfgSimplifyLyrics" ${draft.simplify_lyrics ? "checked" : ""} />
+              </label>
+            </div>
+          </div>
+          <div class="set-row">
+            <label class="set-copy" for="cfgWriteLrc">
+              <span class="set-title">另存一份 .lrc 歌词文件</span>
+              <span class="set-desc">歌词本来就写在歌曲文件里，一般不用开</span>
+            </label>
+            <div class="set-ctrl">
+              <label class="set-switch">
+                <input type="checkbox" role="switch" id="cfgWriteLrc" ${draft.write_lrc ? "checked" : ""} />
+              </label>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="set-group">
+        <div class="set-group-head"><h2 class="set-group-title">歌手订阅</h2></div>
+        <div class="set-list">
+          <div class="set-row">
+            <label class="set-copy" for="cfgAutoSync">
+              <span class="set-title">自动检查新歌</span>
+              <span class="set-desc">${esc(lastSyncText)}</span>
+            </label>
+            <div class="set-ctrl">
+              <label class="set-switch">
+                <input type="checkbox" role="switch" id="cfgAutoSync" ${draft.auto_sync_subscriptions ? "checked" : ""} />
+              </label>
+            </div>
+          </div>
+          <div class="set-row sub">
+            <label class="set-copy" for="cfgAutoSyncHours">
+              <span class="set-title">多久检查一次</span>
+              <span class="set-desc">可设 6–168 小时</span>
+              <span class="set-row-error hidden" id="err_auto_sync_interval_hours" role="alert"></span>
+            </label>
+            <div class="set-ctrl">
+              <span class="set-num-wrap">
+                <input type="number" class="set-num" id="cfgAutoSyncHours" value="${esc(draft.auto_sync_interval_hours)}" min="6" max="168" step="1" inputmode="numeric" />
+                <span class="set-unit">小时</span>
+              </span>
+            </div>
+          </div>
+          <div class="set-row sub">
+            <label class="set-copy" for="cfgAutoEnqueue">
+              <span class="set-title">查到的新歌自动下载</span>
+              <span class="set-desc">检查到未入库的新歌后，直接排进下载列表</span>
+            </label>
+            <div class="set-ctrl">
+              <label class="set-switch">
+                <input type="checkbox" role="switch" id="cfgAutoEnqueue" ${draft.auto_enqueue_synced ? "checked" : ""} />
+              </label>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="set-group">
+        <div class="set-group-head"><h2 class="set-group-title">音质升级</h2></div>
+        <div class="set-list">
+          <div class="set-row">
+            <label class="set-copy" for="cfgAutoRegionUpgrade">
+              <span class="set-title">有更高音质时自动替换</span>
+              <span class="set-desc">额度恢复后，只换同一录音、时长一致且音质更高的版本</span>
+            </label>
+            <div class="set-ctrl">
+              <label class="set-switch">
+                <input type="checkbox" role="switch" id="cfgAutoRegionUpgrade" ${draft.auto_region_upgrade ? "checked" : ""} />
+              </label>
+            </div>
+          </div>
+          <div class="set-row sub${draft.auto_region_upgrade ? "" : " is-disabled"}">
+            <label class="set-copy" for="cfgAutoRegionUpgradeUnknown">
+              <span class="set-title">也检查来源不明的旧歌</span>
+              <span class="set-desc">开启后会一起检查没有来源记录的旧歌；上面关闭时不可用</span>
+            </label>
+            <div class="set-ctrl">
+              <label class="set-switch">
+                <input type="checkbox" role="switch" id="cfgAutoRegionUpgradeUnknown" ${draft.auto_region_upgrade_unknown_source ? "checked" : ""} ${draft.auto_region_upgrade ? "" : "disabled"} />
+              </label>
+            </div>
+          </div>
+          <div class="set-row">
+            <label class="set-copy" for="cfgDeleteReplacedFiles">
+              <span class="set-title">换好后立刻删除旧文件</span>
+              <span class="set-desc">对自动升级、手动洗版和重抓歌词都生效；核对无误后立刻删掉旧文件，删了找不回来，没通过核对的会留在回收站，关闭时也会留在回收站</span>
+            </label>
+            <div class="set-ctrl">
+              <label class="set-switch">
+                <input type="checkbox" role="switch" id="cfgDeleteReplacedFiles" ${draft.delete_replaced_files ? "checked" : ""} />
+              </label>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="set-group">
+        <div class="set-list">
+          <button class="set-row set-row-btn" id="settingsAdvToggle" type="button" aria-expanded="${advancedExpanded ? "true" : "false"}" aria-controls="settingsAdvBody">
+            <span class="set-copy">
+              <span class="set-title">高级</span>
+              <span class="set-desc">同时下载几首、每首之间隔多久</span>
+            </span>
+            <span class="set-ctrl">
+              <span class="set-val"><span id="advSummaryVal">${esc(String(advConcDisplay))} 首</span><i class="set-chev" aria-hidden="true">›</i></span>
+            </span>
+          </button>
+          <div id="settingsAdvBody" class="${advancedExpanded ? "" : "hidden"}">
+            <div class="set-row sub">
+              <label class="set-copy" for="cfgConc">
+                <span class="set-title">同时下载几首</span>
+                <span class="set-desc">可设 1–4 首</span>
+                <span class="set-row-error hidden" id="err_concurrency" role="alert"></span>
+              </label>
+              <div class="set-ctrl">
+                <span class="set-num-wrap">
+                  <input type="number" class="set-num" id="cfgConc" value="${esc(draft.concurrency)}" min="1" max="4" step="1" inputmode="numeric" />
+                  <span class="set-unit">首</span>
+                </span>
+              </div>
+            </div>
+            <div class="set-row sub">
+              <label class="set-copy" for="cfgTMin">
+                <span class="set-title">最短间隔</span>
+                <span class="set-desc">每首歌之间至少停几秒，0–60 秒</span>
+                <span class="set-row-error hidden" id="err_throttle_min_secs" role="alert"></span>
+              </label>
+              <div class="set-ctrl">
+                <span class="set-num-wrap">
+                  <input type="number" class="set-num" id="cfgTMin" value="${esc(draft.throttle_min_secs)}" min="0" max="60" step="0.5" inputmode="decimal" />
+                  <span class="set-unit">秒</span>
+                </span>
+              </div>
+            </div>
+            <div class="set-row sub">
+              <label class="set-copy" for="cfgTMax">
+                <span class="set-title">最长间隔</span>
+                <span class="set-desc">每首歌之间最多停几秒，0–120 秒，不能小于最短间隔</span>
+                <span class="set-row-error hidden" id="err_throttle_max_secs" role="alert"></span>
+              </label>
+              <div class="set-ctrl">
+                <span class="set-num-wrap">
+                  <input type="number" class="set-num" id="cfgTMax" value="${esc(draft.throttle_max_secs)}" min="0" max="120" step="0.5" inputmode="decimal" />
+                  <span class="set-unit">秒</span>
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    `;
+
+    $("cfgFormat").addEventListener("change", (e) => markDraftEdited("output_format", e.target.value));
+    $("cfgLang").addEventListener("change", (e) => markDraftEdited("metadata_lang", e.target.value));
+    $("cfgSimplifyLyrics").addEventListener("change", (e) => markDraftEdited("simplify_lyrics", e.target.checked));
+    $("cfgWriteLrc").addEventListener("change", (e) => markDraftEdited("write_lrc", e.target.checked));
+    $("cfgAutoSync").addEventListener("change", (e) => markDraftEdited("auto_sync_subscriptions", e.target.checked));
+    $("cfgAutoSyncHours").addEventListener("input", (e) => markDraftEdited("auto_sync_interval_hours", e.target.value));
+    $("cfgAutoEnqueue").addEventListener("change", (e) => markDraftEdited("auto_enqueue_synced", e.target.checked));
+    $("cfgAutoRegionUpgrade").addEventListener("change", (e) => {
+      const on = e.target.checked;
+      markDraftEdited("auto_region_upgrade", on);
+      const sub = $("cfgAutoRegionUpgradeUnknown");
+      if (sub) {
+        sub.disabled = !on;
+        sub.closest(".set-row")?.classList.toggle("is-disabled", !on);
+      }
+    });
+    $("cfgAutoRegionUpgradeUnknown").addEventListener("change", (e) => markDraftEdited("auto_region_upgrade_unknown_source", e.target.checked));
+    $("cfgDeleteReplacedFiles").addEventListener("change", (e) => markDraftEdited("delete_replaced_files", e.target.checked));
+    $("settingsAdvToggle").addEventListener("click", () => {
+      advancedExpanded = !advancedExpanded;
+      $("settingsAdvToggle").setAttribute("aria-expanded", String(advancedExpanded));
+      $("settingsAdvBody").classList.toggle("hidden", !advancedExpanded);
+    });
+    $("cfgConc").addEventListener("input", (e) => {
+      markDraftEdited("concurrency", e.target.value);
+      const raw = e.target.value.trim();
+      const n = Number(raw);
+      if ($("advSummaryVal")) $("advSummaryVal").textContent = `${raw && Number.isFinite(n) ? n : saved.concurrency} 首`;
+    });
+    $("cfgTMin").addEventListener("input", (e) => markDraftEdited("throttle_min_secs", e.target.value));
+    $("cfgTMax").addEventListener("input", (e) => markDraftEdited("throttle_max_secs", e.target.value));
+    syncFieldErrorsUi();
+  }
+
+  // ---- Tab 3: Playback ----
+  function renderPlaybackTab() {
+    panelEl.innerHTML = `
+      <section class="set-group">
+        <div class="set-group-head"><h2 class="set-group-title">点播</h2></div>
+        <div class="set-list">
+          <div class="set-row">
+            <label class="set-copy" for="cfgAlbumFirst">
+              <span class="set-title">打开专辑时先备好第 1 首</span>
+              <span class="set-desc">点开就能响；第 1 首不在库里时用掉 1 首额度</span>
+            </label>
+            <div class="set-ctrl">
+              <label class="set-switch">
+                <input type="checkbox" role="switch" id="cfgAlbumFirst" ${draft.ondemand_prefetch_album_first ? "checked" : ""} />
+              </label>
+            </div>
+          </div>
+          <div class="set-row">
+            <label class="set-copy" for="cfgPrefetch">
+              <span class="set-title">提前备好后面几首</span>
+              <span class="set-desc">听在线专辑、榜单或歌单时，提前备好后面还没入库的歌</span>
+            </label>
+            <div class="set-ctrl">
+              <span class="set-select-wrap">
+                <select class="set-select" id="cfgPrefetch">
+                  <option value="0" ${Number(draft.ondemand_prefetch_count) === 0 ? "selected" : ""}>关闭</option>
+                  <option value="1" ${Number(draft.ondemand_prefetch_count) === 1 ? "selected" : ""}>1 首</option>
+                  <option value="2" ${Number(draft.ondemand_prefetch_count) === 2 ? "selected" : ""}>2 首</option>
+                </select>
+              </span>
+            </div>
+          </div>
+          <div class="set-row">
+            <label class="set-copy" for="cfgAlbumMode">
+              <span class="set-title">听过后补齐整张专辑</span>
+              <span class="set-desc">只有管理员点播会补齐，群星合辑自动跳过</span>
+            </label>
+            <div class="set-ctrl">
+              <span class="set-select-wrap">
+                <select class="set-select" id="cfgAlbumMode">
+                  <option value="off" ${draft.auto_complete_album_mode === "off" ? "selected" : ""}>关闭</option>
+                  <option value="album_only" ${draft.auto_complete_album_mode === "album_only" ? "selected" : ""}>仅从专辑页点播</option>
+                  <option value="all" ${draft.auto_complete_album_mode === "all" ? "selected" : ""}>所有管理员点播</option>
+                </select>
+              </span>
+            </div>
+          </div>
+          <div class="set-row sub">
+            <label class="set-copy" for="cfgAlbumMax">
+              <span class="set-title">多大的专辑不补</span>
+              <span class="set-desc">超过这个数的精选集、豪华版不补（1–50 首）</span>
+              <span class="set-row-error hidden" id="err_auto_complete_album_max_tracks" role="alert"></span>
+            </label>
+            <div class="set-ctrl">
+              <span class="set-num-wrap">
+                <input type="number" class="set-num" id="cfgAlbumMax" value="${esc(draft.auto_complete_album_max_tracks)}" min="1" max="50" step="1" inputmode="numeric" />
+                <span class="set-unit">首</span>
+              </span>
+            </div>
+          </div>
+          <div class="set-row">
+            <label class="set-copy" for="cfgQuotaReserve">
+              <span class="set-title">给手动下载留多少额度</span>
+              <span class="set-desc">剩余额度低于这个数，自动任务先停（0–400 首）</span>
+              <span class="set-row-error hidden" id="err_auto_quota_reserve" role="alert"></span>
+            </label>
+            <div class="set-ctrl">
+              <span class="set-num-wrap">
+                <input type="number" class="set-num" id="cfgQuotaReserve" value="${esc(draft.auto_quota_reserve)}" min="0" max="400" step="1" inputmode="numeric" />
+                <span class="set-unit">首</span>
+              </span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="set-group">
+        <div class="set-group-head"><h2 class="set-group-title">手机播放器里的榜单</h2></div>
+        <div class="set-list">
+          <div class="set-row">
+            <label class="set-copy" for="cfgSubsonicSf">
+              <span class="set-title">榜单和搜索用哪个区</span>
+              <span class="set-desc">决定手机播放器里的精选歌单、在线搜索和默认榜单来自哪个区</span>
+            </label>
+            <div class="set-ctrl">
+              <span class="set-select-wrap">
+                <select class="set-select" id="cfgSubsonicSf">
+                  <option value="" ${draft.subsonic_storefront === "" ? "selected" : ""}>跟随第一个账号</option>
+                  ${SUBSONIC_SFS.map((id) => `<option value="${id}" ${draft.subsonic_storefront === id ? "selected" : ""}>${esc(sfShortLabel(id))}</option>`).join("")}
+                </select>
+              </span>
+            </div>
+          </div>
+          <button class="set-row set-row-btn" id="cfgChartSfsToggle" type="button" aria-expanded="${chartPickerOpen ? "true" : "false"}" aria-controls="cfgChartSfs">
+            <span class="set-copy">
+              <span class="set-title">显示哪些区的热门 50 首</span>
+              <span class="set-desc">可多选；都不选时只显示上面那个区的榜单</span>
+            </span>
+            <span class="set-ctrl">
+              <span class="set-val"><span id="chartSfsSummary">${esc(formatChartSfsSummary(draft.subsonic_chart_storefronts))}</span><i class="set-chev" aria-hidden="true">›</i></span>
+            </span>
+          </button>
+          <div id="cfgChartSfs" class="set-chart-picker${chartPickerOpen ? "" : " hidden"}">
+            ${SUBSONIC_SFS.map((id) => `
+              <label class="set-chart-chip">
+                <input type="checkbox" value="${id}" ${(draft.subsonic_chart_storefronts || []).includes(id) ? "checked" : ""} />
+                <span>${esc(sfShortLabel(id))}</span>
+              </label>
+            `).join("")}
+            <p class="set-chart-hint">勾选后，手机播放器歌单页顶部会依次显示这些区的热门 50 首。</p>
+          </div>
+        </div>
+      </section>
+    `;
+
+    $("cfgAlbumFirst").addEventListener("change", (e) => markDraftEdited("ondemand_prefetch_album_first", e.target.checked));
+    $("cfgPrefetch").addEventListener("change", (e) => markDraftEdited("ondemand_prefetch_count", Number(e.target.value)));
+    $("cfgAlbumMode").addEventListener("change", (e) => markDraftEdited("auto_complete_album_mode", e.target.value));
+    $("cfgAlbumMax").addEventListener("input", (e) => markDraftEdited("auto_complete_album_max_tracks", e.target.value));
+    $("cfgQuotaReserve").addEventListener("input", (e) => markDraftEdited("auto_quota_reserve", e.target.value));
+    $("cfgSubsonicSf").addEventListener("change", (e) => markDraftEdited("subsonic_storefront", e.target.value));
+    $("cfgChartSfsToggle").addEventListener("click", () => {
+      chartPickerOpen = !chartPickerOpen;
+      $("cfgChartSfsToggle").setAttribute("aria-expanded", String(chartPickerOpen));
+      $("cfgChartSfs").classList.toggle("hidden", !chartPickerOpen);
+    });
+    $("cfgChartSfs").addEventListener("change", () => {
+      const checked = Array.from($("cfgChartSfs").querySelectorAll('input[type="checkbox"]:checked'), (c) => c.value);
+      markDraftEdited("subsonic_chart_storefronts", checked);
+      if ($("chartSfsSummary")) $("chartSfsSummary").textContent = formatChartSfsSummary(checked);
+    });
+    syncFieldErrorsUi();
+  }
+
+  // ---- Tab 4: Members ----
   const MEMBER_CREATE_HINT =
     "成员密码会同时作为播放器密码，以可还原的形式保存在服务器上，请不要使用常用密码。升级前的已有成员需重置一次密码才能直接用该密码登录播放器。";
   const ADMIN_CREATE_HINT =
     "管理员账号必须允许登录网页，新建时不会把网页密码明文存库；如需连接播放器请在左下角账号弹窗单独配置。";
 
-  function syncNewUserRoleUi() {
-    const isAdmin = $("newUsrRole").value === "admin";
-    $("newUsrAccess").disabled = isAdmin;
-    $("newUsrAccessWrap").classList.toggle("hidden", isAdmin);
-    $("newUsrHint").textContent = isAdmin ? ADMIN_CREATE_HINT : MEMBER_CREATE_HINT;
+  function subsonicStatusTag(status) {
+    if (status === "synced") return `<span class="set-tag ok">播放器：与登录密码相同</span>`;
+    if (status === "dedicated") return `<span class="set-tag">播放器：独立口令</span>`;
+    return `<span class="set-tag warn">播放器：未设置</span>`;
   }
-  syncNewUserRoleUi();
-  $("newUsrRole").addEventListener("change", syncNewUserRoleUi);
 
   function renderShareCard() {
     const box = $("shareCredBox");
@@ -6752,10 +7446,10 @@ async function renderSettings(root) {
       : `已开通播放器账号 · 发给「${displayName}」`;
     const accessLine = canWebLogin ? "该账号可登录播放器与网页。" : "该账号仅限播放器使用，不能登录网页。";
     const addrHint = !isPublic
-      ? "现在显示的是当前访问地址，对方必须能访问到这个地址；如果是局域网地址，对方在外面打不开（可在上方填写「对外访问地址」）。"
+      ? "现在显示的是当前访问地址，对方必须能访问到这个地址；如果是局域网地址，对方在外面打不开（可在下方填写「外网访问地址」）。"
       : (plainHttpWarn
-        ? "当前对外访问地址使用 HTTP 明文协议，外网访问时密码会明文传输，建议改用 HTTPS。"
-        : "已使用上方设置的对外访问地址；请确认对方网络可访问此地址。");
+        ? "当前外网访问地址使用 HTTP 明文协议，外网访问时密码会明文传输，建议改用 HTTPS。"
+        : "已使用下方设置的外网访问地址；请确认对方网络可访问此地址。");
     const copyPayload = [
       "Auretone 播放器登录信息（Arpeggi / Subsonic）",
       `服务器地址：${serverUrl}`,
@@ -6770,7 +7464,7 @@ async function renderSettings(root) {
         <div class="share-card-head">
           <div class="share-card-title">
             <span>${esc(heading)}</span>
-            <span class="pill ok">仅此一次展示</span>
+            <span class="set-tag ok">仅此一次展示</span>
           </div>
           <button class="btn btn-sm" id="closeShareCredBtn" type="button">关闭</button>
         </div>
@@ -6805,195 +7499,118 @@ async function renderSettings(root) {
     });
   }
 
-  let deleteTimers = [];
-  function clearDeleteTimers() {
-    deleteTimers.forEach((t) => clearTimeout(t));
-    deleteTimers = [];
+  function renderTokenRevealBox() {
+    const box = $("newTokRevealBox");
+    if (!box) return;
+    if (!lastCreatedToken) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    const { raw, scopeLabel } = lastCreatedToken;
+    box.classList.remove("hidden");
+    box.innerHTML = `
+      <div class="callout info">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
+          <strong>新创建的「${esc(scopeLabel)}」令牌（只显示这一次，关闭或刷新后无法再看）：</strong>
+          <button class="btn btn-sm" id="closeRawTokBtn" type="button">关闭</button>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span class="code-inline" id="rawTokValue" style="word-break:break-all;padding:6px 10px;">${esc(raw)}</span>
+          <button class="btn btn-sm btn-primary" id="copyRawTokBtn" type="button">复制令牌</button>
+        </div>
+      </div>
+    `;
+    $("copyRawTokBtn").addEventListener("click", async () => {
+      if (await copyText(raw)) toast("已复制令牌到剪贴板", "ok");
+      else toast("请手动选中上方令牌复制", "warn");
+    });
+    $("closeRawTokBtn").addEventListener("click", () => {
+      lastCreatedToken = null;
+      renderTokenRevealBox();
+    });
   }
 
   async function reloadUsers() {
     const res = await apiFetch("/api/users");
-    const countEl = $("userCount");
-    if (countEl) countEl.textContent = String(res.users.length);
-    renderUserList(res.users);
+    usersList = res.users || [];
+    if (activeTab === "members") renderUserList();
   }
 
-  $("createUserForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const msg = $("createUserMsg");
-    msg.textContent = "";
-    const username = $("newUsrName").value.trim();
-    const displayName = $("newUsrDisp").value.trim();
-    const password = $("newUsrPass").value;
-    const role = $("newUsrRole").value;
-    const canWebLogin = role === "admin" ? true : $("newUsrAccess").value === "web_and_player";
-    const btn = $("createUserBtn");
-    btn.disabled = true;
-    try {
-      const res = await apiFetch("/api/users", {
-        method: "POST",
-        body: {
-          username,
-          display_name: displayName,
-          password,
-          role,
-          can_web_login: canWebLogin,
-        },
-      });
-      const created = res.user;
-      $("newUsrName").value = "";
-      $("newUsrDisp").value = "";
-      $("newUsrPass").value = "";
-      if (created.role === "member") {
-        activeShare = {
-          action: "create",
-          displayName: created.display_name || created.username,
-          username: created.username,
-          password,
-          canWebLogin: Boolean(created.can_web_login),
-        };
-        renderShareCard();
-        toast(`成员「${created.display_name}」已开通播放器账号`, "ok");
-      } else {
-        activeShare = null;
-        renderShareCard();
-        toast(`管理员「${created.display_name}」创建成功`, "ok");
-      }
-      await reloadUsers();
-    } catch (err) {
-      msg.textContent = err.message;
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  function subsonicStatusPill(status) {
-    if (status === "synced") return `<span class="pill ok">播放器：与登录密码相同</span>`;
-    if (status === "dedicated") return `<span class="pill neutral">播放器：独立口令</span>`;
-    return `<span class="pill warn">播放器：未设置</span>`;
+  async function reloadTokens() {
+    const res = await apiFetch("/api/api-tokens");
+    tokensList = res.tokens || [];
+    if (activeTab === "members") renderTokenList();
   }
 
-  function renderUserList(users) {
-    clearDeleteTimers();
+  function renderUserList() {
+    closeActionMenu();
     const uBox = $("userListBox");
     if (!uBox) return;
     uBox.innerHTML = "";
-    users.forEach((u) => {
+    usersList.forEach((u) => {
       const isSelf = u.id === state.user.id;
       const isAdmin = u.role === "admin";
       const subStatus = u.subsonic_status || "unset";
       const lockedOutBoth = !isAdmin && u.is_active && !u.can_web_login && subStatus === "unset";
       const legacyUnsetHint = !isAdmin && u.is_active && u.can_web_login && subStatus === "unset";
+      const permLine = isAdmin
+        ? "可登录网页 · 可点播库外歌曲"
+        : `${u.can_web_login ? "可登录网页" : "不能登录网页"} · ${u.can_ondemand_download ? "可点播库外歌曲" : "不能点播库外歌曲"}`;
 
       const row = document.createElement("div");
-      row.className = "user-card";
+      row.className = "set-row set-row-stack";
       row.dataset.userId = u.id;
       row.innerHTML = `
-        <div class="user-card-top">
-          <div class="row-item-main">
-            <div class="row-item-title">
-              ${esc(u.display_name)} <span class="code-inline">@${esc(u.username)}</span>
-              <span class="pill ${isAdmin ? "hires" : "neutral"}">${isAdmin ? "管理员" : "成员"}</span>
-              ${subsonicStatusPill(subStatus)}
-              ${!isAdmin && !u.can_web_login ? `<span class="pill neutral">仅播放器</span>` : ""}
-              ${!u.is_active ? `<span class="pill danger">已停用</span>` : ""}
-              ${isSelf ? `<span class="pill ok">当前账号</span>` : ""}
+        <div class="set-row-top">
+          <div class="set-copy">
+            <div class="set-title">
+              <span>${esc(u.display_name)}</span>
+              <span class="code-inline">@${esc(u.username)}</span>
+              <span class="set-tag ${isAdmin ? "hires" : ""}">${isAdmin ? "管理员" : "成员"}</span>
+              ${subsonicStatusTag(subStatus)}
+              ${!u.is_active ? `<span class="set-tag danger">已停用</span>` : ""}
+              ${isSelf ? `<span class="set-tag ok">当前账号</span>` : ""}
             </div>
-            ${legacyUnsetHint ? `<div class="row-item-sub">尚未设置播放器密码；如需直接用登录密码听歌，请点击「重置密码」。</div>` : ""}
+            <span class="set-desc">${esc(permLine)}</span>
+            ${legacyUnsetHint ? `<span class="user-warn-sub">还没设置播放器密码；如需直接用登录密码听歌，请在「⋯」里点「重置密码」。</span>` : ""}
           </div>
-          <div class="row-actions">
-            ${isAdmin
-              ? `<span class="field-hint">管理员默认可登录网页与点播库外歌曲</span>`
-              : `
-                <label class="switch"><input type="checkbox" role="switch" data-web-login ${u.can_web_login ? "checked" : ""} /><span>允许登录网页</span></label>
-                <label class="switch"><input type="checkbox" role="switch" data-ondemand ${u.can_ondemand_download ? "checked" : ""} /><span>允许库外点播入库</span></label>
-              `}
-            ${!isSelf ? `<button class="btn btn-sm" data-reset-toggle type="button" aria-expanded="false">重置密码</button>` : ""}
-            ${!isSelf ? `<button class="btn btn-sm" data-toggle-act type="button">${u.is_active ? "停用" : "启用"}</button>` : ""}
-            ${!isSelf ? `<button class="btn btn-sm btn-danger-ghost" data-del type="button">删除</button>` : ""}
-          </div>
+          ${!isSelf ? `
+            <div class="set-ctrl">
+              <button class="set-more-btn" data-user-menu type="button" aria-haspopup="menu" aria-expanded="false" aria-label="成员「${esc(u.display_name)}」更多操作">⋯</button>
+            </div>
+          ` : ""}
         </div>
-        ${lockedOutBoth ? `<div class="user-warn" role="alert">该成员尚未设置播放器密码，且已禁止登录网页，目前两边都无法登录。请先点击「重置密码」开通播放器账号。</div>` : ""}
+        ${lockedOutBoth ? `<div class="user-warn" role="alert">该成员还没设置播放器密码，又不能登录网页，目前两边都登不上。请在「⋯」里点「重置密码」开通播放器账号。</div>` : ""}
         ${!isSelf ? `
-          <form class="user-reset-panel hidden" data-reset-form autocomplete="off">
+          <form class="user-reset-panel${openResetUserId === u.id ? "" : " hidden"}" data-reset-form autocomplete="off">
             <div class="user-reset-row">
               <input type="password" data-reset-input minlength="6" autocomplete="new-password" placeholder="输入新密码（至少 6 位）" aria-label="为 ${esc(u.display_name)} 设置新密码" required />
               <button class="btn btn-sm" data-reset-cancel type="button">取消</button>
               <button class="btn btn-sm btn-primary" data-reset-submit type="submit">确认重置</button>
             </div>
             <p class="field-hint">${isAdmin
-              ? "重置后该管理员现有网页会话将立即失效；不会替管理员把网页密码明文存库。"
+              ? "重置后该管理员现有网页登录状态会立即失效；不会把网页密码明文存库。"
               : "重置后新密码会同时用于播放器，并以可还原的形式保存在服务器上，请不要使用常用密码。"}</p>
             <div class="form-msg" data-reset-msg role="alert"></div>
           </form>
         ` : ""}
       `;
 
-      const webSwitch = row.querySelector("[data-web-login]");
-      if (webSwitch) webSwitch.addEventListener("change", async () => {
-        const allowed = webSwitch.checked;
-        webSwitch.disabled = true;
-        try {
-          const updated = (await apiFetch(`/api/users/${u.id}`, { method: "PATCH", body: { can_web_login: allowed } })).user;
-          if (activeShare && activeShare.username === updated.username) {
-            activeShare.canWebLogin = Boolean(updated.can_web_login);
-            renderShareCard();
-          }
-          toast(
-            allowed
-              ? `已允许「${u.display_name}」登录网页`
-              : `已将「${u.display_name}」设为仅播放器，现有网页会话已失效`,
-            "ok",
-          );
-          await reloadUsers();
-        } catch (err) {
-          webSwitch.checked = !allowed;
-          webSwitch.disabled = false;
-          toast(err.message, "err");
-        }
-      });
-
-      const odSwitch = row.querySelector("[data-ondemand]");
-      if (odSwitch) odSwitch.addEventListener("change", async () => {
-        const allowed = odSwitch.checked;
-        odSwitch.disabled = true;
-        try {
-          await apiFetch(`/api/users/${u.id}`, { method: "PATCH", body: { can_ondemand_download: allowed } });
-          toast(`已${allowed ? "允许" : "禁止"}「${u.display_name}」点播库外歌曲`, "ok");
-        } catch (err) {
-          odSwitch.checked = !allowed;
-          toast(err.message, "err");
-        }
-        odSwitch.disabled = false;
-      });
-
-      const resetToggle = row.querySelector("[data-reset-toggle]");
       const resetForm = row.querySelector("[data-reset-form]");
-      if (resetToggle && resetForm) {
+      const menuBtn = row.querySelector("[data-user-menu]");
+      if (resetForm) {
         const resetInput = row.querySelector("[data-reset-input]");
         const resetCancel = row.querySelector("[data-reset-cancel]");
         const resetSubmit = row.querySelector("[data-reset-submit]");
         const resetMsg = row.querySelector("[data-reset-msg]");
-
-        const closeReset = (focusTrigger = false) => {
+        const closeReset = (focusBtn = false) => {
+          openResetUserId = null;
           resetForm.classList.add("hidden");
-          resetToggle.setAttribute("aria-expanded", "false");
           resetInput.value = "";
           resetMsg.textContent = "";
-          if (focusTrigger) resetToggle.focus();
+          if (focusBtn && menuBtn) menuBtn.focus();
         };
-
-        resetToggle.addEventListener("click", () => {
-          const opening = resetForm.classList.contains("hidden");
-          if (opening) {
-            resetForm.classList.remove("hidden");
-            resetToggle.setAttribute("aria-expanded", "true");
-            resetMsg.textContent = "";
-            resetInput.focus();
-          } else {
-            closeReset(false);
-          }
-        });
         resetCancel.addEventListener("click", () => closeReset(true));
         resetForm.addEventListener("keydown", (ev) => {
           if (ev.key === "Escape") {
@@ -7026,7 +7643,7 @@ async function renderSettings(root) {
                 canWebLogin: Boolean(updated.can_web_login),
               };
               renderShareCard();
-              $("shareCredBox").scrollIntoView({ behavior: "smooth", block: "nearest" });
+              $("shareCredBox")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
               toast(`已重置「${updated.display_name}」的密码，新密码可直接用于播放器`, "ok");
             } else {
               toast(`已重置管理员「${updated.display_name}」的密码`, "ok");
@@ -7041,130 +7658,586 @@ async function renderSettings(root) {
         });
       }
 
-      const tBtn = row.querySelector("[data-toggle-act]");
-      if (tBtn) tBtn.addEventListener("click", async () => {
-        tBtn.disabled = true;
-        try {
-          await apiFetch(`/api/users/${u.id}`, { method: "PATCH", body: { is_active: !u.is_active } });
-          toast(u.is_active ? `已停用「${u.display_name}」` : `已启用「${u.display_name}」`, "ok");
-          await reloadUsers();
-        } catch (err) {
-          toast(err.message, "err");
-          tBtn.disabled = false;
-        }
-      });
-
-      const dBtn = row.querySelector("[data-del]");
-      if (dBtn) {
-        let armTimer = null;
-        const disarmDelete = () => {
-          if (armTimer) {
-            clearTimeout(armTimer);
-            armTimer = null;
+      if (menuBtn) {
+        menuBtn.addEventListener("click", () => {
+          const items = [];
+          if (!isAdmin) {
+            items.push({
+              type: "checkbox",
+              label: "允许登录网页",
+              actionId: "web_login",
+              checked: Boolean(u.can_web_login),
+              onSelect: () => withToast(async () => {
+                const allowed = !u.can_web_login;
+                const updated = (await apiFetch(`/api/users/${u.id}`, { method: "PATCH", body: { can_web_login: allowed } })).user;
+                if (activeShare && activeShare.username === updated.username) {
+                  activeShare.canWebLogin = Boolean(updated.can_web_login);
+                  renderShareCard();
+                }
+                toast(
+                  allowed
+                    ? `已允许「${u.display_name}」登录网页`
+                    : `已禁止「${u.display_name}」登录网页，现有网页登录已失效`,
+                  "ok",
+                );
+                await reloadUsers();
+              }),
+            });
+            items.push({
+              type: "checkbox",
+              label: "允许点播库外歌曲",
+              actionId: "ondemand",
+              checked: Boolean(u.can_ondemand_download),
+              onSelect: () => withToast(async () => {
+                const allowed = !u.can_ondemand_download;
+                await apiFetch(`/api/users/${u.id}`, { method: "PATCH", body: { can_ondemand_download: allowed } });
+                toast(`已${allowed ? "允许" : "禁止"}「${u.display_name}」点播库外歌曲`, "ok");
+                await reloadUsers();
+              }),
+            });
+            items.push({ type: "divider" });
           }
-          dBtn.textContent = "删除";
-          dBtn.classList.remove("btn-danger-armed");
-          dBtn.classList.add("btn-danger-ghost");
-        };
-        dBtn.addEventListener("click", async () => {
-          if (!armTimer) {
-            dBtn.textContent = "确认删除？";
-            dBtn.classList.remove("btn-danger-ghost");
-            dBtn.classList.add("btn-danger-armed");
-            armTimer = setTimeout(disarmDelete, 5000);
-            deleteTimers.push(armTimer);
-            return;
-          }
-          disarmDelete();
-          dBtn.disabled = true;
-          try {
-            await apiFetch(`/api/users/${u.id}`, { method: "DELETE" });
-            if (activeShare && activeShare.username === u.username) {
-              activeShare = null;
-              renderShareCard();
-            }
-            toast(`已删除用户「${u.display_name}」`, "ok");
-            await reloadUsers();
-          } catch (err) {
-            toast(err.message, "err");
-            dBtn.disabled = false;
-          }
+          items.push({
+            label: "重置密码",
+            actionId: "reset",
+            onSelect: () => {
+              openResetUserId = u.id;
+              renderUserList();
+              const form = document.querySelector(`[data-user-id="${CSS.escape(u.id)}"] [data-reset-input]`);
+              if (form) form.focus();
+            },
+          });
+          items.push({
+            label: u.is_active ? "停用" : "启用",
+            actionId: "toggle",
+            onSelect: () => withToast(async () => {
+              await apiFetch(`/api/users/${u.id}`, { method: "PATCH", body: { is_active: !u.is_active } });
+              toast(u.is_active ? `已停用「${u.display_name}」` : `已启用「${u.display_name}」`, "ok");
+              await reloadUsers();
+            }),
+          });
+          items.push({
+            label: "删除",
+            actionId: "delete",
+            danger: true,
+            onSelect: () => withToast(async () => {
+              if (!window.confirm(`确认删除成员「${u.display_name}」（@${u.username}）？删除后无法恢复。`)) return;
+              await apiFetch(`/api/users/${u.id}`, { method: "DELETE" });
+              if (activeShare && activeShare.username === u.username) {
+                activeShare = null;
+                renderShareCard();
+              }
+              if (openResetUserId === u.id) openResetUserId = null;
+              toast(`已删除成员「${u.display_name}」`, "ok");
+              await reloadUsers();
+            }),
+          });
+          openActionMenu(menuBtn, items, { align: "right", ariaLabel: `成员「${u.display_name}」操作` });
         });
       }
-
       uBox.appendChild(row);
     });
   }
-  renderUserList(usrRes.users);
 
-  $("createTokBtn").addEventListener("click", async () => {
-    const scope = $("newTokScope").value || "read_only";
-    const label = $("newTokLabel").value.trim() || (scope === "library_write" ? "建库读写令牌" : "只读巡检令牌");
-    try {
-      const res = await apiFetch("/api/api-tokens", { method: "POST", body: { label, scope } });
-      const raw = res.raw_token || "";
-      const scopeLabel = scope === "library_write" ? "受控建库读写 (at_rw_)" : "只读巡检 (at_ro_)";
-      const box = $("newTokRevealBox");
-      box.classList.remove("hidden");
-      box.innerHTML = `
-        <div class="callout info">
-          <div style="font-weight:650;margin-bottom:6px;">新签发的 ${esc(scopeLabel)} 令牌（明文仅展示这一次，刷新后不可再查看）：</div>
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-            <span class="code-inline" style="word-break:break-all;padding:6px 10px;">${esc(raw)}</span>
-            <button class="btn btn-sm btn-primary" id="copyRawTokBtn" type="button">复制令牌</button>
-          </div>
-        </div>
-      `;
-      $("copyRawTokBtn").addEventListener("click", async () => {
-        if (await copyText(raw)) toast("已复制令牌到剪贴板", "ok");
-        else toast("请手动选中上方令牌复制", "warn");
-      });
-      toast("API 令牌已签发", "ok");
-      // Refresh token list without clearing the one-time reveal box
-      const refreshed = await apiFetch("/api/api-tokens");
-      renderTokenList(refreshed.tokens || []);
-    } catch (err) {
-      toast(err.message, "err");
-    }
-  });
-
-  function renderTokenList(tokens) {
-    if (!root.isConnected) return; // another page was opened meanwhile
+  function renderTokenList() {
+    closeActionMenu();
     const tBox = $("tokListBox");
+    if (!tBox) return;
     tBox.innerHTML = "";
-    if (!tokens.length) {
-      tBox.innerHTML = `<div class="empty-state">尚未签发外部 API 令牌。</div>`;
+    const activeTokens = tokensList.filter((t) => !t.is_revoked);
+    const revokedTokens = tokensList.filter((t) => t.is_revoked);
+
+    if (!activeTokens.length && !revokedTokens.length) {
+      tBox.innerHTML = `<div class="set-row"><div class="set-copy"><span class="set-desc">还没有外部程序令牌。</span></div></div>`;
       return;
     }
-    tokens.forEach((t) => {
-      const row = document.createElement("div");
-      row.className = "row-item";
+
+    if (!activeTokens.length) {
+      const empty = document.createElement("div");
+      empty.className = "set-row";
+      empty.innerHTML = `<div class="set-copy"><span class="set-desc">当前没有有效令牌。</span></div>`;
+      tBox.appendChild(empty);
+    }
+
+    activeTokens.forEach((t) => {
       const isRw = t.scope === "library_write";
+      const row = document.createElement("div");
+      row.className = "set-row";
+      row.dataset.tokenId = t.id;
       row.innerHTML = `
-        <div class="row-item-main">
-          <div class="row-item-title">
-            ${esc(t.label)} <span class="code-inline">${esc(t.token_prefix)}</span>
-            <span class="pill ${t.is_revoked ? "danger" : (isRw ? "hires" : "ok")}">${t.is_revoked ? "已吊销" : (isRw ? "建库读写有效" : "只读有效")}</span>
+        <div class="set-copy">
+          <div class="set-title">
+            <span>${esc(t.label)}</span>
+            <span class="set-tag ${isRw ? "hires" : "ok"}">${isRw ? "可下载" : "只读查看"}</span>
+            <span class="code-inline">${esc(t.token_prefix)}</span>
           </div>
-          <div class="row-item-sub">权限：${esc(t.scope)} · ${t.last_used_at ? `最近使用：${new Date(t.last_used_at * 1000).toLocaleString()}` : "尚未使用"}</div>
+          <span class="set-desc">${isRw ? "不能改账号、成员和设置" : "只能查看，不能改动"} · ${t.last_used_at ? `最近使用：${new Date(t.last_used_at * 1000).toLocaleString()}` : "还没用过"}</span>
         </div>
-        <div class="row-actions">
-          ${!t.is_revoked ? `<button class="btn btn-sm btn-danger-ghost" data-revoke type="button">吊销</button>` : ""}
+        <div class="set-ctrl">
+          <button class="set-more-btn" data-tok-menu type="button" aria-haspopup="menu" aria-expanded="false" aria-label="令牌「${esc(t.label)}」更多操作">⋯</button>
         </div>
       `;
-      const revBtn = row.querySelector("[data-revoke]");
-      if (revBtn) {
-        revBtn.addEventListener("click", async () => {
-          await apiFetch(`/api/api-tokens/${t.id}`, { method: "DELETE" });
-          toast(`已吊销令牌「${t.label}」`, "ok");
-          const refreshed = await apiFetch("/api/api-tokens");
-          renderTokenList(refreshed.tokens || []);
-        });
-      }
+      const menuBtn = row.querySelector("[data-tok-menu]");
+      menuBtn.addEventListener("click", () => {
+        openActionMenu(
+          menuBtn,
+          [
+            {
+              label: "吊销",
+              actionId: "revoke",
+              danger: true,
+              onSelect: () => withToast(async () => {
+                if (!window.confirm(`确认吊销令牌「${t.label}」？吊销后外部程序将立即无法使用。`)) return;
+                await apiFetch(`/api/api-tokens/${t.id}`, { method: "DELETE" });
+                toast(`已吊销令牌「${t.label}」`, "ok");
+                await reloadTokens();
+              }),
+            },
+          ],
+          { align: "right", ariaLabel: `令牌「${t.label}」操作` },
+        );
+      });
       tBox.appendChild(row);
     });
+
+    if (revokedTokens.length) {
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.id = "revokedTokToggle";
+      toggleBtn.className = "set-row set-row-btn";
+      toggleBtn.setAttribute("aria-expanded", revokedExpanded ? "true" : "false");
+      toggleBtn.setAttribute("aria-controls", "revokedTokList");
+      toggleBtn.innerHTML = `
+        <span class="set-copy"><span class="set-desc">已吊销 ${revokedTokens.length} 个</span></span>
+        <span class="set-ctrl"><span class="set-val"><i class="set-chev" aria-hidden="true">›</i></span></span>
+      `;
+      const revList = document.createElement("div");
+      revList.id = "revokedTokList";
+      revList.className = `set-revoked-list${revokedExpanded ? "" : " hidden"}`;
+      revokedTokens.forEach((t) => {
+        const isRw = t.scope === "library_write";
+        const rRow = document.createElement("div");
+        rRow.className = "set-row";
+        rRow.dataset.tokenId = t.id;
+        rRow.innerHTML = `
+          <div class="set-copy">
+            <div class="set-title">
+              <span>${esc(t.label)}</span>
+              <span class="set-tag">${isRw ? "可下载" : "只读查看"}</span>
+              <span class="code-inline">${esc(t.token_prefix)}</span>
+              <span class="set-tag danger">已吊销</span>
+            </div>
+            <span class="set-desc">${t.last_used_at ? `最近使用：${new Date(t.last_used_at * 1000).toLocaleString()}` : "从未使用"}</span>
+          </div>
+        `;
+        revList.appendChild(rRow);
+      });
+      toggleBtn.addEventListener("click", () => {
+        revokedExpanded = !revokedExpanded;
+        toggleBtn.setAttribute("aria-expanded", String(revokedExpanded));
+        revList.classList.toggle("hidden", !revokedExpanded);
+      });
+      tBox.appendChild(toggleBtn);
+      tBox.appendChild(revList);
+    }
   }
-  renderTokenList(tokRes.tokens || []);
+
+  function renderMembersTab() {
+    const pubUrl = (state.settings.public_base_url || "").trim();
+    const showClosedHttpWarn = !publicUrlOpen && isPlainHttpNonLanUrl(pubUrl);
+
+    panelEl.innerHTML = `
+      <section class="set-group" id="usersManageCard">
+        <div class="set-group-head">
+          <h2 class="set-group-title">家庭成员</h2>
+          <button class="set-group-action" id="toggleCreateUserBtn" type="button" aria-expanded="${createUserOpen ? "true" : "false"}" aria-controls="createUserForm">+ 新增成员</button>
+        </div>
+        <div class="set-list${createUserOpen ? "" : " hidden"}" id="createUserWrap">
+          <form id="createUserForm" class="set-subpanel user-create-form" autocomplete="off">
+            <div class="user-create-grid">
+              <label class="field">
+                <span>用户名</span>
+                <input type="text" id="newUsrName" placeholder="例如 alice" required />
+              </label>
+              <label class="field">
+                <span>显示名（可选）</span>
+                <input type="text" id="newUsrDisp" placeholder="例如 朋友小王" />
+              </label>
+              <label class="field">
+                <span>初始密码（≥6位）</span>
+                <input type="password" id="newUsrPass" autocomplete="new-password" minlength="6" placeholder="至少 6 位" required />
+              </label>
+              <label class="field">
+                <span>角色</span>
+                <select id="newUsrRole">
+                  <option value="member">普通成员</option>
+                  <option value="admin">管理员</option>
+                </select>
+              </label>
+              <label class="field" id="newUsrAccessWrap">
+                <span>访问范围</span>
+                <select id="newUsrAccess">
+                  <option value="player_only" selected>仅播放器（默认）</option>
+                  <option value="web_and_player">播放器和网页</option>
+                </select>
+              </label>
+            </div>
+            <p class="field-hint" id="newUsrHint"></p>
+            <div class="form-msg" id="createUserMsg" role="alert"></div>
+            <div class="set-inline-actions">
+              <button class="btn btn-sm" id="cancelCreateUserBtn" type="button">取消</button>
+              <button class="btn btn-sm btn-primary" id="createUserBtn" type="submit">创建成员</button>
+            </div>
+          </form>
+        </div>
+        <div id="shareCredBox" class="hidden" aria-live="polite"></div>
+        <div id="userListBox" class="set-list"></div>
+      </section>
+
+      <section class="set-group" id="publicUrlCard">
+        <div class="set-group-head"><h2 class="set-group-title">外网访问地址</h2></div>
+        <div class="set-list">
+          <button class="set-row set-row-btn" id="publicUrlToggle" type="button" aria-expanded="${publicUrlOpen ? "true" : "false"}" aria-controls="publicUrlForm">
+            <span class="set-copy">
+              <span class="set-title">发给家人的服务器地址</span>
+              <span class="set-desc">不填就用当前打开的地址，局域网地址在外面打不开</span>
+            </span>
+            <span class="set-ctrl">
+              <span class="set-val"><span id="publicUrlVal">${esc(pubUrl || "未填写")}</span><i class="set-chev" aria-hidden="true">›</i></span>
+            </span>
+          </button>
+          <div class="callout warn${showClosedHttpWarn ? "" : " hidden"}" id="publicUrlClosedWarn" style="margin:0 14px 12px;" role="status">当前使用 HTTP 明文协议，外网访问时密码会明文传输，建议改用 HTTPS。</div>
+          <form id="publicUrlForm" class="set-subpanel${publicUrlOpen ? "" : " hidden"}" autocomplete="off">
+            <label class="field">
+              <span>外网访问地址（可留空，如反向代理域名）</span>
+              <input type="text" id="cfgPublicBaseUrl" inputmode="url" value="${esc(pubUrl)}" placeholder="例如 https://music.example.com" />
+              <span class="field-hint">填写后，「发给对方」和账号弹窗里的服务器地址都会优先用这个地址。仅支持 http:// 或 https://，会自动去掉末尾斜杠。</span>
+            </label>
+            <div class="callout warn hidden" id="publicUrlWarn" role="status"></div>
+            <div class="form-msg" id="publicUrlMsg" role="alert"></div>
+            <div class="set-inline-actions">
+              <button class="btn btn-sm" id="cancelPublicUrlBtn" type="button">取消</button>
+              <button class="btn btn-sm btn-primary" id="savePublicUrlBtn" type="submit">保存地址</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <section class="set-group">
+        <div class="set-group-head">
+          <h2 class="set-group-title">外部程序令牌</h2>
+          <button class="set-group-action" id="toggleCreateTokBtn" type="button" aria-expanded="${createTokOpen ? "true" : "false"}" aria-controls="createTokForm">+ 新建令牌</button>
+        </div>
+        <div class="set-list${createTokOpen ? "" : " hidden"}" id="createTokWrap">
+          <form id="createTokForm" class="set-subpanel" autocomplete="off">
+            <p class="field-hint">分为「只读查看」（只能看状态，不能改动）和「可下载」（能搜歌、订阅、下载和扫盘，但不能改账号、成员和设置）。令牌内容只显示这一次。</p>
+            <div class="toolbar">
+              <input type="text" id="newTokLabel" placeholder="令牌用途，例如 音乐管家" style="flex:1;min-width:180px;" />
+              <select id="newTokScope" style="width:170px;" aria-label="令牌权限">
+                <option value="read_only">只读查看</option>
+                <option value="library_write">可下载</option>
+              </select>
+            </div>
+            <div class="set-inline-actions">
+              <button class="btn btn-sm" id="cancelCreateTokBtn" type="button">取消</button>
+              <button class="btn btn-sm btn-primary" id="createTokBtn" type="submit">新建令牌</button>
+            </div>
+          </form>
+        </div>
+        <div id="newTokRevealBox" class="hidden"></div>
+        <div id="tokListBox" class="set-list"></div>
+      </section>
+    `;
+
+    // Bind create user toggle & form
+    const syncNewUserRoleUi = () => {
+      const isAdmin = $("newUsrRole").value === "admin";
+      $("newUsrAccess").disabled = isAdmin;
+      $("newUsrAccessWrap").classList.toggle("hidden", isAdmin);
+      $("newUsrHint").textContent = isAdmin ? ADMIN_CREATE_HINT : MEMBER_CREATE_HINT;
+    };
+    syncNewUserRoleUi();
+    $("newUsrRole").addEventListener("change", syncNewUserRoleUi);
+
+    $("toggleCreateUserBtn").addEventListener("click", () => {
+      createUserOpen = !createUserOpen;
+      $("toggleCreateUserBtn").setAttribute("aria-expanded", String(createUserOpen));
+      $("createUserWrap").classList.toggle("hidden", !createUserOpen);
+      if (createUserOpen) $("newUsrName").focus();
+    });
+    $("cancelCreateUserBtn").addEventListener("click", () => {
+      createUserOpen = false;
+      $("toggleCreateUserBtn").setAttribute("aria-expanded", "false");
+      $("createUserWrap").classList.add("hidden");
+      $("createUserMsg").textContent = "";
+    });
+
+    $("createUserForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msg = $("createUserMsg");
+      msg.textContent = "";
+      const username = $("newUsrName").value.trim();
+      const displayName = $("newUsrDisp").value.trim();
+      const password = $("newUsrPass").value;
+      const role = $("newUsrRole").value;
+      const canWebLogin = role === "admin" ? true : $("newUsrAccess").value === "web_and_player";
+      const btn = $("createUserBtn");
+      btn.disabled = true;
+      try {
+        const res = await apiFetch("/api/users", {
+          method: "POST",
+          body: { username, display_name: displayName, password, role, can_web_login: canWebLogin },
+        });
+        const created = res.user;
+        $("newUsrName").value = "";
+        $("newUsrDisp").value = "";
+        $("newUsrPass").value = "";
+        createUserOpen = false;
+        $("toggleCreateUserBtn").setAttribute("aria-expanded", "false");
+        $("createUserWrap").classList.add("hidden");
+        if (created.role === "member") {
+          activeShare = {
+            action: "create",
+            displayName: created.display_name || created.username,
+            username: created.username,
+            password,
+            canWebLogin: Boolean(created.can_web_login),
+          };
+          renderShareCard();
+          toast(`成员「${created.display_name}」已开通播放器账号`, "ok");
+        } else {
+          activeShare = null;
+          renderShareCard();
+          toast(`管理员「${created.display_name}」创建成功`, "ok");
+        }
+        await reloadUsers();
+      } catch (err) {
+        msg.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // Bind public URL toggle & form
+    const syncPublicUrlWarn = (raw, serverWarnings = null) => {
+      const warnEl = $("publicUrlWarn");
+      if (!warnEl) return;
+      if (serverWarnings && serverWarnings.length) {
+        warnEl.textContent = serverWarnings.join(" ");
+        warnEl.classList.remove("hidden");
+        return;
+      }
+      if (isPlainHttpNonLanUrl(raw)) {
+        warnEl.textContent = "当前使用 HTTP 明文协议，外网访问时密码会明文传输，建议改用 HTTPS（不影响保存）。";
+        warnEl.classList.remove("hidden");
+      } else {
+        warnEl.textContent = "";
+        warnEl.classList.add("hidden");
+      }
+    };
+    syncPublicUrlWarn(pubUrl);
+    $("publicUrlToggle").addEventListener("click", () => {
+      publicUrlOpen = !publicUrlOpen;
+      $("publicUrlToggle").setAttribute("aria-expanded", String(publicUrlOpen));
+      $("publicUrlForm").classList.toggle("hidden", !publicUrlOpen);
+      const savedNow = (state.settings.public_base_url || "").trim();
+      $("publicUrlClosedWarn").classList.toggle("hidden", publicUrlOpen || !isPlainHttpNonLanUrl(savedNow));
+      if (publicUrlOpen) {
+        $("cfgPublicBaseUrl").value = savedNow;
+        syncPublicUrlWarn(savedNow);
+        $("publicUrlMsg").textContent = "";
+        $("cfgPublicBaseUrl").focus();
+      }
+    });
+    $("cancelPublicUrlBtn").addEventListener("click", () => {
+      publicUrlOpen = false;
+      $("publicUrlToggle").setAttribute("aria-expanded", "false");
+      $("publicUrlForm").classList.add("hidden");
+      const savedNow = (state.settings.public_base_url || "").trim();
+      $("cfgPublicBaseUrl").value = savedNow;
+      $("publicUrlMsg").textContent = "";
+      $("publicUrlClosedWarn").classList.toggle("hidden", !isPlainHttpNonLanUrl(savedNow));
+    });
+    $("cfgPublicBaseUrl").addEventListener("input", () => {
+      $("publicUrlMsg").textContent = "";
+      syncPublicUrlWarn($("cfgPublicBaseUrl").value);
+    });
+    $("publicUrlForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msg = $("publicUrlMsg");
+      msg.textContent = "";
+      const btn = $("savePublicUrlBtn");
+      btn.disabled = true;
+      try {
+        const res = await apiFetch("/api/settings", {
+          method: "PATCH",
+          body: { public_base_url: $("cfgPublicBaseUrl").value.trim() },
+        });
+        state.settings = res.settings;
+        const nextUrl = (res.settings.public_base_url || "").trim();
+        $("cfgPublicBaseUrl").value = nextUrl;
+        $("publicUrlVal").textContent = nextUrl || "未填写";
+        syncPublicUrlWarn(nextUrl, res.warnings || []);
+        if (activeShare) renderShareCard();
+        if (res.warnings && res.warnings.length) {
+          toast("外网访问地址已保存（提示：外网 HTTP 会明文传输密码，建议改用 HTTPS）", "warn");
+        } else {
+          toast(nextUrl ? "外网访问地址已保存" : "已清空外网访问地址，将使用当前访问地址", "ok");
+        }
+        publicUrlOpen = false;
+        $("publicUrlToggle").setAttribute("aria-expanded", "false");
+        $("publicUrlForm").classList.add("hidden");
+        $("publicUrlClosedWarn").classList.toggle("hidden", !isPlainHttpNonLanUrl(nextUrl));
+      } catch (err) {
+        msg.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // Bind create token toggle & form
+    $("toggleCreateTokBtn").addEventListener("click", () => {
+      createTokOpen = !createTokOpen;
+      $("toggleCreateTokBtn").setAttribute("aria-expanded", String(createTokOpen));
+      $("createTokWrap").classList.toggle("hidden", !createTokOpen);
+      if (createTokOpen) $("newTokLabel").focus();
+    });
+    $("cancelCreateTokBtn").addEventListener("click", () => {
+      createTokOpen = false;
+      $("toggleCreateTokBtn").setAttribute("aria-expanded", "false");
+      $("createTokWrap").classList.add("hidden");
+    });
+    $("createTokForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const scope = $("newTokScope").value || "read_only";
+      const label = $("newTokLabel").value.trim() || (scope === "library_write" ? "可下载令牌" : "只读查看令牌");
+      const btn = $("createTokBtn");
+      btn.disabled = true;
+      try {
+        const res = await apiFetch("/api/api-tokens", { method: "POST", body: { label, scope } });
+        lastCreatedToken = {
+          raw: res.raw_token || "",
+          scopeLabel: scope === "library_write" ? "可下载" : "只读查看",
+        };
+        $("newTokLabel").value = "";
+        createTokOpen = false;
+        $("toggleCreateTokBtn").setAttribute("aria-expanded", "false");
+        $("createTokWrap").classList.add("hidden");
+        renderTokenRevealBox();
+        toast("令牌已创建", "ok");
+        await reloadTokens();
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    renderShareCard();
+    renderUserList();
+    renderTokenRevealBox();
+    renderTokenList();
+  }
+
+  // ---- Tab 5: System ----
+  function renderSystemTab() {
+    panelEl.innerHTML = `
+      <section class="set-group">
+        <div class="set-group-head"><h2 class="set-group-title">曲库维护</h2></div>
+        <div class="set-list">
+          <div class="set-row">
+            <div class="set-copy">
+              <span class="set-title">扫描音乐目录</span>
+              <span class="set-desc">自己拷进来的歌，扫描后才会出现</span>
+            </div>
+            <div class="set-ctrl">
+              <button class="btn btn-sm" id="setScanBtn" type="button">扫描</button>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-copy">
+              <span class="set-title">把已有歌词转成简体</span>
+              <span class="set-desc">直接改写歌曲和 .lrc 文件里的繁体中文歌词，日语原词保持不变</span>
+            </div>
+            <div class="set-ctrl">
+              <button class="btn btn-sm" id="setSimplifyLyricsBtn" type="button">转换</button>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-copy">
+              <span class="set-title">回收站</span>
+              <span class="set-desc">占用 <span id="sysTrashUsage">获取中…</span> · 目录 <span id="sysTrashPath">获取中…</span></span>
+            </div>
+            <div class="set-ctrl">
+              <button class="btn btn-sm btn-danger-ghost" id="emptyTrashBtn" type="button" disabled>清空</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="set-group">
+        <div class="set-group-head"><h2 class="set-group-title">版本</h2></div>
+        <div class="set-list">
+          <div class="set-row">
+            <div class="set-copy"><span class="set-title">Auretone</span></div>
+            <div class="set-ctrl"><span class="set-val" id="sysAuretoneVersion"></span></div>
+          </div>
+          <div class="set-row">
+            <div class="set-copy"><span class="set-title">下载引擎 Hiro</span></div>
+            <div class="set-ctrl"><span class="set-val" id="sysHiroVersion"></span></div>
+          </div>
+        </div>
+      </section>
+    `;
+
+    bindLibraryScanButton($("setScanBtn"), { idleLabel: "扫描" });
+    bindSimplifyLyricsButton($("setSimplifyLyricsBtn"), { idleLabel: "转换" });
+
+    $("emptyTrashBtn").addEventListener("click", () => {
+      const info = state.trashInfo;
+      if (!info || Number(info.clearable_count || 0) <= 0) return;
+      const countLabel = info.truncated ? `至少 ${Number(info.clearable_count)}` : String(Number(info.clearable_count));
+      const sizeLabel = info.truncated ? `≥ ${fmtBytes(info.clearable_bytes || 0)}` : fmtBytes(info.clearable_bytes || 0);
+      $("emptyTrashSummary").textContent = `确认永久删除回收站中的 ${countLabel} 个文件（共 ${sizeLabel}）？`;
+      $("emptyTrashMsg").textContent = "";
+      $("emptyTrashConfirm").disabled = false;
+      $("emptyTrashConfirm").textContent = "确认清空";
+      $("emptyTrashModal").classList.remove("hidden");
+    });
+
+    loadVersionInfo();
+    loadTrashInfo();
+  }
+
+  function renderActivePanel() {
+    closeActionMenu();
+    if (activeTab === "accounts") renderAccountsTab();
+    else if (activeTab === "download") renderDownloadTab();
+    else if (activeTab === "playback") renderPlaybackTab();
+    else if (activeTab === "members") renderMembersTab();
+    else if (activeTab === "system") renderSystemTab();
+    updateSaveBar();
+  }
+
+  function switchTab(nextTab) {
+    const normalized = normalizeSettingsSection(nextTab);
+    activeTab = normalized;
+    tabsEl.querySelectorAll("[data-settings-tab]").forEach((btn) => {
+      const on = btn.dataset.settingsTab === activeTab;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-selected", String(on));
+    });
+    renderActivePanel();
+  }
+
+  bindTablistArrows(tabsEl);
+  tabsEl.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-settings-tab]");
+    if (!btn) return;
+    switchTab(btn.dataset.settingsTab);
+  });
+
+  renderActivePanel();
 }
 
 // ---------------------------------------------------------------------------
@@ -7182,7 +8255,7 @@ async function renderMore(root) {
     <div class="page-head">
       <div>
         <h1 class="page-title">${isAdmin ? "更多" : "我的"}</h1>
-        <p class="page-sub">${isAdmin ? "曲库体检、后台任务、多区账号与个人安全" : "个人账号安全与 OpenSubsonic 播放器接入"}</p>
+        <p class="page-sub">${isAdmin ? "曲库体检、后台任务、设置与个人安全" : "个人账号安全与 OpenSubsonic 播放器接入"}</p>
       </div>
     </div>
 
@@ -7248,29 +8321,11 @@ async function renderMore(root) {
         </div>
 
         <div class="more-group-card">
-          <button class="more-item" data-more-sec="accounts" type="button">
-            <span class="more-ico" aria-hidden="true">${MOBILE_ICONS.apple}</span>
-            <span class="more-copy">
-              <span class="more-title">多区 Apple Music 账号池</span>
-              <span class="more-desc">网页双重认证登录、优先级排序与会话存活检测</span>
-            </span>
-            <span class="more-chev" aria-hidden="true">${MOBILE_ICONS.chevronRight}</span>
-          </button>
-
-          <button class="more-item" data-more-sec="policy" type="button">
+          <button class="more-item" id="moreSettingsBtn" type="button">
             <span class="more-ico" aria-hidden="true">${MOBILE_ICONS.sliders}</span>
             <span class="more-copy">
-              <span class="more-title">下载、格式与歌词策略</span>
-              <span class="more-desc">ALAC/FLAC 格式、歌词繁体转简体、在线点播提速与回收站</span>
-            </span>
-            <span class="more-chev" aria-hidden="true">${MOBILE_ICONS.chevronRight}</span>
-          </button>
-
-          <button class="more-item" data-more-sec="users" type="button">
-            <span class="more-ico" aria-hidden="true">${MOBILE_ICONS.user}</span>
-            <span class="more-copy">
-              <span class="more-title">家庭成员与 API 令牌</span>
-              <span class="more-desc">多用户权限、对外访问地址与外部自动化接入令牌</span>
+              <span class="more-title">设置</span>
+              <span class="more-desc">账号、下载、播放、成员、系统</span>
             </span>
             <span class="more-chev" aria-hidden="true">${MOBILE_ICONS.chevronRight}</span>
           </button>
@@ -7288,21 +8343,11 @@ async function renderMore(root) {
     root.querySelectorAll("[data-more-nav]").forEach((btn) => {
       btn.addEventListener("click", () => navigate(btn.dataset.moreNav));
     });
-    root.querySelectorAll("[data-more-sec]").forEach((btn) => {
-      btn.addEventListener("click", () => navigate("settings", { section: btn.dataset.moreSec }));
-    });
-    $("moreQuickScanBtn").addEventListener("click", async (ev) => {
-      const btn = ev.currentTarget;
-      btn.disabled = true;
-      toast("正在增量扫描 /music 曲库…", "ok");
-      try {
-        const res = await apiFetch("/api/library/scan", { method: "POST" });
-        toast(`扫盘完成：新增/更新 ${res.scan.added_or_updated} 首，共 ${res.scan.scanned} 首`, "ok");
-      } catch (err) {
-        toast(err.message, "err");
-      } finally {
-        if (btn.isConnected) btn.disabled = false;
-      }
+    $("moreSettingsBtn").addEventListener("click", () => navigate("settings"));
+    const quickScanBtn = $("moreQuickScanBtn");
+    bindLibraryScanButton(quickScanBtn, {
+      idleLabel: "增量扫描 /music 曲库",
+      labelEl: quickScanBtn.querySelector(".more-title"),
     });
     showAuditBadge();
   }
@@ -7804,3 +8849,5 @@ async function boot() {
 }
 
 boot();
+
+export { navigate, normalizeSettingsSection };

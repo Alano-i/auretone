@@ -800,8 +800,8 @@ def test_webui_uses_full_playback_instead_of_previews() -> None:
         assert not re.search(r"preview_url|previewUrl|playPreview|previewAudio|isPreview|试听|30\s?s\b", source)
     assert "/api/apple/ondemand/" in app and "player.playNow(res.track)" in app
     assert "正在获取无损音频并入库…" in app and "仅管理员或已授权成员可点播库外歌曲" in app
-    assert "允许库外点播入库" in app and "can_ondemand_download: allowed" in app
-    assert 'id="cfgSubsonicSf"' in app and 'subsonic_storefront: $("cfgSubsonicSf").value' in app
+    assert "允许点播库外歌曲" in app and "can_ondemand_download: allowed" in app
+    assert 'id="cfgSubsonicSf"' in app and '"subsonic_storefront"' in app
     for element in ("subServer", "subServerCopy", "subUser", "subUserCopy", "subPass", "subPassToggle", "subPassCopy", "subReset"):
         assert f'id="{element}"' in html and f'"{element}"' in app
     assert "OpenSubsonic / Arpeggi 客户端接入" in html
