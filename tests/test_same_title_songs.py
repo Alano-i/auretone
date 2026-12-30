@@ -24,7 +24,8 @@ ALBUM_DIR = Path("C") / "测试歌手" / "测试专辑"
 def _flac(path: Path, secs: float, *, title: str = "同名歌", isrc: str = "") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
-        ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", str(secs), "-c:a", "flac", str(path)],
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", str(secs)]
+        + ["-c:a", "alac" if path.suffix == ".m4a" else "flac", str(path)],
         check=True,
     )
     write_tags_and_cover(path, meta={"title": title, "artists": ["测试歌手"], "album": "测试专辑", "album_artist": "测试歌手", "isrc": isrc})
@@ -70,6 +71,7 @@ class Env:
         (state / "session.json").write_text('{"storefront": "US"}', encoding="utf-8")
         self.rt.pool.add_account(label="US", storefront="US", state_dir=str(state))
         self.length = {s["id"]: s["secs"] for s in (FULL, REPRISE)}
+        self.lyrics = ""
         self.both_downloading: threading.Barrier | None = None
         self.rt.hiro.download_track = self._download
 
@@ -79,12 +81,16 @@ class Env:
         audio = _flac(out_dir / "raw.flac", self.length[song_id])
         if self.both_downloading:
             self.both_downloading.wait(20)
-        return HiroDownloadResult(audio_path=audio, effective_quality="alac")
+        return HiroDownloadResult(audio_path=audio, effective_quality="alac", lyrics_lrc=self.lyrics)
 
     def enqueue(self, *songs: dict[str, Any], **extra: Any) -> list[str]:
         res = self.rt.queue.enqueue_batch([_payload(s, **extra) for s in songs])
         assert res["queued"] == len(songs), res
         return res["job_ids"]
+
+    def run(self, song: dict[str, Any], **extra: Any) -> dict[str, Any]:
+        [job] = self.enqueue(song, **extra)
+        return self.rt.queue.process_job(job)
 
     def files(self) -> dict[str, int]:
         """File name -> whole seconds, read from disk."""
@@ -106,8 +112,7 @@ def env(tmp_path: Path) -> Iterator[Env]:
 @pytest.mark.parametrize("first, second", [(FULL, REPRISE), (REPRISE, FULL)])
 def test_both_songs_are_kept_when_downloaded_one_after_the_other(env: Env, first: dict, second: dict) -> None:
     for song in (first, second):
-        [job] = env.enqueue(song)
-        assert env.rt.queue.process_job(job)["action"] == "imported"
+        assert env.run(song)["action"] == "imported"
     assert env.files() == {BASE: first["secs"], SECOND: second["secs"]}
     assert {n: t["isrc"] for n, t in env.tracks().items()} == {BASE: first["isrc"], SECOND: second["isrc"]}
     for song in (first, second):  # neither is offered again
@@ -136,11 +141,9 @@ def test_both_songs_are_kept_when_downloads_finish_together(env: Env, monkeypatc
 
 def test_replacing_a_numbered_song_keeps_its_name_and_the_other_song(env: Env) -> None:
     for song in (FULL, REPRISE):
-        [job] = env.enqueue(song)
-        env.rt.queue.process_job(job)
+        env.run(song)
     old = env.tracks()[SECOND]
-    [job] = env.enqueue(REPRISE, replace_track_id=old["id"])
-    res = env.rt.queue.process_job(job)
+    res = env.run(REPRISE, replace_track_id=old["id"])
     assert (res["action"], Path(res["file_path"]).name) == ("upgraded", SECOND)
     assert env.files() == {BASE: 30, SECOND: 2}
     assert env.tracks()[SECOND]["id"] == old["id"]
@@ -185,6 +188,89 @@ def test_real_copies_are_still_reported_and_not_renamed_around(env: Env) -> None
         assert copy.is_file()
 
 
+def test_a_copy_already_on_disk_is_used_instead_of_overwritten(env: Env) -> None:
+    kept = _flac(env.music / ALBUM_DIR / BASE, 30, isrc=FULL["isrc"])  # not scanned yet
+    before = kept.read_bytes()
+    res = env.run(FULL)
+    assert (res["action"], Path(res["file_path"]).name) == ("skipped_duplicate", BASE)
+    assert kept.read_bytes() == before
+    assert env.tracks()[BASE]["id"] == res["track_id"]
+
+
+def test_replacing_one_song_never_writes_over_another(env: Env) -> None:
+    """The replacement for the full song turns out to be the reprise, which the album already has."""
+    _flac(env.music / ALBUM_DIR / BASE, 2, isrc=REPRISE["isrc"])
+    _flac(env.music / ALBUM_DIR / SECOND, 30, isrc=FULL["isrc"])
+    env.rt.scanner.scan()
+    before = (env.music / ALBUM_DIR / BASE).read_bytes()
+    res = env.run({**REPRISE, "isrc": "TEST00000003"}, replace_track_id=env.tracks()[SECOND]["id"])
+    assert (res["action"], Path(res["file_path"]).name) == ("upgraded", SECOND)
+    assert (env.music / ALBUM_DIR / BASE).read_bytes() == before
+
+
+def test_a_failed_replacement_removes_only_its_own_files(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.rt.db.set_setting("write_lrc", True)
+    env.lyrics = "[00:01.00]新词\n"
+    _flac(env.music / ALBUM_DIR / BASE, 2, isrc=REPRISE["isrc"])
+    old = _flac(env.music / "C" / "测试歌手" / "旧目录" / "x.flac", 30, isrc=FULL["isrc"])
+    env.rt.scanner.scan()
+
+    def fail(_path: Path) -> dict[str, Any]:
+        raise RuntimeError("index failed")
+
+    monkeypatch.setattr(env.rt.scanner, "index_single_file", fail)
+    assert env.run(FULL, replace_track_id=env.tracks()["x.flac"]["id"])["ok"] is False
+    assert old.is_file()
+    assert env.files() == {BASE: 2, "x.flac": 30}
+    assert list(env.music.rglob("*.lrc")) == []
+
+
+def test_undoing_a_bad_replacement_spares_a_song_that_took_the_old_name(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    old = _flac(env.music / "C" / "测试歌手" / "旧专辑" / BASE, 30, isrc=FULL["isrc"])
+    env.rt.scanner.scan()
+    old_id = env.tracks()[BASE]["id"]
+
+    def corrupt(*_: Any, **__: Any) -> tuple[str, str]:
+        assert not old.exists()
+        _flac(old, 2, isrc=REPRISE["isrc"])
+        return "corrupt", "simulated"
+
+    monkeypatch.setattr("backend.workers.queue.verify_audio_full_decode", corrupt)
+    assert env.run(FULL, replace_track_id=old_id)["ok"] is False
+    assert {str(p.relative_to(env.music)): s for p in env.music.rglob("*.flac") for s in [env.files()[p.name]]} == {
+        str(old.relative_to(env.music)): 2,
+        str(old.with_name(SECOND).relative_to(env.music)): 30,
+    }
+
+
+@pytest.mark.parametrize("write_lrc", [False, True])
+def test_songs_in_different_formats_do_not_share_lyrics(env: Env, write_lrc: bool) -> None:
+    env.rt.db.set_setting("write_lrc", write_lrc)
+    env.lyrics = "[00:00.50]片段的词\n"
+    lrc = _flac((env.music / ALBUM_DIR / BASE).with_suffix(".m4a"), 30, isrc=FULL["isrc"]).with_suffix(".lrc")
+    lrc.write_text("[00:01.00]正片的词\n", encoding="utf-8")
+    env.rt.scanner.scan()
+    assert Path(env.run(REPRISE)["file_path"]).name == SECOND
+    assert lrc.read_text(encoding="utf-8") == "[00:01.00]正片的词\n"
+    assert env.rt.audit.health_report()["summary"]["path_mismatch_count"] == 0
+
+
+def test_a_song_of_unknown_length_does_not_make_two_songs_copies_of_each_other(env: Env) -> None:
+    for name, secs in ((BASE, 30), (SECOND, 2), ("x.flac", 1)):
+        _flac(env.music / ALBUM_DIR / name, secs)
+    env.rt.scanner.scan()
+    with env.rt.db.write() as conn:
+        conn.execute("UPDATE tracks SET duration_ms = 0, quality_tier = 'HIRES', bit_depth = 24 WHERE file_path LIKE '%x.flac'")
+    groups = [{Path(i["file_path"]).name for i in g["items"]} for g in env.rt.audit.health_report()["duplicate_groups"]]
+    assert groups and not any({BASE, SECOND} <= g for g in groups)
+
+
+def test_only_songs_of_the_same_name_wait_for_each_other(env: Env) -> None:
+    lock = env.rt.queue.install_lock
+    assert lock(env.music / ALBUM_DIR / BASE) is lock(env.music / ALBUM_DIR / SECOND)
+    assert len({id(lock(env.music / ALBUM_DIR / f"歌{n}.flac")) for n in range(40)}) > 10
+
+
 def test_which_file_name_a_song_gets(tmp_path: Path) -> None:
     target, song = tmp_path / "lib" / "歌手 - 歌 feat. A.flac", _flac(tmp_path / "new.flac", 30, isrc="AA0000000001")
     assert choose_track_path(target, song) == target
@@ -198,5 +284,6 @@ def test_which_file_name_a_song_gets(tmp_path: Path) -> None:
     _flac(second, 29, title="另一首")
     assert choose_track_path(target, song).name == "歌手 - 歌 feat. A (3).flac"
     assert choose_track_path(target, song, current=second) == second
+    assert choose_track_path(target, song, find_copy=False) == target.with_name("歌手 - 歌 feat. A (3).flac")
     second.write_bytes(b"not audio")  # nobody knows what it was, so it is not overwritten
     assert choose_track_path(target, song).name == "歌手 - 歌 feat. A (3).flac"

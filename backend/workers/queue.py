@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import random
+import re
 import shutil
 import threading
 import time
@@ -127,7 +128,7 @@ class JobQueueWorker:
         self._batch_counter_lock = threading.Lock()
         self._completed_since_pause = 0
         self._recent_plays_lock = threading.Lock()
-        self.install_lock = threading.Lock()  # held while a song's file name is chosen and the file put there
+        self._install_locks = [threading.Lock() for _ in range(64)]
         self._recent_plays: OrderedDict[str, float] = OrderedDict()
         self._recover_interrupted_jobs()
 
@@ -861,6 +862,11 @@ class JobQueueWorker:
                     (scheduled_at, now, job_id),
                 )
 
+    def install_lock(self, path: Path) -> threading.Lock:
+        """Hold while choosing the file name of a song and putting it there; "x.flac" and "x (2).flac" share a lock."""
+        name = re.sub(r" \(\d+\)$", "", path.stem)
+        return self._install_locks[hash((path.parent.name, name)) % len(self._install_locks)]
+
     def _backup_file_to_trash(self, audio_path: Path, *, tag: str) -> Path:
         """Atomically copy ``audio_path`` (and sidecar .lrc if present) into trash_dir and verify size."""
         return backup_file_to_trash(audio_path, self.cfg.trash_dir, tag=tag)
@@ -1546,9 +1552,17 @@ class JobQueueWorker:
             expected_new_size = processed.stat().st_size
 
             self._set_live(job_id, stage="installing", stage_label="原子落盘并更新曲库", percent=94)
-            # One at a time: two songs finishing together may want the same file name.
-            with self.install_lock:
-                if source.preserve_existing_identity and old_file:
+            rel_dest = build_target_relpath(
+                artist=clean_one_line(tag_meta.get("artist"), 200),
+                album_artist=clean_one_line(tag_meta.get("album_artist") or tag_meta.get("artist"), 200),
+                album=clean_one_line(tag_meta.get("album"), 300),
+                title=clean_one_line(tag_meta.get("title"), 300),
+                ext=processed.suffix,
+            )
+            in_place = bool(source.preserve_existing_identity and old_file)
+            target = old_file if in_place else self.cfg.music_dir / rel_dest
+            with self.install_lock(target):
+                if in_place:
                     if processed.suffix.lower() == old_file.suffix.lower():
                         dest_audio = old_file
                     else:
@@ -1556,14 +1570,12 @@ class JobQueueWorker:
                         if dest_audio.exists() and dest_audio.resolve() != old_file.resolve():
                             raise RuntimeError(f"目标路径已存在其他文件：{dest_audio.name}")
                 else:
-                    rel_dest = build_target_relpath(
-                        artist=clean_one_line(tag_meta.get("artist"), 200),
-                        album_artist=clean_one_line(tag_meta.get("album_artist") or tag_meta.get("artist"), 200),
-                        album=clean_one_line(tag_meta.get("album"), 300),
-                        title=clean_one_line(tag_meta.get("title"), 300),
-                        ext=processed.suffix,
-                    )
-                    dest_audio = choose_track_path(self.cfg.music_dir / rel_dest, processed, current=old_file)
+                    dest_audio = choose_track_path(target, processed, current=old_file, find_copy=not replace_track_id)
+                    if not replace_track_id and dest_audio.exists():  # the same song arrived some other way meanwhile
+                        indexed = self.scanner.index_single_file(dest_audio)
+                        res = {"action": "skipped_duplicate", "track_id": indexed["id"], "file_path": indexed["file_path"]}
+                        self._mark_succeeded(job_id, winning_acc["id"], res)
+                        return {"ok": True, **res}
 
                 replaced_old_path = ""
                 trash_backup: Path | None = None
@@ -1589,13 +1601,16 @@ class JobQueueWorker:
                     if same_path and trash_backup and trash_backup.is_file():
                         try:
                             atomic_install_track(trash_backup, old_file, write_lrc=False)
+                            if trash_lrc_backup:
+                                atomic_install_track(trash_lrc_backup, old_file.with_suffix(".lrc"), write_lrc=False)
                         except OSError:
                             pass
-                    elif not same_path and dest_audio.is_file():
-                        try:
-                            dest_audio.unlink()
-                        except OSError:
-                            pass
+                    elif not same_path:
+                        for created in filter(None, (dest_audio, lrc_written)):
+                            try:
+                                created.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                     raise
 
             if replace_track_id:
@@ -1773,13 +1788,16 @@ class JobQueueWorker:
                 except OSError:
                     pass
             prune_empty_parents(dest_audio.parent, self.cfg.music_dir, keep_dirs=(self.cfg.trash_dir,))
-        atomic_install_track(trash_backup, old_file, write_lrc=False)
-        if trash_lrc_backup and trash_lrc_backup.is_file():
-            try:
-                atomic_install_track(trash_lrc_backup, old_file.with_suffix(".lrc"), write_lrc=False)
-            except OSError:
-                pass
-        restored = self.scanner.index_single_file(old_file)
+        with self.install_lock(old_file):
+            if not same_path:  # its old name was free for a while, so another song may have it by now
+                old_file = choose_track_path(old_file, trash_backup, find_copy=False)
+            atomic_install_track(trash_backup, old_file, write_lrc=False)
+            if trash_lrc_backup and trash_lrc_backup.is_file():
+                try:
+                    atomic_install_track(trash_lrc_backup, old_file.with_suffix(".lrc"), write_lrc=False)
+                except OSError:
+                    pass
+            restored = self.scanner.index_single_file(old_file)
         if indexed.get("id") and restored["id"] != indexed["id"]:
             self.db.replace_track_preserve_userdata(str(indexed["id"]), restored["id"])
 

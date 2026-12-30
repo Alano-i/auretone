@@ -591,17 +591,28 @@ def _is_same_song(path: Path, other: Path) -> bool:
     )
 
 
-def choose_track_path(target: Path, song: Path, *, current: Path | None = None) -> Path:
+def choose_track_path(target: Path, song: Path, *, current: Path | None = None, find_copy: bool = True) -> Path:
     """Where the tagged file ``song`` goes: ``target``, or ``target (2)`` and so on while another song has that name.
 
-    One album can hold two songs with the same title, such as a song and its reprise. If the returned path exists, it is
-    ``current`` (the file the song already has in the library) or another copy of the same song.
+    One album can hold two songs with the same title, such as a song and its reprise. A name also counts as taken by a
+    file of another audio format, because both would share one ``.lrc``. ``current`` is the file the song already has in
+    the library and never stands in its way. With ``find_copy``, another copy of the same song in one of these places is
+    returned instead, so the caller must not write to a returned path that exists and is not ``current``.
     """
     path, number = target, 1
-    while path.exists() and not (current and path.resolve() == current.resolve()) and not _is_same_song(path, song):
+    while True:
+        others = [
+            p
+            for p in (path.with_suffix(ext) for ext in sorted(AUDIO_EXTENSIONS))
+            if p.exists() and not (current and p.resolve() == current.resolve())
+        ]
+        if not others:
+            return path
+        copy = next((p for p in others if _is_same_song(p, song)), None) if find_copy else None
+        if copy:
+            return copy
         number += 1
         path = target.with_name(f"{target.stem} ({number}){target.suffix}")
-    return path
 
 
 def probe_audio_file(path: Path, music_root: Path) -> dict[str, Any]:

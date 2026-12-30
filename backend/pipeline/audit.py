@@ -186,7 +186,9 @@ class LibraryAuditService:
             # Same title but another length is a different recording (a song and its reprise), not a spare copy.
             same_length: list[list[dict[str, Any]]] = []
             for t in ranked:
-                home = next((c for c in same_length if duration_matches(c[0]["duration_ms"], t["duration_ms"])), None)
+                home = next(
+                    (c for c in same_length if all(duration_matches(o["duration_ms"], t["duration_ms"]) for o in c)), None
+                )
                 if home is None:
                     same_length.append([t])
                 else:
@@ -270,7 +272,7 @@ class LibraryAuditService:
         incomplete_items: list[dict[str, Any]] = []
         missing_lrc = 0
         path_mismatches: list[dict[str, Any]] = []
-        all_paths = {t["file_path"] for t in tracks}
+        taken_names = {str(Path(t["file_path"]).with_suffix("")) for t in tracks}
         source_counts = {"apple_native": 0, "apple_like": 0, "rerouted_suspected": 0, "legacy_other": 0}
         hires_count = 0
         lossless_count = 0
@@ -370,7 +372,10 @@ class LibraryAuditService:
                 and (len(cur_parts[1]) > 75 or len(cur_parts[2]) > 75 or len(cur_parts[3]) > 100)
             )
             # "Title (2).flac" is the right name while another song of the same title has "Title.flac"
-            numbered = re.sub(r" \(\d+\)(?=\.[^.]+$)", "", t["file_path"]) == expected and expected in all_paths
+            numbered = (
+                re.sub(r" \(\d+\)(?=\.[^.]+$)", "", t["file_path"]) == expected
+                and str(expected_path.with_suffix("")) in taken_names
+            )
             if norm_exp != norm_cur and not same_short and not numbered:
                 path_mismatches.append(
                     {
@@ -803,8 +808,9 @@ class LibraryAuditService:
                 title=new_title,
                 ext=cur_path.suffix,
             )
-            with self.queue.install_lock:  # no download may take the name in between
-                dst_path = choose_track_path((music_root / rel_target).resolve(), cur_path, current=cur_path)
+            target = (music_root / rel_target).resolve()
+            with self.queue.install_lock(target):  # no download may take the name in between
+                dst_path = choose_track_path(target, cur_path, current=cur_path)
                 if dst_path != cur_path:
                     if dst_path.exists():
                         raise AuditError(
