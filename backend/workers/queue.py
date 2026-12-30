@@ -25,6 +25,7 @@ from backend.apple.storefronts import normalize_storefront
 from backend.config import AuretoneConfig
 from backend.db import Database
 from backend.pipeline.audio import (
+    AUDIO_EXTENSIONS,
     atomic_install_track,
     choose_track_path,
     detect_image_mime,
@@ -109,6 +110,8 @@ class JobQueueWorker:
         self._auto_sync_thread: threading.Thread | None = None
         self.region_upgrade: Callable[[threading.Event], None] | None = None
         self._region_upgrade_thread: threading.Thread | None = None
+        self._auto_scan_thread: threading.Thread | None = None
+        self._last_auto_scan_at: float = 0.0
         self.reconcile_subscription: Callable[[str | None], int] | None = None
         self.on_job_finished: Callable[[str, str, dict[str, Any], dict[str, Any], str], None] | None = None
         self._stop = threading.Event()
@@ -407,6 +410,118 @@ class JobQueueWorker:
                         return {k: row[k] for k in ("id", "title", "file_path", "quality_tier")}
         return None
 
+    def _discover_unindexed_disk_match(
+        self,
+        canonical_meta: dict[str, Any],
+        output_format: str,
+    ) -> dict[str, Any] | None:
+        """在调用 Hiro 消耗账号日配额前，检查目标专辑目录中是否有对端刚同步但尚未扫盘入库的同曲音频。"""
+        existing = self.find_existing_track(canonical_meta)
+        if existing:
+            return existing
+
+        music_root = self.cfg.music_dir.resolve()
+        if not music_root.is_dir():
+            return None
+
+        from backend.pipeline.filters import sanitize_path_segment
+        from backend.pipeline.tombstones import parse_sync_conflict_filename
+
+        ext = "m4a" if output_format == "alac" else "flac"
+        artist = clean_one_line(canonical_meta.get("artist"), 200)
+        album_artist = clean_one_line(canonical_meta.get("album_artist") or artist, 200)
+        album = clean_one_line(canonical_meta.get("album"), 300)
+        title = clean_one_line(canonical_meta.get("title"), 300)
+        rel_date = clean_one_line(canonical_meta.get("release_date"), 32)
+        year = rel_date[:4] if len(rel_date) >= 4 and rel_date[:4].isdigit() else ""
+
+        expected_rel = build_target_relpath(
+            artist=artist,
+            album_artist=album_artist,
+            album=album,
+            title=title,
+            ext=ext,
+        )
+        aa_seg = sanitize_path_segment(album_artist or artist, "Unknown Artist")
+        alb_seg = sanitize_path_segment(album, "Singles")
+
+        # 仅精确检查当前目标专辑可能落盘的目录（标准首字母分层目录及常见无首字母/带年份专辑目录），绝不触发全库阻塞扫盘
+        candidate_dirs: list[Path] = [
+            music_root / expected_rel.parent,
+            music_root / aa_seg / alb_seg,
+        ]
+        if year:
+            dated_alb = sanitize_path_segment(f"{year} - {album}", alb_seg)
+            candidate_dirs.append(music_root / expected_rel.parent.parent / dated_alb)
+            candidate_dirs.append(music_root / aa_seg / dated_alb)
+
+        seen_dirs: set[Path] = set()
+        candidates: list[tuple[Path, str, int, int]] = []
+        for cdir in candidate_dirs:
+            try:
+                resolved_dir = cdir.resolve()
+            except OSError:
+                continue
+            if (
+                resolved_dir in seen_dirs
+                or resolved_dir == music_root
+                or not resolved_dir.is_relative_to(music_root)
+                or not resolved_dir.is_dir()
+            ):
+                continue
+            seen_dirs.add(resolved_dir)
+            try:
+                for entry in sorted(resolved_dir.iterdir(), key=lambda p: p.name):
+                    name = entry.name
+                    lower = name.lower()
+                    if (
+                        name.startswith(".")
+                        or lower.startswith("~syncthing~")
+                        or lower.endswith(".part")
+                        or lower.endswith(".tmp")
+                        or parse_sync_conflict_filename(name) is not None
+                    ):
+                        continue
+                    if entry.suffix.lower() not in AUDIO_EXTENSIONS or not entry.is_file():
+                        continue
+                    resolved = entry.resolve()
+                    if not resolved.is_relative_to(music_root):
+                        continue
+                    st = entry.stat()
+                    if st.st_size <= 0:
+                        continue
+                    candidates.append((resolved, str(resolved.relative_to(music_root)), st.st_mtime_ns, st.st_size))
+            except OSError:
+                continue
+
+        if not candidates:
+            return None
+
+        rels = [rel for _, rel, _, _ in candidates]
+        placeholders = ",".join("?" for _ in rels)
+        with self.db.read() as conn:
+            indexed = {
+                str(r["file_path"]): (int(r["mtime_ns"]), int(r["file_size"]))
+                for r in conn.execute(
+                    f"SELECT file_path, mtime_ns, file_size FROM tracks WHERE file_path IN ({placeholders})",
+                    rels,
+                ).fetchall()
+            }
+
+        newly_indexed = False
+        for path, rel, mtime_ns, size in candidates:
+            if indexed.get(rel) == (mtime_ns, size):
+                continue
+            try:
+                self.scanner.index_single_file(path)
+                newly_indexed = True
+            except Exception:
+                continue
+
+        if not newly_indexed:
+            return None
+        return self.find_existing_track(canonical_meta)
+
     def library_matcher(self) -> Callable[[dict[str, Any]], bool]:
         """Bulk equivalent of ``find_existing_track(item) is not None`` over one snapshot of the tracks table."""
         isrcs: set[str] = set()
@@ -511,7 +626,9 @@ class JobQueueWorker:
 
         if not items:
             return
-        if hasattr(self.db, "deleted_recording_matcher"):
+        if hasattr(self.db, "clear_deleted_recordings_batch"):
+            self.db.clear_deleted_recordings_batch(items)
+        elif hasattr(self.db, "deleted_recording_matcher"):
             is_deleted = self.db.deleted_recording_matcher()
             for item in items:
                 if is_deleted(item):
@@ -1184,6 +1301,18 @@ class JobQueueWorker:
                 preferred_sf or candidates[0]["storefront"],
                 metadata_lang,
             )
+
+            # 调用 Hiro 下载消耗日配额前，先检查磁盘是否已有对端通过 Syncthing 同步来的同曲文件
+            if not replace_track_id:
+                disk_existing = self._discover_unindexed_disk_match(canonical_meta, output_format)
+                if disk_existing:
+                    res = {
+                        "action": "skipped_duplicate",
+                        "track_id": disk_existing["id"],
+                        "file_path": disk_existing["file_path"],
+                    }
+                    self._mark_succeeded(job_id, "", res)
+                    return {"ok": True, **res}
 
             cover_request = self._request_cover(str(canonical_meta.get("cover_url") or ""))
             dl_result = None
@@ -2006,6 +2135,8 @@ class JobQueueWorker:
             self._auto_sync_thread.join(timeout=5)
         if self._region_upgrade_thread:
             self._region_upgrade_thread.join(timeout=5)
+        if self._auto_scan_thread:
+            self._auto_scan_thread.join(timeout=5)
         if self._executor:
             self._executor.shutdown(wait=False, cancel_futures=True)
 
@@ -2068,9 +2199,58 @@ class JobQueueWorker:
         self._region_upgrade_thread.start()
         return True
 
+    def run_auto_scan_once(self, *, force: bool = False) -> dict[str, Any]:
+        """执行一次轻量级目录指纹检查，若检测到外部变动则执行增量扫盘与墓碑对齐。"""
+        if (not force and self._stop.is_set()) or self.has_running_replacement_job():
+            return {"skipped": True, "reason": "busy_or_stopped"}
+        if not force and not self.scanner.has_external_changes():
+            return {"skipped": True, "reason": "unchanged"}
+        summary = self.scanner.scan(auto=True)
+        if (
+            summary.get("added_or_updated")
+            or summary.get("removed")
+            or summary.get("conflicts_resolved")
+            or summary.get("tombstones_applied")
+            or summary.get("tombstones_cleared")
+        ):
+            logger.info(
+                "自动增量扫盘已同步外部 /music 变动：+%s/-%s 首曲目，裁决 %s 个同步冲突，+%s/-%s 条删除墓碑",
+                summary.get("added_or_updated", 0),
+                summary.get("removed", 0),
+                summary.get("conflicts_resolved", 0),
+                summary.get("tombstones_applied", 0),
+                summary.get("tombstones_cleared", 0),
+            )
+        return summary
+
+    def maybe_start_auto_scan(self) -> bool:
+        """在独立后台线程定期监听 /music 外部文件变动（如 Syncthing 双向同步）。"""
+        interval = float(getattr(self.cfg, "auto_scan_interval_secs", 0.0) or 0.0)
+        if interval <= 0:
+            return False
+        if self._auto_scan_thread and self._auto_scan_thread.is_alive():
+            return False
+        if self.has_running_replacement_job():
+            return False
+        now_mono = time.monotonic()
+        if self._last_auto_scan_at > 0 and (now_mono - self._last_auto_scan_at) < interval:
+            return False
+        self._last_auto_scan_at = now_mono
+
+        def _worker() -> None:
+            try:
+                self.run_auto_scan_once()
+            except Exception:
+                logger.exception("后台自动增量扫盘失败")
+
+        self._auto_scan_thread = threading.Thread(target=_worker, name="auretone-auto-scan", daemon=True)
+        self._auto_scan_thread.start()
+        return True
+
     def _loop(self) -> None:
         while not self._stop.is_set():
             settings = self.current_settings()
+            self.maybe_start_auto_scan()
             self.maybe_start_auto_sync(settings)
             self.maybe_start_region_upgrade(settings)
             max_conc = max(1, min(4, int(settings.get("concurrency") or 2)))

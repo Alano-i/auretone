@@ -379,7 +379,7 @@ class AuretoneRuntime:
     def __init__(self, cfg: AuretoneConfig) -> None:
         self.cfg = cfg
         self.cfg.ensure_dirs()
-        self.db = Database(cfg.db_path)
+        self.db = Database(cfg.db_path, music_dir=cfg.music_dir)
         self.auth = AuthService(self.db, cfg)
         self.auth.seed_from_env()
         self.rate_limiter = AuthRateLimiter()
@@ -395,6 +395,7 @@ class AuretoneRuntime:
         self.subs = SubscriptionService(self.db, self.pool, self.amp, self.queue)
         self.queue.auto_sync = self.subs.run_auto_sync
         self.queue.reconcile_subscription = self.subs._prune_and_reconcile
+        self.scanner.on_library_changed = lambda _summary: self.subs._prune_and_reconcile(None)
         self.region_upgrade = RegionUpgradeService(self.db, self.pool, self.amp, self.queue)
         self.queue.region_upgrade = self.region_upgrade.run_once
         self.import_sources = ExternalSourceClient()
@@ -599,6 +600,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         rt.featured.stopped = False
+        rt.queue._stop.clear()
         rt.imports._stop.clear()
         rt.charts._stop.clear()
         rt.ondemand.start()
