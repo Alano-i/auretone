@@ -170,7 +170,10 @@ function openActionMenu(trigger, items, { align = "right", ariaLabel = "更多�
       list[list.length - 1].focus();
     }
   };
-  const onScroll = () => closeActionMenu({ returnFocus: false });
+  const onScroll = (e) => {
+    if (e.target instanceof Node && el.contains(e.target)) return; // a long menu scrolls inside itself
+    closeActionMenu({ returnFocus: false });
+  };
   const onResize = () => closeActionMenu({ returnFocus: false });
 
   document.addEventListener("pointerdown", onDocDown, true);
@@ -6135,9 +6138,9 @@ function patchAccount(id, body) {
 
 function renderAccountList(accounts) {
   latestAccountsCache = accounts;
-  closeActionMenu();
   const box = $("accListBox");
   if (!box) return; // the user already left the accounts tab or settings page
+  closeActionMenu();
   if ($("accCount")) $("accCount").textContent = String(accounts.length);
   box.innerHTML = accounts.length
     ? ""
@@ -7028,10 +7031,12 @@ async function renderSettings(root) {
         },
       });
       toast(`已添加账号「${label}」`, "ok");
-      $("newAccLabel").value = "";
-      $("newAccStateDir").value = "";
       manualBindOpen = false;
-      $("manualBindBox")?.classList.add("hidden");
+      if (isTabOpen("accounts")) {
+        $("newAccLabel").value = "";
+        $("newAccStateDir").value = "";
+        $("manualBindBox").classList.add("hidden");
+      }
       await reloadAccounts();
     }));
   }
@@ -7531,22 +7536,25 @@ async function renderSettings(root) {
     });
   }
 
+  // A request may finish after its tab was left: keep the result, but leave the page alone.
+  const isTabOpen = (tab) => root.isConnected && activeTab === tab;
+
   async function reloadUsers() {
     const res = await apiFetch("/api/users");
     usersList = res.users || [];
-    if (activeTab === "members") renderUserList();
+    if (isTabOpen("members")) renderUserList();
   }
 
   async function reloadTokens() {
     const res = await apiFetch("/api/api-tokens");
     tokensList = res.tokens || [];
-    if (activeTab === "members") renderTokenList();
+    if (isTabOpen("members")) renderTokenList();
   }
 
   function renderUserList() {
-    closeActionMenu();
     const uBox = $("userListBox");
     if (!uBox) return;
+    closeActionMenu();
     uBox.innerHTML = "";
     usersList.forEach((u) => {
       const isSelf = u.id === state.user.id;
@@ -7740,9 +7748,9 @@ async function renderSettings(root) {
   }
 
   function renderTokenList() {
-    closeActionMenu();
     const tBox = $("tokListBox");
     if (!tBox) return;
+    closeActionMenu();
     tBox.innerHTML = "";
     const activeTokens = tokensList.filter((t) => !t.is_revoked);
     const revokedTokens = tokensList.filter((t) => t.is_revoked);
@@ -7989,12 +7997,14 @@ async function renderSettings(root) {
           body: { username, display_name: displayName, password, role, can_web_login: canWebLogin },
         });
         const created = res.user;
-        $("newUsrName").value = "";
-        $("newUsrDisp").value = "";
-        $("newUsrPass").value = "";
         createUserOpen = false;
-        $("toggleCreateUserBtn").setAttribute("aria-expanded", "false");
-        $("createUserWrap").classList.add("hidden");
+        if (isTabOpen("members")) {
+          $("newUsrName").value = "";
+          $("newUsrDisp").value = "";
+          $("newUsrPass").value = "";
+          $("toggleCreateUserBtn").setAttribute("aria-expanded", "false");
+          $("createUserWrap").classList.add("hidden");
+        }
         if (created.role === "member") {
           activeShare = {
             action: "create",
@@ -8013,6 +8023,7 @@ async function renderSettings(root) {
         await reloadUsers();
       } catch (err) {
         msg.textContent = err.message;
+        if (!msg.isConnected) toast(err.message, "err");
       } finally {
         btn.disabled = false;
       }
@@ -8075,21 +8086,24 @@ async function renderSettings(root) {
         });
         state.settings = res.settings;
         const nextUrl = (res.settings.public_base_url || "").trim();
-        $("cfgPublicBaseUrl").value = nextUrl;
-        $("publicUrlVal").textContent = nextUrl || "未填写";
-        syncPublicUrlWarn(nextUrl, res.warnings || []);
-        if (activeShare) renderShareCard();
+        publicUrlOpen = false;
+        if (isTabOpen("members")) {
+          $("cfgPublicBaseUrl").value = nextUrl;
+          $("publicUrlVal").textContent = nextUrl || "未填写";
+          syncPublicUrlWarn(nextUrl, res.warnings || []);
+          $("publicUrlToggle").setAttribute("aria-expanded", "false");
+          $("publicUrlForm").classList.add("hidden");
+          $("publicUrlClosedWarn").classList.toggle("hidden", !isPlainHttpNonLanUrl(nextUrl));
+          if (activeShare) renderShareCard();
+        }
         if (res.warnings && res.warnings.length) {
           toast("外网访问地址已保存（提示：外网 HTTP 会明文传输密码，建议改用 HTTPS）", "warn");
         } else {
           toast(nextUrl ? "外网访问地址已保存" : "已清空外网访问地址，将使用当前访问地址", "ok");
         }
-        publicUrlOpen = false;
-        $("publicUrlToggle").setAttribute("aria-expanded", "false");
-        $("publicUrlForm").classList.add("hidden");
-        $("publicUrlClosedWarn").classList.toggle("hidden", !isPlainHttpNonLanUrl(nextUrl));
       } catch (err) {
         msg.textContent = err.message;
+        if (!msg.isConnected) toast(err.message, "err");
       } finally {
         btn.disabled = false;
       }
@@ -8119,12 +8133,15 @@ async function renderSettings(root) {
           raw: res.raw_token || "",
           scopeLabel: scope === "library_write" ? "可下载" : "只读查看",
         };
-        $("newTokLabel").value = "";
         createTokOpen = false;
-        $("toggleCreateTokBtn").setAttribute("aria-expanded", "false");
-        $("createTokWrap").classList.add("hidden");
-        renderTokenRevealBox();
-        toast("令牌已创建", "ok");
+        if (isTabOpen("members")) {
+          $("newTokLabel").value = "";
+          $("toggleCreateTokBtn").setAttribute("aria-expanded", "false");
+          $("createTokWrap").classList.add("hidden");
+          renderTokenRevealBox();
+        }
+        if (root.isConnected) toast(activeTab === "members" ? "令牌已创建" : "令牌已创建，回到「成员」页可以看到", "ok");
+        else toast("令牌已创建，但离开设置页后不再显示；要用请吊销后重新建一个", "warn");
         await reloadTokens();
       } catch (err) {
         toast(err.message, "err");

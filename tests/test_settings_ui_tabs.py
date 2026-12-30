@@ -437,6 +437,143 @@ def test_system_tab_lyrics_confirm_trash_and_versions(tabs_env: Any) -> None:
     asyncio.run(browser.run(scenario))
 
 
+# Lets a test hold the answer of one request in the page, act meanwhile, and then let it through.
+HOLD_JS = """(() => {
+  if (window.__hold) return;
+  const real = window.fetch.bind(window);
+  window.__hold = (method, path) => {
+    window.__held = false;
+    window.__gate = new Promise((r) => { window.__release = r; });
+    window.__holdFor = { method, path };
+  };
+  window.fetch = async (url, opts) => {
+    const res = await real(url, opts);
+    const want = window.__holdFor;
+    if (want && String(url).endsWith(want.path) && ((opts && opts.method) || 'GET') === want.method) {
+      window.__holdFor = null;
+      window.__held = true;
+      await window.__gate;
+    }
+    return res;
+  };
+})()"""
+TOASTS_JS = "[...document.querySelectorAll('#toastStack .toast')].map(t => [t.classList.contains('err') ? 'err' : 'ok', t.textContent])"
+
+
+def test_requests_finishing_after_leaving_their_tab_keep_result_and_menus(tabs_env: Any) -> None:
+    srv, browser = tabs_env
+    rt = srv.rt
+    acc_dir = srv.tmp_dir / "data" / "accounts" / "late-acc"
+    acc_dir.mkdir(parents=True, exist_ok=True)
+    (acc_dir / "session.json").write_text('{"ok":true}', encoding="utf-8")
+    rt.pool.add_account("晚到账号", storefront="US", daily_limit=500, state_dir=str(acc_dir))
+    rt.auth.create_user("latecarl", "LateCarl#1", display_name="小卡", role="member", can_web_login=False)
+
+    async def scenario(send: Any, eval_js: Any, wait_for: Any) -> None:
+        async def tab(name: str) -> None:
+            await eval_js(f"document.querySelector('[data-settings-tab=\"{name}\"]').click()")
+
+        async def leave_then_release(submit_js: str, method: str, path: str) -> list[Any]:
+            """Submit on the open tab, move to 下载 before the answer arrives, return the toasts shown."""
+            await eval_js("document.getElementById('toastStack').innerHTML = ''")
+            await eval_js(f"window.__hold('{method}', '{path}')")
+            await eval_js(submit_js)
+            await wait_for("window.__held === true")
+            await tab("download")
+            await eval_js("window.__release()")
+            await wait_for("document.querySelectorAll('#toastStack .toast').length > 0")
+            await asyncio.sleep(0.25)
+            return await eval_js(TOASTS_JS)
+
+        await login_and_open_settings(send, eval_js, wait_for, srv, section="accounts")
+        await eval_js(HOLD_JS)
+
+        # 1. A menu that is taller than the screen scrolls inside itself without closing
+        await send("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 260, "deviceScaleFactor": 1, "mobile": True})
+        await wait_for("innerHeight === 260 && Boolean(document.querySelector('[data-acc-menu]'))")
+        await asyncio.sleep(0.3)  # the resize itself closes menus, so let it pass first
+        await eval_js("document.querySelector('[data-acc-menu]').click()")
+        await wait_for("Boolean(document.querySelector('.action-menu'))")
+        moved = await eval_js(
+            "(() => { const m = document.querySelector('.action-menu'); m.scrollTop = 30; return { top: m.scrollTop, room: m.scrollHeight - m.clientHeight }; })()"
+        )
+        assert moved["top"] > 0, f"the menu must really scroll for this check: {moved}"
+        await asyncio.sleep(0.2)
+        assert await eval_js("Boolean(document.querySelector('.action-menu'))") is True
+        await eval_js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+        await send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+        await wait_for("innerHeight === 900")
+        await asyncio.sleep(0.3)
+
+        # 2. The account list arriving late does not close a menu opened on 成员
+        await eval_js("document.querySelector('[data-acc-menu]').click()")
+        await wait_for("Boolean(document.querySelector('.action-menu'))")
+        await eval_js("window.__hold('GET', '/api/accounts')")
+        await eval_js("document.querySelector('.action-menu [data-menu-action=\"toggle\"]').click()")
+        await wait_for("window.__held === true")
+        await tab("members")
+        await eval_js("document.querySelector('[data-user-menu]').click()")
+        await wait_for("Boolean(document.querySelector('.action-menu'))")
+        await eval_js("window.__release()")
+        await asyncio.sleep(0.25)
+        assert await eval_js("Boolean(document.querySelector('.action-menu'))") is True
+        await eval_js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+
+        # 3. New token: no false error, and the one-time text is still there on return
+        await eval_js("document.getElementById('toggleCreateTokBtn').click(); document.getElementById('newTokLabel').value = '晚到令牌'")
+        toasts = await leave_then_release("document.getElementById('createTokBtn').click()", "POST", "/api/api-tokens")
+        assert toasts == [["ok", "令牌已创建，回到「成员」页可以看到"]]
+        await tab("members")
+        assert (await eval_js("document.getElementById('rawTokValue').textContent.trim()")).startswith("at_ro_")
+        assert "晚到令牌" in await eval_js("document.getElementById('tokListBox').textContent")
+
+        # 4. New member: same, the login card is still there on return
+        await eval_js(
+            """(() => {
+              document.getElementById('toggleCreateUserBtn').click();
+              document.getElementById('newUsrName').value = 'latedora';
+              document.getElementById('newUsrDisp').value = '小朵';
+              document.getElementById('newUsrPass').value = 'LateDora#1';
+            })()"""
+        )
+        toasts = await leave_then_release("document.getElementById('createUserBtn').click()", "POST", "/api/users")
+        assert [t[0] for t in toasts] == ["ok"], toasts
+        await tab("members")
+        assert await eval_js("document.getElementById('shareUsername').textContent") == "latedora"
+        assert await eval_js("document.getElementById('createUserWrap').classList.contains('hidden')") is True
+
+        # 5. Outside address
+        await eval_js("document.getElementById('publicUrlToggle').click(); document.getElementById('cfgPublicBaseUrl').value = 'https://late.example.com'")
+        toasts = await leave_then_release("document.getElementById('savePublicUrlBtn').click()", "PATCH", "/api/settings")
+        assert toasts == [["ok", "外网访问地址已保存"]]
+        await tab("members")
+        assert await eval_js("document.getElementById('publicUrlVal').textContent") == "https://late.example.com"
+
+        # 6. Account added by folder
+        await tab("accounts")
+        await eval_js(
+            f"document.getElementById('newAccLabel').value = '晚到目录'; document.getElementById('newAccStateDir').value = {json.dumps(str(acc_dir.parent / 'late-dir'))}"
+        )
+        toasts = await leave_then_release("document.getElementById('addAccBtn').click()", "POST", "/api/accounts")
+        assert toasts == [["ok", "已添加账号「晚到目录」"]]
+        await tab("accounts")
+        await wait_for("document.getElementById('accListBox').textContent.includes('晚到目录')")
+
+        # 7. Leaving the settings page altogether: say plainly that the token text is gone
+        await tab("members")
+        await eval_js("document.getElementById('toastStack').innerHTML = ''; window.__hold('POST', '/api/api-tokens')")
+        await eval_js("document.getElementById('createTokBtn').click()")
+        await wait_for("window.__held === true")
+        await eval_js("document.querySelector('[data-view=\"home\"]').click()")
+        await eval_js("window.__release()")
+        await wait_for("document.querySelectorAll('#toastStack .toast').length > 0")
+        await asyncio.sleep(0.2)
+        toasts = await eval_js(TOASTS_JS)
+        assert len(toasts) == 1 and toasts[0][0] == "ok" and "重新建一个" in toasts[0][1], toasts
+
+    asyncio.run(browser.run(scenario))
+
+
 def test_menu_keyboard_bounds_savebar_clearance_and_responsive_layout(tabs_env: Any) -> None:
     srv, browser = tabs_env
     rt = srv.rt
