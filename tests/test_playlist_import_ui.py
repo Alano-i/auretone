@@ -34,6 +34,7 @@ def _extract_js_functions(source: str, names: list[str]) -> str:
     lines = source.splitlines()
     const_prefixes = (
         "const IMPORT_POLL_MS",
+        "const IMPORT_LIST_POLL_MS",
         "const CHART_POLL_MS",
         "const IMPORT_MAX_LINES",
         "const NETEASE_IMPORT_HOSTS",
@@ -64,11 +65,14 @@ def test_playlist_import_pure_helpers_and_sanitization(tmp_path: Path) -> None:
             "safeHttpsImgUrl",
             "extractUrlFromPaste",
             "classifyPasteInput",
+            "classifyDiscoverInput",
             "importProviderLabel",
             "importStatusMeta",
             "importItemStateMeta",
             "chartDownloadStateMeta",
             "shouldPollImport",
+            "hasActiveImports",
+            "pickHeadlineImport",
             "shouldPollChartSongs",
             "formatExistingImportNotice",
             "importConfirmState",
@@ -165,6 +169,71 @@ def test_playlist_import_pure_helpers_and_sanitization(tmp_path: Path) -> None:
           importConfirmState({ status: "matching", playlist_id: null }, 5, true, 18),
           { enabled: true, label: "先下载已匹配的 5 首", playlistOnly: false },
         );
+
+        // 9. Unified omnibox classification (search, link, songlist, 1000/1001 limit, member mode)
+        assert.ok(IMPORT_LIST_POLL_MS >= 5000);
+        assert.equal(classifyDiscoverInput("", true).mode, "empty");
+        assert.equal(classifyDiscoverInput("周杰伦 七里香", true).mode, "search");
+        assert.equal(classifyDiscoverInput("晴天 - 周杰伦", true).mode, "search");
+        assert.equal(classifyDiscoverInput("晴天 - 周杰伦\\n\\n   ", true).mode, "search");
+
+        const multiShare = classifyDiscoverInput("分享歌单《深夜emo》\\nhttps://music.163.com/playlist?id=123456\\n(@网易云音乐)", true);
+        assert.equal(multiShare.mode, "link");
+        assert.equal(multiShare.provider, "netease");
+        assert.equal(multiShare.buttonLabel, "导入");
+        assert.ok(multiShare.hint.includes("网易云"));
+        assert.ok(multiShare.hint.includes("确认后才下载"));
+
+        const qqShare = classifyDiscoverInput("分享QQ歌单\\nhttps://i.y.qq.com/n2/m/share/details/taoge.html?id=9988", true);
+        assert.equal(qqShare.mode, "link");
+        assert.equal(qqShare.provider, "qq");
+        assert.equal(qqShare.buttonLabel, "导入");
+
+        const appleLink = classifyDiscoverInput("https://music.apple.com/us/playlist/pl.u-123", true);
+        assert.equal(appleLink.mode, "link");
+        assert.equal(appleLink.linkKind, "apple");
+        assert.equal(appleLink.buttonLabel, "导入");
+        assert.ok(appleLink.hint.includes("预览"));
+
+        const blankLinesList = classifyDiscoverInput("晴天 - 周杰伦\\n\\n稻香 - 周杰伦\\n", true);
+        assert.equal(blankLinesList.mode, "songlist");
+        assert.equal(blankLinesList.lineCount, 2);
+        assert.equal(blankLinesList.buttonLabel, "导入");
+        assert.equal(blankLinesList.enterKeyHint, "enter");
+        assert.equal(blankLinesList.disabled, false);
+
+        const exactly1000 = Array.from({ length: 1000 }, (_, i) => `歌${i} - 歌手`).join("\\n");
+        const c1000 = classifyDiscoverInput(exactly1000, true);
+        assert.equal(c1000.mode, "songlist");
+        assert.equal(c1000.lineCount, 1000);
+        assert.equal(c1000.overLimit, false);
+        assert.equal(c1000.disabled, false);
+
+        const over1001 = Array.from({ length: 1001 }, (_, i) => `歌${i} - 歌手`).join("\\n");
+        const c1001 = classifyDiscoverInput(over1001, true);
+        assert.equal(c1001.mode, "songlist");
+        assert.equal(c1001.lineCount, 1001);
+        assert.equal(c1001.overLimit, true);
+        assert.equal(c1001.disabled, true);
+
+        // Member rules: multi-line becomes search with spaces; Netease/QQ forbidden; Apple opens preview
+        const memMulti = classifyDiscoverInput("晴天 - 周杰伦\\n稻香 - 周杰伦", false);
+        assert.equal(memMulti.mode, "search");
+        assert.equal(memMulti.query, "晴天 - 周杰伦 稻香 - 周杰伦");
+        const memNe = classifyDiscoverInput("https://music.163.com/playlist?id=123", false);
+        assert.equal(memNe.mode, "link_forbidden");
+        assert.equal(memNe.hint, "仅管理员可导入歌单");
+        const memApple = classifyDiscoverInput("https://music.apple.com/us/album/a/123", false);
+        assert.equal(memApple.mode, "link");
+        assert.equal(memApple.linkKind, "apple");
+        assert.equal(memApple.buttonLabel, "打开");
+
+        // Headline selection & active polling helper
+        assert.equal(hasActiveImports([{ status: "done" }, { status: "ready" }]), false);
+        assert.equal(hasActiveImports([{ status: "done" }, { status: "matching" }]), true);
+        assert.equal(pickHeadlineImport([{ id: "a", status: "ready" }, { id: "b", status: "matching" }]).id, "b");
+        assert.equal(pickHeadlineImport([{ id: "a", status: "done" }, { id: "b", status: "ready" }]).id, "b");
+        assert.equal(pickHeadlineImport([{ id: "a", status: "done" }]), null);
         """,
         encoding="utf-8",
     )
@@ -264,7 +333,9 @@ class MockAuretoneState:
             ("qq", "62"): None,
         }
         self.import_poll_hooks: dict[str, Any] = {}
+        self.imports_list_poll_hook: Any = None
         self.chart_poll_hooks: dict[tuple[str, str], Any] = {}
+        self.search_delays: dict[str, float] = {}
         self.tracks: dict[str, dict[str, Any]] = {
             "trk-1": {
                 "id": "trk-1",
@@ -775,21 +846,58 @@ def _start_mock_server(mock: MockAuretoneState) -> tuple[ThreadingHTTPServer, in
                 return
             if path == "/api/apple/search":
                 q = qs.get("q", [""])[0]
-                self._send_json(
-                    200,
-                    {
-                        "ok": True,
-                        "storefront": "CN",
-                        "items": [
-                            _make_catalog_song("901", f"{q} (原版)", "独立音乐人", "精选辑", "CN", 212000),
-                        ],
-                    },
-                )
+                kind = qs.get("kind", ["songs"])[0]
+                sf = qs.get("storefront", [""])[0] or "CN"
+                delay = mock.search_delays.get(q, 0.0)
+                if delay > 0:
+                    time.sleep(delay)
+                if kind == "playlists":
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "storefront": sf,
+                            "items": [
+                                {
+                                    "id": f"pl-{q}",
+                                    "name": f"{q} 精选歌单 ({sf})",
+                                    "curator_name": "Apple Music",
+                                    "is_apple_music": True,
+                                    "description": f"{q} 歌单描述",
+                                    "cover_url": "https://example.invalid/pl.jpg",
+                                    "url": f"https://music.apple.com/{sf.lower()}/playlist/pl.u-{q}",
+                                }
+                            ],
+                        },
+                    )
+                else:
+                    is_owned = q == "owned-hit"
+                    song = _make_catalog_song(
+                        "901",
+                        "七里香夏日晴天故事完整版" if is_owned else f"{q} (原版)",
+                        "独立音乐人",
+                        f"专辑-{sf}",
+                        sf,
+                        212000,
+                        ["hi-res-lossless"] if is_owned else ["lossless"],
+                    )
+                    if is_owned:
+                        song["in_library"] = True
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "storefront": sf,
+                            "items": [song],
+                        },
+                    )
                 return
             if path == "/api/playlist-imports":
                 if mock.user["role"] != "admin":
                     self._send_json(403, {"ok": False, "error": {"code": "forbidden", "message": "无权访问"}})
                     return
+                if mock.imports_list_poll_hook:
+                    mock.imports_list_poll_hook()
                 items = [mock.imports[iid] for iid in mock.import_order if iid in mock.imports]
                 self._send_json(200, {"ok": True, "items": items})
                 return
@@ -894,9 +1002,35 @@ def _start_mock_server(mock: MockAuretoneState) -> tuple[ThreadingHTTPServer, in
             body = self._read_json()
             mock.requests.append(("POST", path, body))
 
+            if path == "/api/apple/parse-url":
+                if mock.fail_writes:
+                    self._send_json(502, {"ok": False, "error": {"code": "upstream", "message": "Apple 链接解析失败"}})
+                    return
+                url = str(body.get("url") or "")
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "kind": "playlist",
+                        "resource_id": "pl.u-demo",
+                        "storefront": "US",
+                        "title": f"Apple 预览 ({url.rsplit('/', 1)[-1]})",
+                        "subtitle": "Apple Music 歌单",
+                        "cover_url": "https://example.invalid/am-pl.jpg",
+                        "items": [
+                            {**_make_catalog_song("951", "晴天", "周杰伦", "叶惠美", "US", 269000), "in_library": True},
+                            {**_make_catalog_song("952", "七里香", "周杰伦", "七里香", "US", 299000), "in_library": False},
+                        ],
+                    },
+                )
+                return
+
             if path == "/api/playlist-imports":
                 if mock.user["role"] != "admin":
                     self._send_json(403, {"ok": False, "error": {"code": "forbidden", "message": "仅管理员可导入"}})
+                    return
+                if mock.fail_writes:
+                    self._send_json(502, {"ok": False, "error": {"code": "upstream", "message": "导入服务暂时不可用"}})
                     return
                 if "url" in body:
                     url = body["url"]
@@ -1248,7 +1382,9 @@ def test_admin_playlist_import_and_charts_e2e() -> None:
             await eval_js("document.querySelector('[data-view=\"discover\"]').click()")
             await wait_for("Boolean(document.getElementById('importTasksBar') && !document.getElementById('importTasksBar').classList.contains('hidden'))")
 
-            # 1. Open paused import (warning + XSS escape + https-only image check)
+            # 1. Expand collapsed one-line import bar & open paused import (warning + XSS escape + https-only image check)
+            await eval_js("document.getElementById('importTasksToggleBtn').click()")
+            await wait_for("!document.getElementById('importTasksList').classList.contains('hidden')")
             await eval_js("document.querySelector('.import-task-pill[data-import-id=\"imp-paused\"]').click()")
             await wait_for("document.querySelector('.import-preview')?.dataset.importId === 'imp-paused'")
             paused_check = await eval_js("""(() => {
@@ -1347,15 +1483,16 @@ def test_admin_playlist_import_and_charts_e2e() -> None:
             await wait_for("!document.querySelector('.import-preview')")
             assert "imp-done" not in mock.imports
 
-            # 5. Text song-list import
-            await eval_js("document.getElementById('openTextImportBtn').click()")
-            await wait_for("!document.getElementById('textImportPanel').classList.contains('hidden')")
+            # 5. Text song-list import via unified omnibox
             await eval_js("""(() => {
-              document.getElementById('textImportName').value = '通勤清单';
-              const ta = document.getElementById('textImportArea');
+              const ta = document.getElementById('urlInput');
               ta.value = '晴天 - 周杰伦\\n稻香 - 周杰伦';
               ta.dispatchEvent(new Event('input', { bubbles: true }));
-              document.getElementById('textImportSubmitBtn').click();
+            })()""")
+            await wait_for("!document.getElementById('discoverSongListBar').classList.contains('hidden')")
+            await eval_js("""(() => {
+              document.getElementById('textImportName').value = '通勤清单';
+              document.getElementById('parseUrlBtn').click();
             })()""")
             await wait_for("document.querySelector('.import-preview')?.dataset.importId === 'imp-text-new'")
 
@@ -1808,3 +1945,814 @@ def test_buttons_can_be_pressed_again_after_a_failed_request() -> None:
     finally:
         browser.close()
         srv.shutdown()
+
+
+
+@pytest.mark.skipif(CHROME is None, reason="Chrome/Chromium is not installed")
+def test_omnibox_classification_keyboard_ime_and_failure_retry() -> None:
+    """Verify omnibox 3-mode detection, IME/songlist Enter rules, 1000/1001 limit, and failure retention + retry."""
+    mock = MockAuretoneState(role="admin", can_ondemand=True)
+    srv, port = _start_mock_server(mock)
+    browser = _CDPBrowser()
+    try:
+        async def scenario(send: Any, eval_js: Any, wait_for: Any) -> None:
+            await send("Page.navigate", {"url": f"http://127.0.0.1:{port}/"})
+            await wait_for("Boolean(document.getElementById('appShell') && !document.getElementById('appShell').classList.contains('hidden'))")
+            await eval_js("document.querySelector('[data-view=\"discover\"]').click()")
+            await wait_for("Boolean(document.getElementById('urlInput'))")
+
+            # Verify streamlined header, nav label, borderless hub, and ARIA roles
+            chrome_check = await eval_js("""(() => {
+              const title = document.querySelector('.page-title')?.textContent?.trim();
+              const sub = document.querySelector('.page-sub');
+              const nav = document.querySelector('.nav-item[data-view="discover"]')?.textContent?.trim();
+              const hub = document.getElementById('discoverHub');
+              const hint = document.getElementById('discoverAppleHint');
+              const srcRole = document.querySelector('#discoverSourceTabs [data-source="apple"]')?.getAttribute('role');
+              const srcSel = document.querySelector('#discoverSourceTabs [data-source="apple"]')?.getAttribute('aria-selected');
+              const catRole = document.querySelector('#discoverChips [data-cat="featured"]')?.getAttribute('role');
+              const catSel = document.querySelector('#discoverChips [data-cat="featured"]')?.getAttribute('aria-selected');
+              const btnLive = document.getElementById('parseUrlBtn')?.getAttribute('aria-live');
+              const hintLive = document.getElementById('discoverInputHint')?.getAttribute('aria-live');
+              return {
+                title,
+                hasSub: Boolean(sub),
+                nav,
+                hubHasCard: hub.classList.contains('card'),
+                hubLabel: hub.getAttribute('aria-label'),
+                hasOldHint: Boolean(hint),
+                srcRole,
+                srcSel,
+                catRole,
+                catSel,
+                btnLive,
+                hintLive,
+              };
+            })()""")
+            assert chrome_check["title"] == "发现"
+            assert chrome_check["hasSub"] is False
+            assert chrome_check["nav"] == "✦发现"
+            assert chrome_check["hubHasCard"] is False
+            assert chrome_check["hubLabel"] == "榜单与精选"
+            assert chrome_check["hasOldHint"] is False
+            assert chrome_check["srcRole"] == "tab" and chrome_check["srcSel"] == "true"
+            assert chrome_check["catRole"] == "tab" and chrome_check["catSel"] == "true"
+            assert chrome_check["btnLive"] == "polite"
+            assert chrome_check["hintLive"] == "polite"
+
+            async def set_input(val: str) -> dict[str, Any]:
+                return await eval_js(
+                    f"""(() => {{
+                      const ta = document.getElementById('urlInput');
+                      ta.value = {json.dumps(val)};
+                      ta.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                      const btn = document.getElementById('parseUrlBtn');
+                      const hint = document.getElementById('discoverInputHint');
+                      const bar = document.getElementById('discoverSongListBar');
+                      const cnt = document.getElementById('textImportCount');
+                      return {{
+                        btnText: btn.textContent,
+                        btnDisabled: btn.disabled,
+                        enterKeyHint: ta.getAttribute('enterkeyhint'),
+                        hintHidden: hint.classList.contains('hidden'),
+                        hintText: hint.textContent,
+                        listBarHidden: bar.classList.contains('hidden'),
+                        countText: cnt.textContent,
+                      }};
+                    }})()"""
+                )
+
+            # 1. Single-line query & single song with trailing blank lines -> search mode
+            s1 = await set_input("晴天 - 周杰伦")
+            assert s1["btnText"] == "搜索" and s1["enterKeyHint"] == "search" and s1["listBarHidden"] and s1["hintHidden"]
+            s2 = await set_input("晴天 - 周杰伦\n\n  ")
+            assert s2["btnText"] == "搜索" and s2["listBarHidden"] and s2["hintHidden"]
+
+            # 2. Multi-line Netease share copy, QQ link, Apple link -> link mode with honest hint
+            ne = await set_input("分享歌单《深夜》\nhttps://music.163.com/playlist?id=12345\n(@网易云音乐)")
+            assert ne["btnText"] == "导入" and ne["enterKeyHint"] == "go" and ne["listBarHidden"]
+            assert not ne["hintHidden"] and "网易云" in ne["hintText"] and "确认后才下载" in ne["hintText"]
+
+            qq = await set_input("分享QQ歌单 https://i.y.qq.com/n2/m/share/details/taoge.html?id=9988")
+            assert qq["btnText"] == "导入" and not qq["hintHidden"] and "QQ" in qq["hintText"]
+
+            am = await set_input("https://music.apple.com/us/playlist/pl.u-123")
+            assert am["btnText"] == "导入" and not am["hintHidden"] and "预览" in am["hintText"]
+
+            # 3. Song list with blank lines, 1000 lines (ok), 1001 lines (over limit + disabled), cancel clears
+            sl = await set_input("晴天 - 周杰伦\n\n稻香 - 周杰伦\n")
+            assert sl["btnText"] == "导入" and sl["enterKeyHint"] == "enter" and not sl["listBarHidden"]
+            assert sl["countText"] == "已输入 2 / 1000 首" and sl["btnDisabled"] is False
+
+            sl_1000 = await set_input("\n".join(f"歌{i} - 歌手" for i in range(1000)))
+            assert sl_1000["countText"] == "已输入 1000 / 1000 首" and sl_1000["btnDisabled"] is False
+
+            sl_1001 = await set_input("\n".join(f"歌{i} - 歌手" for i in range(1001)))
+            assert "1001 / 1000" in sl_1001["countText"] and "已超出上限" in sl_1001["countText"]
+            assert sl_1001["btnDisabled"] is True
+
+            await eval_js("document.getElementById('textImportCancelBtn').click()")
+            assert await eval_js("document.getElementById('urlInput').value === '' && document.getElementById('discoverSongListBar').classList.contains('hidden')")
+
+            # 4. IME composition Enter must NOT trigger submit
+            await set_input("周杰伦")
+            searches_before = len([r for r in mock.requests if r[1] == "/api/apple/search"])
+            ime_res = await eval_js("""(() => {
+              const ta = document.getElementById('urlInput');
+              const e1 = new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true });
+              ta.dispatchEvent(e1);
+              ta.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+              const e2 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+              ta.dispatchEvent(e2);
+              ta.dispatchEvent(new Event('compositionend', { bubbles: true }));
+              return { p1: e1.defaultPrevented, p2: e2.defaultPrevented };
+            })()""")
+            assert ime_res["p1"] is False and ime_res["p2"] is False
+            await asyncio.sleep(0.15)
+            assert len([r for r in mock.requests if r[1] == "/api/apple/search"]) == searches_before
+
+            # 5. Enter in song-list mode inserts newline (does NOT preventDefault or submit)
+            await set_input("晴天 - 周杰伦\n稻香 - 周杰伦")
+            imports_before = len([r for r in mock.requests if r[0] == "POST" and r[1] == "/api/playlist-imports"])
+            sl_enter_prevented = await eval_js("""(() => {
+              const ta = document.getElementById('urlInput');
+              const e = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+              ta.dispatchEvent(e);
+              return e.defaultPrevented;
+            })()""")
+            assert sl_enter_prevented is False
+            await asyncio.sleep(0.15)
+            assert len([r for r in mock.requests if r[0] == "POST" and r[1] == "/api/playlist-imports"]) == imports_before
+
+            # 6. Request failure keeps pasted content & playlist name and lets user retry; success clears box
+            mock.fail_writes = True
+            await eval_js("document.getElementById('textImportName').value = '失败重试歌单'")
+            await eval_js("document.getElementById('parseUrlBtn').click()")
+            await wait_for("document.getElementById('urlPreviewBox').textContent.includes('导入服务暂时不可用')")
+            after_fail = await eval_js("""(() => ({
+              val: document.getElementById('urlInput').value,
+              name: document.getElementById('textImportName').value,
+              disabled: document.getElementById('parseUrlBtn').disabled,
+            }))()""")
+            assert after_fail["val"] == "晴天 - 周杰伦\n稻香 - 周杰伦"
+            assert after_fail["name"] == "失败重试歌单"
+            assert after_fail["disabled"] is False
+
+            # Retry succeeds -> opens preview & clears input + playlist name
+            mock.fail_writes = False
+            await eval_js("document.getElementById('parseUrlBtn').click()")
+            await wait_for("document.querySelector('.import-preview')?.dataset.importId === 'imp-text-new'")
+            after_ok = await eval_js("""(() => ({
+              val: document.getElementById('urlInput').value,
+              name: document.getElementById('textImportName').value,
+              btnText: document.getElementById('parseUrlBtn').textContent,
+            }))()""")
+            assert after_ok["val"] == ""
+            assert after_ok["name"] == ""
+            assert after_ok["btnText"] == "搜索"
+
+            # Also verify URL paste failure retains URL and retries cleanly
+            mock.fail_writes = True
+            await set_input("https://music.163.com/playlist?id=998877")
+            await eval_js("document.getElementById('parseUrlBtn').click()")
+            await wait_for("document.getElementById('urlPreviewBox').textContent.includes('导入服务暂时不可用')")
+            assert await eval_js("document.getElementById('urlInput').value === 'https://music.163.com/playlist?id=998877' && !document.getElementById('parseUrlBtn').disabled")
+            mock.fail_writes = False
+            await eval_js("document.getElementById('parseUrlBtn').click()")
+            await wait_for("document.querySelector('.import-preview')?.dataset.importId === 'imp-matching'")
+            assert await eval_js("document.getElementById('urlInput').value === ''")
+
+        asyncio.run(browser.run(scenario))
+    finally:
+        browser.close()
+        srv.shutdown()
+
+
+@pytest.mark.skipif(CHROME is None, reason="Chrome/Chromium is not installed")
+def test_omnibox_search_controls_race_and_preview_precedence() -> None:
+    """Verify contextual search filters, re-search on change, fast search race, and preview/results precedence."""
+    mock = MockAuretoneState(role="admin", can_ondemand=True)
+    mock.search_delays = {"slow-first": 0.35}
+    srv, port = _start_mock_server(mock)
+    browser = _CDPBrowser()
+    try:
+        async def scenario(send: Any, eval_js: Any, wait_for: Any) -> None:
+            await send("Page.navigate", {"url": f"http://127.0.0.1:{port}/"})
+            await wait_for("Boolean(document.getElementById('appShell') && !document.getElementById('appShell').classList.contains('hidden'))")
+            await eval_js("document.querySelector('[data-view=\"discover\"]').click()")
+            await wait_for("Boolean(document.getElementById('importTasksBar') && !document.getElementById('importTasksBar').classList.contains('hidden'))")
+
+            # Before searching: kind & storefront selects must NOT be visible
+            hidden_before = await eval_js("""(() => ({
+              kindVisible: document.getElementById('appleKindSelect').offsetParent !== null,
+              sfVisible: document.getElementById('appleSfSelect').offsetParent !== null,
+            }))()""")
+            assert hidden_before["kindVisible"] is False
+            assert hidden_before["sfVisible"] is False
+
+            # Open an import preview first
+            await eval_js("document.getElementById('importTasksToggleBtn').click()")
+            await wait_for("!document.getElementById('importTasksList').classList.contains('hidden')")
+            await eval_js("document.querySelector('.import-task-pill[data-import-id=\"imp-ready\"]').click()")
+            await wait_for("document.querySelector('.import-preview')?.dataset.importId === 'imp-ready'")
+
+            # Search from omnibox -> closes open preview, keeps import records, shows search filters
+            await eval_js("""(() => {
+              const ta = document.getElementById('urlInput');
+              ta.value = '周杰伦';
+              ta.dispatchEvent(new Event('input', { bubbles: true }));
+              ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+            })()""")
+            await wait_for("document.getElementById('appleSearchResults').textContent.includes('周杰伦 (原版)')")
+            after_search = await eval_js("""(() => ({
+              hasPreview: Boolean(document.querySelector('.import-preview')),
+              hasImportBar: !document.getElementById('importTasksBar').classList.contains('hidden'),
+              kindVisible: document.getElementById('appleKindSelect').offsetParent !== null,
+              sfVisible: document.getElementById('appleSfSelect').offsetParent !== null,
+            }))()""")
+            assert after_search["hasPreview"] is False
+            assert after_search["hasImportBar"] is True
+            assert after_search["kindVisible"] is True
+            assert after_search["sfVisible"] is True
+            assert "imp-ready" in mock.imports
+
+            # Changing kind to playlists automatically re-searches
+            await eval_js("""(() => {
+              const sel = document.getElementById('appleKindSelect');
+              sel.value = 'playlists';
+              sel.dispatchEvent(new Event('change', { bubbles: true }));
+            })()""")
+            await wait_for("document.getElementById('appleSearchResults').textContent.includes('周杰伦 精选歌单 (CN)')")
+
+            # Changing storefront to TW automatically re-searches
+            await eval_js("""(() => {
+              const sel = document.getElementById('appleSfSelect');
+              sel.value = 'TW';
+              sel.dispatchEvent(new Event('change', { bubbles: true }));
+            })()""")
+            await wait_for("document.getElementById('appleSearchResults').textContent.includes('周杰伦 精选歌单 (TW)')")
+
+            # Clicking playlist card inside search results opens preview while keeping BOTH search results & charts hub
+            await eval_js("document.querySelector('#appleSearchResults .catalog-card').click()")
+            await wait_for("document.getElementById('urlPreviewBox').textContent.includes('Apple 预览')")
+            card_open = await eval_js("""(() => ({
+              searchVisible: !document.getElementById('discoverSearchBox').classList.contains('hidden'),
+              hubVisible: document.getElementById('discoverHub').offsetParent !== null,
+            }))()""")
+            assert card_open["searchVisible"] is True
+            assert card_open["hubVisible"] is True
+            await eval_js("document.querySelector('#urlPreviewBox [data-act=\"close\"]').click()")
+            await wait_for("document.getElementById('urlPreviewBox').innerHTML === ''")
+            assert await eval_js("!document.getElementById('discoverSearchBox').classList.contains('hidden')")
+
+            # Fast consecutive searches: slow-first followed immediately by fast-second -> only fast-second renders
+            await eval_js("""(() => {
+              const sel = document.getElementById('appleKindSelect');
+              sel.value = 'songs';
+              const ta = document.getElementById('urlInput');
+              ta.value = 'slow-first';
+              ta.dispatchEvent(new Event('input', { bubbles: true }));
+              document.getElementById('parseUrlBtn').click();
+              ta.value = 'fast-second';
+              ta.dispatchEvent(new Event('input', { bubbles: true }));
+              document.getElementById('parseUrlBtn').click();
+            })()""")
+            await wait_for("document.getElementById('appleSearchResults').textContent.includes('fast-second (原版)')")
+            await asyncio.sleep(0.55)
+            final_res = await eval_js("document.getElementById('appleSearchResults').textContent")
+            assert "fast-second (原版)" in final_res
+            assert "slow-first" not in final_res
+
+            # Submitting a link from omnibox collapses search results
+            await eval_js("""(() => {
+              const ta = document.getElementById('urlInput');
+              ta.value = 'https://music.apple.com/us/playlist/pl.u-direct';
+              ta.dispatchEvent(new Event('input', { bubbles: true }));
+              document.getElementById('parseUrlBtn').click();
+            })()""")
+            await wait_for("document.getElementById('urlPreviewBox').textContent.includes('Apple 预览')")
+            assert await eval_js("document.getElementById('discoverSearchBox').classList.contains('hidden')")
+
+            # Search again and click 收起 -> hides search box & filters, returns to charts
+            await eval_js("""(() => {
+              const ta = document.getElementById('urlInput');
+              ta.value = '陈奕迅';
+              ta.dispatchEvent(new Event('input', { bubbles: true }));
+              document.getElementById('parseUrlBtn').click();
+            })()""")
+            await wait_for("document.getElementById('appleSearchResults').textContent.includes('陈奕迅 (原版)')")
+            await eval_js("document.getElementById('searchCloseBtn').click()")
+            collapsed = await eval_js("""(() => ({
+              searchHidden: document.getElementById('discoverSearchBox').classList.contains('hidden'),
+              kindVisible: document.getElementById('appleKindSelect').offsetParent !== null,
+              sfVisible: document.getElementById('appleSfSelect').offsetParent !== null,
+            }))()""")
+            assert collapsed["searchHidden"] is True
+            assert collapsed["kindVisible"] is False
+            assert collapsed["sfVisible"] is False
+
+        asyncio.run(browser.run(scenario))
+    finally:
+        browser.close()
+        srv.shutdown()
+
+
+@pytest.mark.skipif(CHROME is None, reason="Chrome/Chromium is not installed")
+def test_one_line_import_summary_auto_updates_and_stops_on_leave() -> None:
+    """Verify one-line import bar updates itself without opening preview, transitions to ready, and stops polling on leave."""
+    mock = MockAuretoneState(role="admin", can_ondemand=True)
+    # Replace seeded imports with a single active matching import so summary bar tracks it cleanly
+    mock.imports.clear()
+    mock.import_items.clear()
+    mock.import_order.clear()
+    now = int(time.time())
+    bg_imp = {
+        "id": "imp-bg-auto",
+        "kind": "playlist",
+        "provider": "netease",
+        "source_url": "https://music.163.com/playlist?id=88001",
+        "name": "自动刷新进度歌单",
+        "cover_url": "",
+        "status": "matching",
+        "warning": "",
+        "total": 3,
+        "processed": 1,
+        "counts": {},
+        "playlist_id": None,
+        "created_at": now - 30,
+        "updated_at": now - 5,
+        "eta_seconds": 40,
+    }
+    bg_items = [
+        {
+            "position": 0,
+            "song": {"title": "晴天", "artist": "周杰伦", "artists": ["周杰伦"], "album": "叶惠美", "duration_ms": 269000, "cover_url": "", "ref_id": "ne:bg0"},
+            "state": "matched",
+            "reason": "",
+            "track_id": None,
+            "match": _make_catalog_song("980", "晴天", "周杰伦", "叶惠美", "CN", 269000),
+            "candidates": [],
+            "error": "",
+        },
+        {
+            "position": 1,
+            "song": {"title": "稻香", "artist": "周杰伦", "artists": ["周杰伦"], "album": "魔杰座", "duration_ms": 223000, "cover_url": "", "ref_id": "ne:bg1"},
+            "state": "pending",
+            "reason": "",
+            "track_id": None,
+            "match": None,
+            "candidates": [],
+            "error": "",
+        },
+        {
+            "position": 2,
+            "song": {"title": "七里香", "artist": "周杰伦", "artists": ["周杰伦"], "album": "七里香", "duration_ms": 299000, "cover_url": "", "ref_id": "ne:bg2"},
+            "state": "pending",
+            "reason": "",
+            "track_id": None,
+            "match": None,
+            "candidates": [],
+            "error": "",
+        },
+    ]
+    mock._add_import(bg_imp, bg_items)
+
+    list_calls = {"n": 0}
+
+    def on_list_poll() -> None:
+        list_calls["n"] += 1
+        if list_calls["n"] == 2:
+            # First background poll advances matching to ready!
+            bg_items[1]["state"] = "matched"
+            bg_items[1]["match"] = _make_catalog_song("981", "稻香", "周杰伦", "魔杰座", "CN", 223000)
+            bg_items[2]["state"] = "matched"
+            bg_items[2]["match"] = _make_catalog_song("982", "七里香", "周杰伦", "七里香", "CN", 299000)
+            bg_imp["status"] = "ready"
+            bg_imp["eta_seconds"] = 0
+            _recount(bg_imp, bg_items)
+
+    mock.imports_list_poll_hook = on_list_poll
+    srv, port = _start_mock_server(mock)
+    browser = _CDPBrowser()
+    try:
+        async def scenario(send: Any, eval_js: Any, wait_for: Any) -> None:
+            await send("Page.navigate", {"url": f"http://127.0.0.1:{port}/"})
+            await wait_for("Boolean(document.getElementById('appShell') && !document.getElementById('appShell').classList.contains('hidden'))")
+            await eval_js("document.querySelector('[data-view=\"discover\"]').click()")
+            await wait_for("Boolean(document.querySelector('.import-summary-main'))")
+
+            # Initial collapsed one-line state shows progress without opening preview
+            init_bar = await eval_js("""(() => ({
+              summary: document.querySelector('.import-summary-main').textContent.replace(/\\s+/g, ' ').trim(),
+              listHidden: document.getElementById('importTasksList').classList.contains('hidden'),
+              expanded: document.getElementById('importTasksToggleBtn').getAttribute('aria-expanded'),
+              hasPreview: Boolean(document.querySelector('.import-preview')),
+            }))()""")
+            assert "正在导入" in init_bar["summary"]
+            assert "自动刷新进度歌单" in init_bar["summary"]
+            assert "1/3" in init_bar["summary"]
+            assert init_bar["listHidden"] is True
+            assert init_bar["expanded"] == "false"
+            assert init_bar["hasPreview"] is False
+
+            # Expand/collapse toggle preserves all .import-task-pill details
+            await eval_js("document.getElementById('importTasksToggleBtn').click()")
+            await wait_for("!document.getElementById('importTasksList').classList.contains('hidden')")
+            pill_info = await eval_js("""(() => {
+              const pill = document.querySelector('.import-task-pill[data-import-id="imp-bg-auto"]');
+              return {
+                toggleText: document.getElementById('importTasksToggleBtn').textContent,
+                name: pill.querySelector('.import-task-name').textContent,
+                status: pill.querySelector('.pill').textContent,
+                sub: pill.querySelector('.import-task-sub').textContent,
+              };
+            })()""")
+            assert "收起" in pill_info["toggleText"]
+            assert pill_info["name"] == "自动刷新进度歌单"
+            assert pill_info["status"] == "匹配中"
+            assert "网易云音乐" in pill_info["sub"] and "1/3" in pill_info["sub"]
+            await eval_js("document.getElementById('importTasksToggleBtn').click()")
+            await wait_for("document.getElementById('importTasksList').classList.contains('hidden')")
+
+            # Wait for >= 5s background summary poll to update the line to waiting-for-confirmation WITHOUT opening preview
+            await wait_for(
+                "document.querySelector('.import-summary-main')?.textContent.includes('等你确认')",
+                timeout=9.0,
+            )
+            assert await eval_js("!document.querySelector('.import-preview')")
+
+            # Clicking the ready summary line opens preview directly
+            await eval_js("document.querySelector('.import-summary-main').click()")
+            await wait_for("document.querySelector('.import-preview')?.dataset.importId === 'imp-bg-auto'")
+            await eval_js("document.getElementById('importCloseBtn').click()")
+
+            # Re-activate matching and verify leaving Discover stops GET /api/playlist-imports polling
+            bg_imp["status"] = "matching"
+            bg_items[2]["state"] = "pending"
+            _recount(bg_imp, bg_items)
+            await eval_js("document.querySelector('[data-view=\"home\"]').click()")
+            await wait_for("document.querySelector('.page-title')?.textContent.includes('欢迎回来')")
+            await eval_js("document.querySelector('[data-view=\"discover\"]').click()")
+            await wait_for("document.querySelector('.import-summary-main')?.textContent.includes('正在导入')")
+            await eval_js("document.querySelector('[data-view=\"home\"]').click()")
+            await wait_for("document.querySelector('.page-title')?.textContent.includes('欢迎回来')")
+            before_leave = len([r for r in mock.requests if r[0] == "GET" and r[1] == "/api/playlist-imports"])
+            await asyncio.sleep(6.2)
+            after_leave = len([r for r in mock.requests if r[0] == "GET" and r[1] == "/api/playlist-imports"])
+            assert after_leave == before_leave
+
+            # All-done state shows "最近导入 N 个"; empty state hides bar completely
+            bg_imp["status"] = "done"
+            bg_items[2]["state"] = "downloaded"
+            _recount(bg_imp, bg_items)
+            await eval_js("document.querySelector('[data-view=\"discover\"]').click()")
+            await wait_for("document.querySelector('.import-summary-main')?.textContent.includes('最近导入 1 个')")
+
+            mock.imports.clear()
+            mock.import_items.clear()
+            mock.import_order.clear()
+            await eval_js("document.querySelector('[data-view=\"home\"]').click()")
+            await wait_for("document.querySelector('.page-title')?.textContent.includes('欢迎回来')")
+            await eval_js("document.querySelector('[data-view=\"discover\"]').click()")
+            await wait_for("Boolean(document.getElementById('urlInput'))")
+            await asyncio.sleep(0.2)
+            assert await eval_js("document.getElementById('importTasksBar').classList.contains('hidden')")
+
+        asyncio.run(browser.run(scenario))
+    finally:
+        browser.close()
+        srv.shutdown()
+
+
+@pytest.mark.skipif(CHROME is None, reason="Chrome/Chromium is not installed")
+def test_member_omnibox_and_responsive_viewports_and_themes() -> None:
+    """Verify member omnibox behavior (no import wording, multi-line search, Apple URL play) and 320/390/768/1440 zero overflow."""
+    # Part 1: Member omnibox behavior
+    member_mock = MockAuretoneState(role="member", can_ondemand=True)
+    srv1, port1 = _start_mock_server(member_mock)
+    browser = _CDPBrowser()
+    try:
+        async def member_scenario(send: Any, eval_js: Any, wait_for: Any) -> None:
+            await send("Page.navigate", {"url": f"http://127.0.0.1:{port1}/"})
+            await wait_for("Boolean(document.getElementById('appShell') && !document.getElementById('appShell').classList.contains('hidden'))")
+            await eval_js("document.querySelector('[data-view=\"discover\"]').click()")
+            await wait_for("Boolean(document.getElementById('urlInput'))")
+
+            placeholder = await eval_js("document.getElementById('urlInput').placeholder")
+            assert "歌单" not in placeholder and "列表" not in placeholder
+            assert "Apple Music" in placeholder
+
+            # Multi-line text as member -> treated as search with newlines turned into spaces
+            await eval_js("""(() => {
+              const ta = document.getElementById('urlInput');
+              ta.value = '晴天\\n周杰伦';
+              ta.dispatchEvent(new Event('input', { bubbles: true }));
+            })()""")
+            assert await eval_js("document.getElementById('parseUrlBtn').textContent === '搜索'")
+            assert await eval_js("document.getElementById('discoverSongListBar') === null")
+            await eval_js("document.getElementById('parseUrlBtn').click()")
+            await wait_for("document.getElementById('appleSearchResults').textContent.includes('晴天 周杰伦 (原版)')")
+
+            # Member pastes Netease link -> shows live warning, clicking does not call /api/playlist-imports
+            await eval_js("""(() => {
+              const ta = document.getElementById('urlInput');
+              ta.value = 'https://music.163.com/playlist?id=555';
+              ta.dispatchEvent(new Event('input', { bubbles: true }));
+            })()""")
+            assert await eval_js("document.getElementById('discoverInputHint').textContent.includes('仅管理员可导入歌单')")
+            await eval_js("document.getElementById('parseUrlBtn').click()")
+            await wait_for("document.getElementById('urlPreviewBox').textContent.includes('仅管理员可导入歌单')")
+            assert not any(r[1].startswith("/api/playlist-imports") for r in member_mock.requests)
+
+            # Member pastes Apple Music link -> button says 打开, opens preview without bulk queue buttons, clears input
+            await eval_js("""(() => {
+              const ta = document.getElementById('urlInput');
+              ta.value = 'https://music.apple.com/us/playlist/pl.u-member';
+              ta.dispatchEvent(new Event('input', { bubbles: true }));
+            })()""")
+            assert await eval_js("document.getElementById('parseUrlBtn').textContent === '打开'")
+            await eval_js("document.getElementById('parseUrlBtn').click()")
+            await wait_for("document.getElementById('urlPreviewBox').textContent.includes('Apple 预览')")
+            assert await eval_js("document.getElementById('urlInput').value === ''")
+            assert await eval_js("document.querySelector('#urlPreviewBox [data-act=\"go\"]') === null")
+            assert not any(r[1].startswith("/api/playlist-imports") for r in member_mock.requests)
+
+        asyncio.run(browser.run(member_scenario))
+    finally:
+        srv1.shutdown()
+
+    # Part 2: Admin responsive 320 / 390 / 768 / 1440 zero horizontal overflow + dark/light + mobile >= 44px touch targets
+    admin_mock = MockAuretoneState(role="admin", can_ondemand=True)
+    srv2, port2 = _start_mock_server(admin_mock)
+    try:
+        async def layout_scenario(send: Any, eval_js: Any, wait_for: Any) -> None:
+            await send("Page.navigate", {"url": f"http://127.0.0.1:{port2}/"})
+            await wait_for("Boolean(document.getElementById('appShell') && !document.getElementById('appShell').classList.contains('hidden'))")
+            await eval_js("document.querySelector('[data-view=\"discover\"]').click()")
+            await wait_for("Boolean(document.querySelector('.import-summary-main'))")
+
+            # Open search results as well to verify search header + controls don't overflow at any width
+            await eval_js("""(() => {
+              const ta = document.getElementById('urlInput');
+              ta.value = '周杰伦';
+              ta.dispatchEvent(new Event('input', { bubbles: true }));
+              document.getElementById('parseUrlBtn').click();
+            })()""")
+            await wait_for("document.getElementById('appleSearchResults').textContent.includes('周杰伦 (原版)')")
+
+            for theme in ("light", "dark"):
+                await eval_js(f"document.documentElement.setAttribute('data-theme', '{theme}')")
+                for width, height, mobile in (
+                    (320, 667, True),
+                    (390, 844, True),
+                    (768, 1024, True),
+                    (1440, 900, False),
+                ):
+                    await send(
+                        "Emulation.setDeviceMetricsOverride",
+                        {"width": width, "height": height, "deviceScaleFactor": 2 if mobile else 1, "mobile": mobile},
+                    )
+                    await asyncio.sleep(0.06)
+                    metrics = await eval_js("""(() => {
+                      const overflow = document.documentElement.scrollWidth - window.innerWidth;
+                      const canvas = document.getElementById('mainCanvas');
+                      const canvasOverflow = canvas ? (canvas.scrollWidth - canvas.clientWidth) : 0;
+                      const targets = Array.from(document.querySelectorAll(
+                        '#parseUrlBtn, .import-summary-main, .import-summary-toggle, #searchCloseBtn, .discover-source-btn, #discoverChips .discover-chip'
+                      )).filter(el => el.offsetParent !== null);
+                      const minH = targets.length ? Math.min(...targets.map(el => Math.round(el.getBoundingClientRect().height))) : 0;
+                      const ph = document.getElementById('urlInput').placeholder;
+                      return { overflow, canvasOverflow, minH, count: targets.length, ph };
+                    })()""")
+                    assert metrics["overflow"] <= 0, f"theme={theme} width={width} doc overflow: {metrics}"
+                    assert metrics["canvasOverflow"] <= 0, f"theme={theme} width={width} canvas overflow: {metrics}"
+                    if width <= 390:
+                        assert metrics["minH"] >= 44, f"theme={theme} width={width} touch target < 44px: {metrics}"
+                        assert metrics["ph"] == "搜歌，或粘贴链接、歌名列表"
+                    elif width >= 768:
+                        assert metrics["ph"] == "搜歌名、歌手，或粘贴歌单链接、歌名列表"
+
+        asyncio.run(browser.run(layout_scenario))
+    finally:
+        browser.close()
+        srv2.shutdown()
+
+
+
+@pytest.mark.skipif(CHROME is None, reason="Chrome/Chromium is not installed")
+def test_mobile_390_search_title_width_full_vertical_imports_and_font_sizes() -> None:
+    """Verify mobile 390px: owned search row title width (>= 6 CJK chars, no duplicate pill),
+    >8 imports all listed vertically with scroll, all inputs/selects/textareas >= 16px,
+    single-line playlist name input, rotating chevron, and 自动选地区 label."""
+    # Admin check on 390px
+    admin_mock = MockAuretoneState(role="admin", can_ondemand=True)
+    # Seed 12 done/ready/matching imports (> 8) to verify full list & vertical stacking
+    admin_mock.imports.clear()
+    admin_mock.import_items.clear()
+    admin_mock.import_order.clear()
+    now = int(time.time())
+    for i in range(12):
+        iid = f"imp-many-{i}"
+        imp = {
+            "id": iid,
+            "kind": "playlist",
+            "provider": "netease" if i % 2 == 0 else "qq",
+            "source_url": f"https://music.163.com/playlist?id={20000 + i}",
+            "name": f"测试歌单第{i + 1}号合集",
+            "cover_url": "",
+            "status": "done",
+            "warning": "",
+            "total": 10 + i,
+            "processed": 10 + i,
+            "counts": {},
+            "playlist_id": None,
+            "created_at": now - (i * 60),
+            "updated_at": now - (i * 30),
+            "eta_seconds": 0,
+        }
+        items = [
+            {
+                "position": 0,
+                "song": {"title": "神秘曲", "artist": "测试歌手", "artists": ["测试歌手"], "album": "专辑", "duration_ms": 200000, "cover_url": "", "ref_id": f"r:{i}:0"},
+                "state": "not_found",
+                "reason": "未找到",
+                "track_id": None,
+                "match": None,
+                "candidates": [],
+                "error": "",
+            }
+        ]
+        admin_mock._add_import(imp, items)
+
+    srv_a, port_a = _start_mock_server(admin_mock)
+    browser = _CDPBrowser()
+    try:
+        async def admin_mobile(send: Any, eval_js: Any, wait_for: Any) -> None:
+            await send("Page.navigate", {"url": f"http://127.0.0.1:{port_a}/"})
+            await wait_for("Boolean(document.getElementById('appShell') && !document.getElementById('appShell').classList.contains('hidden'))")
+            await send(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True},
+            )
+            await eval_js("document.querySelector('[data-view=\"discover\"]').click()")
+            await wait_for("document.querySelector('.import-summary-main')?.textContent.includes('最近导入 12 个')")
+
+            # Label check: 自动选地区
+            sf_default = await eval_js("document.querySelector('#appleSfSelect option[value=\"\"]').textContent")
+            assert sf_default == "自动选地区"
+
+            # Expand 12 import records -> all 12 shown, stacked vertically (one per line), scrollable, chevron rotates
+            await eval_js("document.getElementById('importTasksToggleBtn').click()")
+            await wait_for("!document.getElementById('importTasksList').classList.contains('hidden')")
+            list_check = await eval_js("""(() => {
+              const toggle = document.getElementById('importTasksToggleBtn');
+              const list = document.getElementById('importTasksList');
+              const pills = Array.from(list.querySelectorAll('.import-task-pill'));
+              const rects = pills.map(p => p.getBoundingClientRect());
+              const cs = getComputedStyle(list);
+              let stacked = true;
+              for (let i = 1; i < rects.length; i += 1) {
+                if (rects[i].top < rects[i - 1].bottom - 1) stacked = false;
+              }
+              return {
+                count: pills.length,
+                flexDirection: cs.flexDirection,
+                overflowY: cs.overflowY,
+                scrollable: list.scrollHeight > list.clientHeight,
+                stacked,
+                firstWidth: Math.round(rects[0].width),
+                expandedClass: toggle.classList.contains('is-expanded'),
+                chevCount: toggle.querySelectorAll('.import-summary-chev').length,
+                docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+              };
+            })()""")
+            assert list_check["count"] == 12
+            assert list_check["flexDirection"] == "column"
+            assert list_check["overflowY"] in ("auto", "scroll")
+            assert list_check["scrollable"] is True
+            assert list_check["stacked"] is True
+            assert list_check["firstWidth"] >= 320
+            assert list_check["expandedClass"] is True
+            assert list_check["chevCount"] == 1
+            assert list_check["docOverflow"] <= 0
+
+            # Song-list mode on 390px -> #textImportName single-line height (~44px) and >= 16px font
+            await eval_js("""(() => {
+              const ta = document.getElementById('urlInput');
+              ta.value = '晴天 - 周杰伦\\n稻香 - 周杰伦';
+              ta.dispatchEvent(new Event('input', { bubbles: true }));
+            })()""")
+            await wait_for("!document.getElementById('discoverSongListBar').classList.contains('hidden')")
+            sl_check = await eval_js("""(() => {
+              const nameEl = document.getElementById('textImportName');
+              const r = nameEl.getBoundingClientRect();
+              return {
+                h: Math.round(r.height),
+                nameFont: parseFloat(getComputedStyle(nameEl).fontSize),
+                taFont: parseFloat(getComputedStyle(document.getElementById('urlInput')).fontSize),
+              };
+            })()""")
+            assert 44 <= sl_check["h"] <= 56, f"Unexpected playlist name height: {sl_check}"
+            assert sl_check["nameFont"] >= 16
+            assert sl_check["taFont"] >= 16
+
+            # Search owned Hi-Res song -> flat mobile search container, no duplicate 已在库 pill, title width >= 90px (>= 6 CJK chars)
+            await eval_js("""(() => {
+              const ta = document.getElementById('urlInput');
+              ta.value = 'owned-hit';
+              ta.dispatchEvent(new Event('input', { bubbles: true }));
+              document.getElementById('parseUrlBtn').click();
+            })()""")
+            await wait_for("document.querySelector('#appleSearchResults .catalog-row') !== null")
+            owned_admin = await eval_js("""(() => {
+              const box = document.getElementById('discoverSearchBox');
+              const boxStyle = getComputedStyle(box);
+              const row = document.querySelector('#appleSearchResults .catalog-row');
+              const ownedPill = row.querySelector('[data-owned]');
+              const dlBtn = row.querySelector('[data-dl]');
+              const titleEl = row.querySelector('.tr-title');
+              const titleRect = titleEl.getBoundingClientRect();
+              const titleFont = parseFloat(getComputedStyle(titleEl).fontSize);
+              return {
+                padL: parseFloat(boxStyle.paddingLeft),
+                padR: parseFloat(boxStyle.paddingRight),
+                ownedPillHidden: ownedPill.classList.contains('hidden'),
+                dlBtnText: dlBtn?.textContent || '',
+                titleWidth: Math.round(titleRect.width),
+                titleFont,
+                docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+              };
+            })()""")
+            assert owned_admin["padL"] == 0 and owned_admin["padR"] == 0
+            assert owned_admin["ownedPillHidden"] is True
+            assert owned_admin["dlBtnText"] == "已在库"
+            assert owned_admin["titleWidth"] >= owned_admin["titleFont"] * 6, f"Title too narrow on 390px: {owned_admin}"
+            assert owned_admin["docOverflow"] <= 0
+
+            # Open import preview + manual search so EVERY Discover input/select/textarea is visible and check font-size >= 16px
+            await eval_js("document.querySelector('.import-task-pill').click()")
+            await wait_for("Boolean(document.querySelector('.import-preview'))")
+            await eval_js("document.querySelector('.import-item [data-act=\"search\"]').click()")
+            await wait_for("Boolean(document.querySelector('.import-manual-input'))")
+            font_audit = await eval_js("""(() => {
+              const root = document.getElementById('viewRoot');
+              const fields = Array.from(root.querySelectorAll('input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, textarea'))
+                .filter(el => el.offsetParent !== null);
+              return fields.map(el => ({
+                tag: el.tagName.toLowerCase(),
+                id: el.id || el.className,
+                fontSize: parseFloat(getComputedStyle(el).fontSize),
+              }));
+            })()""")
+            assert len(font_audit) >= 6, f"Expected all discover inputs/selects/textareas: {font_audit}"
+            too_small = [f for f in font_audit if f["fontSize"] < 16]
+            assert not too_small, f"iOS auto-zoom risk (<16px) on mobile Discover: {too_small}"
+
+        asyncio.run(browser.run(admin_mobile))
+    finally:
+        srv_a.shutdown()
+
+    # Member check on 390px: owned search row keeps 已在库 pill (no dl button) and has wide title
+    member_mock = MockAuretoneState(role="member", can_ondemand=True)
+    srv_m, port_m = _start_mock_server(member_mock)
+    try:
+        async def member_mobile(send: Any, eval_js: Any, wait_for: Any) -> None:
+            await send("Page.navigate", {"url": f"http://127.0.0.1:{port_m}/"})
+            await wait_for("Boolean(document.getElementById('appShell') && !document.getElementById('appShell').classList.contains('hidden'))")
+            await send(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True},
+            )
+            await eval_js("document.querySelector('[data-view=\"discover\"]').click()")
+            await wait_for("Boolean(document.getElementById('urlInput'))")
+            await eval_js("""(() => {
+              const ta = document.getElementById('urlInput');
+              ta.value = 'owned-hit';
+              ta.dispatchEvent(new Event('input', { bubbles: true }));
+              document.getElementById('parseUrlBtn').click();
+            })()""")
+            await wait_for("document.querySelector('#appleSearchResults .catalog-row') !== null")
+            owned_member = await eval_js("""(() => {
+              const row = document.querySelector('#appleSearchResults .catalog-row');
+              const ownedPill = row.querySelector('[data-owned]');
+              const dlBtn = row.querySelector('[data-dl]');
+              const titleEl = row.querySelector('.tr-title');
+              const titleRect = titleEl.getBoundingClientRect();
+              const titleFont = parseFloat(getComputedStyle(titleEl).fontSize);
+              return {
+                hasDlBtn: Boolean(dlBtn),
+                ownedPillVisible: !ownedPill.classList.contains('hidden') && ownedPill.offsetParent !== null,
+                titleWidth: Math.round(titleRect.width),
+                titleFont,
+                docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+              };
+            })()""")
+            assert owned_member["hasDlBtn"] is False
+            assert owned_member["ownedPillVisible"] is True
+            assert owned_member["titleWidth"] >= owned_member["titleFont"] * 6, f"Member title too narrow: {owned_member}"
+            assert owned_member["docOverflow"] <= 0
+
+        asyncio.run(browser.run(member_mobile))
+    finally:
+        browser.close()
+        srv_m.shutdown()

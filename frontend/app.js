@@ -1330,6 +1330,7 @@ const DISCOVER_SF_KEY = "auretone_discover_storefront";
 const DISCOVER_CACHE_MS = 10 * 60 * 1000;
 const DISCOVER_FEATURED_PLAYLISTS = 12; // fills whole rows of the 6/4/3/2-column .catalog-grid
 const IMPORT_POLL_MS = 3500; // >= 3s polling interval when visible and active
+const IMPORT_LIST_POLL_MS = 5500; // >= 5s polling interval for collapsed import status line
 const CHART_POLL_MS = 5500; // >= 5s polling interval while chart has pending/queued items
 const IMPORT_MAX_LINES = 1000;
 const NETEASE_IMPORT_HOSTS = new Set(["music.163.com", "y.music.163.com", "163cn.tv"]);
@@ -1407,6 +1408,126 @@ function classifyPasteInput(raw) {
   }
 }
 
+/** Classify user input in the unified Discover omnibox (search, link, or song list). */
+function classifyDiscoverInput(raw, isAdmin = true) {
+  const text = String(raw || "");
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return {
+      mode: "empty",
+      buttonLabel: "搜索",
+      enterKeyHint: "search",
+      hint: "",
+      hintTone: "",
+      disabled: false,
+      lineCount: 0,
+      overLimit: false,
+    };
+  }
+  const parsed = classifyPasteInput(trimmed);
+  if (parsed.kind === "apple") {
+    return {
+      mode: "link",
+      linkKind: "apple",
+      url: parsed.url,
+      buttonLabel: isAdmin ? "导入" : "打开",
+      enterKeyHint: "go",
+      hint: isAdmin
+        ? "Apple Music 链接 · 打开预览后可选歌入库或播放"
+        : "Apple Music 链接 · 打开预览后可直接播放",
+      hintTone: "",
+      disabled: false,
+      lineCount: countTextImportLines(trimmed),
+      overLimit: false,
+    };
+  }
+  if (parsed.kind === "playlist_import") {
+    if (!isAdmin) {
+      return {
+        mode: "link_forbidden",
+        linkKind: "playlist_import",
+        provider: parsed.provider,
+        url: parsed.url,
+        buttonLabel: "搜索",
+        enterKeyHint: "search",
+        hint: "仅管理员可导入歌单",
+        hintTone: "warn",
+        disabled: false,
+        lineCount: countTextImportLines(trimmed),
+        overLimit: false,
+      };
+    }
+    const provName = parsed.provider === "netease" ? "网易云" : "QQ 音乐";
+    return {
+      mode: "link",
+      linkKind: "playlist_import",
+      provider: parsed.provider,
+      url: parsed.url,
+      buttonLabel: "导入",
+      enterKeyHint: "go",
+      hint: `${provName}歌单链接 · 先匹配，你确认后才下载`,
+      hintTone: "",
+      disabled: false,
+      lineCount: countTextImportLines(trimmed),
+      overLimit: false,
+    };
+  }
+  if (parsed.kind === "unknown_url") {
+    if (!isAdmin) {
+      return {
+        mode: "link_unsupported",
+        linkKind: "unknown_url",
+        url: parsed.url,
+        buttonLabel: "打开",
+        enterKeyHint: "go",
+        hint: "仅支持粘贴 Apple Music 链接播放",
+        hintTone: "warn",
+        disabled: false,
+        lineCount: countTextImportLines(trimmed),
+        overLimit: false,
+      };
+    }
+    return {
+      mode: "link",
+      linkKind: "unknown_url",
+      url: parsed.url,
+      buttonLabel: "导入",
+      enterKeyHint: "go",
+      hint: "识别到链接 · 将尝试解析歌单",
+      hintTone: "",
+      disabled: false,
+      lineCount: countTextImportLines(trimmed),
+      overLimit: false,
+    };
+  }
+  const lineCount = countTextImportLines(trimmed);
+  if (isAdmin && lineCount >= 2) {
+    const overLimit = lineCount > IMPORT_MAX_LINES;
+    return {
+      mode: "songlist",
+      text: trimmed,
+      buttonLabel: "导入",
+      enterKeyHint: "enter",
+      hint: "",
+      hintTone: "",
+      disabled: overLimit,
+      lineCount,
+      overLimit,
+    };
+  }
+  return {
+    mode: "search",
+    query: trimmed.replace(/\s+/g, " "),
+    buttonLabel: "搜索",
+    enterKeyHint: "search",
+    hint: "",
+    hintTone: "",
+    disabled: false,
+    lineCount,
+    overLimit: false,
+  };
+}
+
 function importProviderLabel(provider) {
   if (provider === "netease") return "网易云音乐";
   if (provider === "qq") return "QQ 音乐";
@@ -1453,6 +1574,21 @@ function chartDownloadStateMeta(downloadState) {
 
 function shouldPollImport(imp) {
   return Boolean(imp && (imp.status === "matching" || imp.status === "paused" || imp.status === "downloading"));
+}
+
+function hasActiveImports(list) {
+  return Array.isArray(list) && list.some((imp) => shouldPollImport(imp));
+}
+
+function pickHeadlineImport(list) {
+  if (!Array.isArray(list) || !list.length) return null;
+  const running = list.find((imp) => imp && (imp.status === "matching" || imp.status === "downloading"));
+  if (running) return running;
+  const paused = list.find((imp) => imp && imp.status === "paused");
+  if (paused) return paused;
+  const ready = list.find((imp) => imp && imp.status === "ready");
+  if (ready) return ready;
+  return null;
 }
 
 function shouldPollChartSongs(songs) {
@@ -1606,10 +1742,13 @@ async function playLibraryTrackById(trackId) {
   }
 }
 
-function storefrontOptions(selected) {
+function storefrontOptions(selected, { compact = false } = {}) {
   const known = DISCOVER_STOREFRONTS.some(([id]) => id === selected);
   const list = known || !selected ? DISCOVER_STOREFRONTS : [...DISCOVER_STOREFRONTS, [selected, `${selected} 区`]];
-  return list.map(([id, label]) => `<option value="${esc(id)}" ${id === selected ? "selected" : ""}>${esc(label)}</option>`).join("");
+  return list.map(([id, label]) => {
+    const text = compact ? (subStorefrontName(id) || label) : label;
+    return `<option value="${esc(id)}" ${id === selected ? "selected" : ""}>${esc(text)}</option>`;
+  }).join("");
 }
 
 /** Catalog artwork is served at any size; lists only need a small thumbnail. */
@@ -1752,7 +1891,7 @@ function renderCatalogSongs(container, songs, { selectable = false, context = nu
     const play = row.querySelector("[data-play]");
     let fetching = false;
     const refresh = () => {
-      row.querySelector("[data-owned]").classList.toggle("hidden", !it.in_library);
+      row.querySelector("[data-owned]").classList.toggle("hidden", !it.in_library || Boolean(dl));
       play.disabled = fetching;
       play.innerHTML = fetching ? `<span class="spinner sm" aria-hidden="true"></span>` : "▶";
       play.title = fetching ? "正在获取无损音频并入库…" : (it.in_library ? "播放" : "完整无损播放（自动入库）");
@@ -1842,105 +1981,99 @@ function albumCardHtml(alb) {
 
 async function renderDiscover(root) {
   const isAdmin = isAdminUser();
+  const lensIcon = `<svg class="discover-omnibox-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>`;
   root.innerHTML = `
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">发现与链接导入</h1>
-        <p class="page-sub">${isAdmin
-          ? "逛官方、网易云与 QQ 音乐榜单，搜索目录，或粘贴歌单链接与歌名列表导入曲库（支持多区自动补缺）"
-          : "逛官方、网易云与 QQ 音乐榜单，或搜索并点播曲库内外的无损歌曲"}</p>
-      </div>
+    <div class="page-head discover-page-head">
+      <h1 class="page-title">发现</h1>
     </div>
 
-    <div class="card m-flat-card">
-      <div class="card-head">
-        <h3 class="card-title">${isAdmin ? "链接与歌单导入" : "粘贴 Apple Music 链接播放"}</h3>
-        ${isAdmin ? `<button class="btn btn-sm" id="openTextImportBtn" type="button" aria-expanded="false" aria-controls="textImportPanel">粘贴歌名列表</button>` : ""}
+    <div class="discover-omnibox-wrap">
+      <div class="discover-omnibox" id="discoverOmnibox">
+        ${lensIcon}
+        <textarea id="urlInput" class="discover-input" rows="1" enterkeyhint="search" autocomplete="off" spellcheck="false" aria-label="${isAdmin ? "搜歌名、歌手，或粘贴歌单链接、歌名列表" : "搜歌名、歌手，或粘贴 Apple Music 链接"}"></textarea>
+        <button class="btn btn-primary discover-submit-btn" id="parseUrlBtn" type="button" aria-live="polite">搜索</button>
       </div>
-      <div class="toolbar">
-        <input type="text" id="urlInput" class="grow" placeholder="${isAdmin
-          ? "粘贴 Apple Music / 网易云 / QQ 音乐链接，或整段分享文案"
-          : "https://music.apple.com/us/album/... 单曲、专辑或歌单链接"}" />
-        <button class="btn btn-primary" id="parseUrlBtn" type="button">${isAdmin ? "识别导入" : "解析链接"}</button>
-      </div>
+      <div class="discover-input-hint hidden" id="discoverInputHint" aria-live="polite"></div>
       ${isAdmin ? `
-        <div id="textImportPanel" class="text-import-panel hidden">
-          <div class="text-import-head">
-            <label class="field text-import-name-field">
-              <span>歌单名称（选填）</span>
-              <input type="text" id="textImportName" maxlength="120" placeholder="例如：通勤收藏" />
-            </label>
+        <div class="discover-songlist-bar hidden" id="discoverSongListBar">
+          <input type="text" id="textImportName" class="discover-songlist-name" maxlength="120" placeholder="歌单名称（选填）" aria-label="歌单名称（选填）" />
+          <div class="discover-songlist-meta">
+            <span class="discover-songlist-count" id="textImportCount" aria-live="polite">已输入 0 / ${IMPORT_MAX_LINES} 首</span>
+            <button class="btn btn-sm" id="textImportCancelBtn" type="button">取消</button>
           </div>
-          <label class="field">
-            <span>歌名列表（每行一首，格式：歌名 - 歌手，最多 ${IMPORT_MAX_LINES} 首）</span>
-            <textarea id="textImportArea" class="text-import-area" rows="6" placeholder="晴天 - 周杰伦&#10;稻香 - 周杰伦&#10;富士山下 - 陈奕迅"></textarea>
-          </label>
-          <div class="text-import-foot">
-            <span class="field-hint" id="textImportCount">已输入 0 / ${IMPORT_MAX_LINES} 首</span>
-            <div class="row-actions">
-              <button class="btn btn-sm" id="textImportCancelBtn" type="button">取消</button>
-              <button class="btn btn-sm btn-primary" id="textImportSubmitBtn" type="button">开始匹配</button>
-            </div>
-          </div>
-          <div class="form-msg" id="textImportMsg" role="alert"></div>
         </div>
-        <div id="importTasksBar" class="import-tasks-bar hidden" aria-label="进行中与最近的导入"></div>
+        <div id="importTasksBar" class="import-tasks-bar hidden" aria-label="导入进度与最近记录"></div>
       ` : ""}
-      <div id="urlPreviewBox"></div>
     </div>
 
-    <div class="card m-flat-card">
-      <div class="card-head"><h3 class="card-title">搜索 Apple Music</h3></div>
-      <div class="toolbar">
-        <input type="text" id="appleSearchInput" class="grow" placeholder="搜歌名、歌手或歌单，例如 周杰伦 七里香" />
-        <select id="appleKindSelect" style="width:96px;" aria-label="搜索类型">
-          <option value="songs">单曲</option>
-          <option value="playlists">歌单</option>
-        </select>
-        <select id="appleSfSelect" style="width:120px;" aria-label="搜索区服">
-          <option value="">自动区服</option>
-          ${storefrontOptions("")}
-        </select>
-        <button class="btn btn-primary" id="appleSearchBtn" type="button">搜索</button>
+    <div id="urlPreviewBox" class="discover-preview-slot"></div>
+
+    <section id="discoverSearchBox" class="discover-search-box hidden" aria-label="搜索结果">
+      <div class="discover-search-head">
+        <h2 class="discover-search-title" id="discoverSearchTitle">搜索结果</h2>
+        <div class="discover-search-controls">
+          <select id="appleKindSelect" class="discover-search-select" aria-label="搜索类型">
+            <option value="songs">单曲</option>
+            <option value="playlists">歌单</option>
+          </select>
+          <select id="appleSfSelect" class="discover-search-select" aria-label="搜索地区">
+            <option value="">自动选地区</option>
+            ${storefrontOptions("")}
+          </select>
+          <button class="btn btn-sm" id="searchCloseBtn" type="button" aria-label="收起搜索结果">收起</button>
+        </div>
       </div>
       <div id="appleSearchResults"></div>
-    </div>
+    </section>
 
-    <section class="card m-flat-card" id="discoverHub" aria-label="榜单与精选广场">
-      <div class="card-head discover-hub-head">
-        <div class="discover-hub-title-wrap">
-          <h3 class="card-title">榜单与精选</h3>
-          <div class="discover-source-tabs" id="discoverSourceTabs" role="tablist" aria-label="榜单来源">
-            ${DISCOVER_SOURCES.map(([id, label]) => `<button class="discover-source-btn" data-source="${id}" role="tab" aria-selected="false" type="button">${esc(label)}</button>`).join("")}
-          </div>
+    <section class="discover-hub" id="discoverHub" aria-label="榜单与精选">
+      <div class="discover-hub-bar">
+        <div class="discover-source-tabs" id="discoverSourceTabs" role="tablist" aria-label="榜单来源">
+          ${DISCOVER_SOURCES.map(([id, label]) => `<button class="discover-source-btn" data-source="${id}" role="tab" aria-selected="false" type="button">${esc(label)}</button>`).join("")}
         </div>
-        <label class="discover-region" id="discoverAppleRegion">逛榜地区 <select id="discoverSfSelect"></select></label>
-        <span class="discover-chart-updated hidden" id="discoverChartUpdated"></span>
+        <div class="discover-hub-right">
+          <span class="discover-region" id="discoverAppleRegion">
+            <select id="discoverSfSelect" class="discover-region-select" aria-label="逛榜地区"></select>
+          </span>
+          <span class="discover-chart-updated hidden" id="discoverChartUpdated"></span>
+        </div>
       </div>
-      <div class="discover-chips" id="discoverChips">
-        ${DISCOVER_CATEGORIES.map(([id, label]) => `<button class="discover-chip" data-cat="${id}" type="button">${label}</button>`).join("")}
+      <div class="discover-subtabs" id="discoverChips" role="tablist" aria-label="榜单分类">
+        ${DISCOVER_CATEGORIES.map(([id, label]) => `<button class="discover-chip" data-cat="${id}" role="tab" aria-selected="false" type="button">${esc(label)}</button>`).join("")}
       </div>
-      <p class="discover-hint" id="discoverAppleHint">浏览该区榜单与歌单，入库时仍由你的多区账号池自动匹配。</p>
-      <div class="discover-chips hidden" id="discoverChartChips" role="tablist" aria-label="榜单列表"></div>
+      <div class="discover-subtabs hidden" id="discoverChartChips" role="tablist" aria-label="榜单列表"></div>
       <div class="discover-body" id="discoverBody"></div>
     </section>
   `;
 
   // ---- Shared view lifecycle & cleanup (strict root.isConnected + stopView + visibilitychange) ----
   const previewBox = $("urlPreviewBox");
+  const searchBox = $("discoverSearchBox");
+  const searchResultsEl = $("appleSearchResults");
   const canvas = root.closest(".main-canvas");
   let previewSeq = 0;
   let hubSeq = 0;
+  let searchSeq = 0;
   let importPollTimer = null;
+  let importListPollTimer = null;
   let chartPollTimer = null;
   let openImportState = null; // { id, imp, items, filter, returnTo, deleteConfirming, manualSearchPos, rowMap, panelEl }
   let openChartState = null; // { provider, chartId, data, providerWarning, importId, headerEl, bannerEl, listEl, rowMap }
   let recentImports = [];
+  let importsExpanded = false;
+  let lastSearchQuery = "";
 
   const clearImportPoll = () => {
     if (importPollTimer) {
       clearTimeout(importPollTimer);
       importPollTimer = null;
+    }
+  };
+
+  const clearImportListPoll = () => {
+    if (importListPollTimer) {
+      clearTimeout(importListPollTimer);
+      importListPollTimer = null;
     }
   };
 
@@ -1950,6 +2083,10 @@ async function renderDiscover(root) {
       chartPollTimer = null;
     }
   };
+
+  const needsSummaryListPoll = () => recentImports.some(
+    (imp) => shouldPollImport(imp) && !(openImportState && openImportState.id === imp.id),
+  );
 
   const scheduleImportPoll = () => {
     clearImportPoll();
@@ -1965,6 +2102,20 @@ async function renderDiscover(root) {
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
       await refreshOpenImport({ silent: true });
     }, IMPORT_POLL_MS);
+  };
+
+  const scheduleImportListPoll = () => {
+    clearImportListPoll();
+    if (!isAdmin || !root.isConnected) return;
+    if (!needsSummaryListPoll()) return;
+    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+    importListPollTimer = setTimeout(async () => {
+      importListPollTimer = null;
+      if (!isAdmin || !root.isConnected) return;
+      if (!needsSummaryListPoll()) return;
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      await loadImportsList({ fromPoll: true });
+    }, IMPORT_LIST_POLL_MS);
   };
 
   const scheduleChartPoll = () => {
@@ -1990,6 +2141,7 @@ async function renderDiscover(root) {
   const onVisibilityChange = () => {
     if (!root.isConnected) {
       clearImportPoll();
+      clearImportListPoll();
       clearChartPoll();
       return;
     }
@@ -1997,26 +2149,50 @@ async function renderDiscover(root) {
       if (openImportState && shouldPollImport(openImportState.imp)) {
         scheduleImportPoll();
       }
+      if (needsSummaryListPoll()) {
+        scheduleImportListPoll();
+      }
       if (openChartState && shouldPollChartSongs(openChartState.data && openChartState.data.songs)) {
         scheduleChartPoll();
       }
     } else {
       clearImportPoll();
+      clearImportListPoll();
       clearChartPoll();
     }
   };
   document.addEventListener("visibilitychange", onVisibilityChange);
 
+  const phoneMedia = typeof window !== "undefined" && window.matchMedia ? window.matchMedia("(max-width: 700px)") : null;
+  const updateOmniboxPlaceholder = () => {
+    const inp = $("urlInput");
+    if (!inp) return;
+    const compact = Boolean(phoneMedia && phoneMedia.matches);
+    inp.placeholder = isAdmin
+      ? (compact ? "搜歌，或粘贴链接、歌名列表" : "搜歌名、歌手，或粘贴歌单链接、歌名列表")
+      : (compact ? "搜歌，或粘贴 Apple Music 链接" : "搜歌名、歌手，或粘贴 Apple Music 链接");
+  };
+  if (phoneMedia) {
+    if (phoneMedia.addEventListener) phoneMedia.addEventListener("change", updateOmniboxPlaceholder);
+    else if (phoneMedia.addListener) phoneMedia.addListener(updateOmniboxPlaceholder);
+  }
+
   state.viewCleanup = () => {
     previewSeq += 1;
     hubSeq += 1;
+    searchSeq += 1;
     clearImportPoll();
+    clearImportListPoll();
     clearChartPoll();
     openChartState = null;
     document.removeEventListener("visibilitychange", onVisibilityChange);
+    if (phoneMedia) {
+      if (phoneMedia.removeEventListener) phoneMedia.removeEventListener("change", updateOmniboxPlaceholder);
+      else if (phoneMedia.removeListener) phoneMedia.removeListener(updateOmniboxPlaceholder);
+    }
   };
 
-  // ---- Ongoing / Recent Imports Strip (Admin only) ----
+  // ---- Ongoing / Recent Imports One-Line Bar + Expandable List (Admin only) ----
   const renderImportsBar = () => {
     const bar = $("importTasksBar");
     if (!bar || !isAdmin) return;
@@ -2026,21 +2202,86 @@ async function renderDiscover(root) {
       return;
     }
     bar.classList.remove("hidden");
-    const activeCount = recentImports.filter((imp) => shouldPollImport(imp) || imp.status === "ready").length;
+
+    // Preserve keyboard focus inside the bar across background poll refreshes.
+    const activeEl = document.activeElement;
+    let restoreFocusSel = "";
+    if (activeEl && bar.contains(activeEl)) {
+      if (activeEl.id === "importTasksToggleBtn") restoreFocusSel = "#importTasksToggleBtn";
+      else if (activeEl.dataset && activeEl.dataset.importId) restoreFocusSel = `.import-task-pill[data-import-id="${CSS.escape(activeEl.dataset.importId)}"]`;
+      else if (activeEl.classList.contains("import-summary-main")) restoreFocusSel = ".import-summary-main";
+    }
+
+    const headline = pickHeadlineImport(recentImports);
+    let summaryHtml = "";
+    if (headline && shouldPollImport(headline)) {
+      const counts = headline.counts || {};
+      const total = Number(headline.total) || 0;
+      let done = Number(headline.processed) || 0;
+      if (headline.status === "downloading") {
+        done = (Number(counts.downloaded) || 0) + (Number(counts.in_library) || 0);
+      }
+      const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+      const prefix = headline.status === "paused" ? "已暂停" : "正在导入";
+      summaryHtml = `
+        <button type="button" class="import-summary-main" data-summary-open="${esc(headline.id)}">
+          <span class="import-summary-label">${esc(prefix)}</span>
+          <strong class="import-summary-name">${esc(headline.name || "未命名歌单")}</strong>
+          <span class="import-summary-track" aria-hidden="true"><span class="import-summary-fill is-${esc(headline.status)}" style="width:${pct}%"></span></span>
+          <span class="import-summary-ratio">${esc(`${done}/${total}`)}</span>
+        </button>
+      `;
+    } else if (headline && headline.status === "ready") {
+      summaryHtml = `
+        <button type="button" class="import-summary-main is-ready" data-summary-open="${esc(headline.id)}">
+          <span class="import-summary-dot" aria-hidden="true"></span>
+          <strong class="import-summary-name">${esc(headline.name || "未命名歌单")}</strong>
+          <span class="import-summary-note">已匹配完，等你确认</span>
+        </button>
+      `;
+    } else {
+      summaryHtml = `
+        <button type="button" class="import-summary-main is-idle" data-summary-toggle>
+          <span class="import-summary-idle">最近导入 ${recentImports.length} 个</span>
+        </button>
+      `;
+    }
+
+    const chevSvg = `<svg class="import-summary-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.25 8 9.75l3.5-3.5"/></svg>`;
     bar.innerHTML = `
-      <div class="import-tasks-head">
-        <span class="import-tasks-label">${activeCount ? `进行中的导入（${activeCount}）` : "最近导入"}</span>
+      <div class="import-summary-row">
+        ${summaryHtml}
+        <button type="button" class="import-summary-toggle${importsExpanded ? " is-expanded" : ""}" id="importTasksToggleBtn" aria-expanded="${importsExpanded}" aria-controls="importTasksList">
+          <span>${importsExpanded ? "收起" : "全部"}</span>
+          ${chevSvg}
+        </button>
       </div>
-      <div class="import-tasks-list"></div>
+      <div class="import-tasks-list${importsExpanded ? "" : " hidden"}" id="importTasksList"></div>
     `;
-    const listEl = bar.querySelector(".import-tasks-list");
-    recentImports.slice(0, 8).forEach((imp) => {
+
+    const summaryOpenBtn = bar.querySelector("[data-summary-open]");
+    if (summaryOpenBtn) {
+      summaryOpenBtn.addEventListener("click", () => openImportPreview(summaryOpenBtn.dataset.summaryOpen));
+    }
+    const toggleExpand = () => {
+      importsExpanded = !importsExpanded;
+      renderImportsBar();
+    };
+    const summaryToggleBtn = bar.querySelector("[data-summary-toggle]");
+    if (summaryToggleBtn) summaryToggleBtn.addEventListener("click", toggleExpand);
+    $("importTasksToggleBtn").addEventListener("click", toggleExpand);
+
+    const listEl = $("importTasksList");
+    recentImports.forEach((imp) => {
       const meta = importStatusMeta(imp.status);
       const isCurrent = openImportState && openImportState.id === imp.id;
       const counts = imp.counts || {};
       const subParts = [importProviderLabel(imp.provider)];
       if (imp.status === "matching" || imp.status === "paused") {
         subParts.push(`${Number(imp.processed) || 0}/${Number(imp.total) || 0}`);
+      } else if (imp.status === "downloading") {
+        const dlDone = (Number(counts.downloaded) || 0) + (Number(counts.in_library) || 0);
+        subParts.push(`${dlDone}/${Number(imp.total) || 0}`);
       } else if (Number(counts.review) > 0 && imp.status !== "done") {
         subParts.push(`需确认 ${counts.review} 首`);
       } else if (Number(imp.total) > 0) {
@@ -2059,20 +2300,26 @@ async function renderDiscover(root) {
       btn.addEventListener("click", () => openImportPreview(imp.id));
       listEl.appendChild(btn);
     });
+
+    if (restoreFocusSel) {
+      bar.querySelector(restoreFocusSel)?.focus();
+    }
   };
 
-  const loadImportsList = async () => {
+  const loadImportsList = async ({ fromPoll = false } = {}) => {
     if (!isAdmin) return;
     try {
       const res = await apiFetch("/api/playlist-imports");
       if (!root.isConnected) return;
       recentImports = Array.isArray(res.items) ? res.items : [];
       renderImportsBar();
-      if (activeImportId && !openImportState && recentImports.some((it) => it.id === activeImportId)) {
+      if (!fromPoll && activeImportId && !openImportState && recentImports.some((it) => it.id === activeImportId)) {
         openImportPreview(activeImportId, { scrollIntoView: false });
       }
+      scheduleImportListPoll();
     } catch (_) {
       // Best-effort strip; do not block Discover if unavailable.
+      if (fromPoll && root.isConnected) scheduleImportListPoll();
     }
   };
 
@@ -2082,6 +2329,26 @@ async function renderDiscover(root) {
     if (idx >= 0) recentImports[idx] = imp;
     else recentImports.unshift(imp);
     renderImportsBar();
+    scheduleImportListPoll();
+  };
+
+  const closePreview = ({ restoreScroll = false } = {}) => {
+    clearImportPoll();
+    const backScroll = restoreScroll && openImportState ? openImportState.returnTo : null;
+    openImportState = null;
+    activeImportId = null;
+    previewSeq += 1;
+    previewBox.innerHTML = "";
+    renderImportsBar();
+    scheduleImportListPoll();
+    if (backScroll !== null && canvas) canvas.scrollTop = backScroll;
+  };
+
+  const closeSearchResults = () => {
+    searchSeq += 1;
+    lastSearchQuery = "";
+    searchBox.classList.add("hidden");
+    searchResultsEl.innerHTML = "";
   };
 
   // ---- Playlist Import Preview Panel (Admin only) ----
@@ -2361,16 +2628,7 @@ async function renderDiscover(root) {
           : `<button class="btn btn-sm btn-danger-ghost" id="importDeleteBtn" type="button">删除记录</button>`}
         <button class="icon-btn" id="importCloseBtn" type="button" title="收起" aria-label="收起导入预览">✕</button>
       `;
-      $("importCloseBtn").addEventListener("click", () => {
-        clearImportPoll();
-        const backScroll = st.returnTo;
-        openImportState = null;
-        activeImportId = null;
-        previewSeq += 1;
-        previewBox.innerHTML = "";
-        renderImportsBar();
-        if (backScroll !== null && canvas) canvas.scrollTop = backScroll;
-      });
+      $("importCloseBtn").addEventListener("click", () => closePreview({ restoreScroll: true }));
       if ($("importRematchBtn")) {
         $("importRematchBtn").addEventListener("click", async (e) => {
           const btn = e.currentTarget;
@@ -2419,6 +2677,7 @@ async function renderDiscover(root) {
             importCreatePlaylistDrafts.delete(deletedId);
             previewBox.innerHTML = "";
             renderImportsBar();
+            scheduleImportListPoll();
             toast("已删除导入记录（不影响已有歌曲和歌单）", "ok");
           } catch (err) {
             btn.disabled = false;
@@ -2844,7 +3103,7 @@ async function renderDiscover(root) {
     clearImportPoll();
     const seq = ++previewSeq;
     activeImportId = importId;
-    if (scrollIntoView) previewBox.closest(".card")?.scrollIntoView({ block: "start", behavior: "smooth" });
+    if (scrollIntoView) previewBox.scrollIntoView({ block: "start", behavior: "smooth" });
     previewBox.innerHTML = `<div class="empty-state">正在加载导入预览…</div>`;
     try {
       const res = await apiFetch(`/api/playlist-imports/${encodeURIComponent(importId)}`);
@@ -2881,13 +3140,13 @@ async function renderDiscover(root) {
   };
 
   const startPlaylistImport = async (body, loadingText) => {
-    if (!isAdmin) return;
+    if (!isAdmin) return false;
     clearImportPoll();
     const seq = ++previewSeq;
     previewBox.innerHTML = `<div class="empty-state">${esc(loadingText || "正在读取歌单…")}</div>`;
     try {
       const res = await apiFetch("/api/playlist-imports", { method: "POST", body });
-      if (seq !== previewSeq || !root.isConnected || !previewBox.isConnected) return;
+      if (seq !== previewSeq || !root.isConnected || !previewBox.isConnected) return false;
       if (res.existing) {
         toast(formatExistingImportNotice(res), "ok");
       }
@@ -2895,10 +3154,12 @@ async function renderDiscover(root) {
         syncImportInList(res.import);
         await openImportPreview(res.import.id, { scrollIntoView: true });
       }
+      return true;
     } catch (err) {
       if (seq === previewSeq && previewBox.isConnected) {
         previewBox.innerHTML = `<div class="callout" role="alert">${esc(err.message)}</div>`;
       }
+      return false;
     }
   };
 
@@ -2908,18 +3169,21 @@ async function renderDiscover(root) {
     openImportState = null;
     activeImportId = null;
     renderImportsBar();
+    scheduleImportListPoll();
     const seq = ++previewSeq;
     const returnTo = fromCard && canvas ? canvas.scrollTop : null;
     previewBox.innerHTML = `<div class="empty-state">正在展开${label ? `「${esc(label)}」` : " Apple Music 链接"}…</div>`;
-    if (fromCard) previewBox.closest(".card").scrollIntoView({ block: "start" });
+    if (fromCard) previewBox.scrollIntoView({ block: "start" });
     let res;
     try {
       res = await apiFetch("/api/apple/parse-url", { method: "POST", body: { url } });
     } catch (err) {
-      if (seq === previewSeq) previewBox.innerHTML = `<div class="callout">${esc(err.message)}</div>`;
-      return;
+      if (seq === previewSeq && previewBox.isConnected) {
+        previewBox.innerHTML = `<div class="callout" role="alert">${esc(err.message)}</div>`;
+      }
+      return false;
     }
-    if (seq !== previewSeq || !previewBox.isConnected) return;
+    if (seq !== previewSeq || !previewBox.isConnected) return false;
     if (res.kind === "artist") {
       let alreadySubscribed = false;
       if (isAdmin) {
@@ -2930,24 +3194,35 @@ async function renderDiscover(root) {
         } catch (_err) {
           alreadySubscribed = false;
         }
-        if (seq !== previewSeq || !previewBox.isConnected) return;
+        if (seq !== previewSeq || !previewBox.isConnected) return false;
       }
-      renderArtistPreview(res, alreadySubscribed);
+      renderArtistPreview(res, alreadySubscribed, returnTo);
     } else {
       renderSongsPreview(res, returnTo);
     }
+    return true;
   };
 
-  const renderArtistPreview = (res, alreadySubscribed = false) => {
+  const renderArtistPreview = (res, alreadySubscribed = false, returnTo = null) => {
     previewBox.innerHTML = `
-      <div class="row-item">
-        <div class="row-item-main">
-          <div class="row-item-title">${esc(res.title)} <span class="pill neutral">${esc(res.storefront)}</span></div>
-          <div class="row-item-sub">${esc(res.subtitle)} · 艺人 ID: ${esc(res.artist_id)}</div>
+      <div class="preview-panel artist-preview">
+        <div class="row-item">
+          <div class="row-item-main">
+            <div class="row-item-title">${esc(res.title)} <span class="pill neutral">${esc(res.storefront)}</span></div>
+            <div class="row-item-sub">${esc(res.subtitle)} · 艺人 ID: ${esc(res.artist_id)}</div>
+          </div>
+          <div class="row-actions">
+            ${isAdmin ? `<button class="btn ${alreadySubscribed ? "btn-subscribed" : "btn-primary"} btn-sm" id="subFromUrlBtn" type="button" ${alreadySubscribed ? "disabled" : ""}>${alreadySubscribed ? "已订阅" : "直接订阅该歌手"}</button>` : ""}
+            <button class="icon-btn" data-act="close" type="button" title="收起" aria-label="收起艺人预览">✕</button>
+          </div>
         </div>
-        ${isAdmin ? `<button class="btn ${alreadySubscribed ? "btn-subscribed" : "btn-primary"} btn-sm" id="subFromUrlBtn" type="button" ${alreadySubscribed ? "disabled" : ""}>${alreadySubscribed ? "已订阅" : "直接订阅该歌手"}</button>` : ""}
       </div>
     `;
+    previewBox.querySelector('[data-act="close"]').addEventListener("click", () => {
+      previewSeq += 1;
+      previewBox.innerHTML = "";
+      if (returnTo !== null && canvas) canvas.scrollTop = returnTo;
+    });
     if (isAdmin && !alreadySubscribed) $("subFromUrlBtn").addEventListener("click", async (e) => {
       const btn = e.currentTarget;
       btn.disabled = true;
@@ -3011,7 +3286,7 @@ async function renderDiscover(root) {
     act("close").addEventListener("click", () => {
       previewSeq += 1;
       previewBox.innerHTML = "";
-      if (returnTo !== null) canvas.scrollTop = returnTo;
+      if (returnTo !== null && canvas) canvas.scrollTop = returnTo;
     });
     if (canQueue) {
       act("new").addEventListener("click", () => { list.select(isNewSong); sync(); });
@@ -3026,129 +3301,181 @@ async function renderDiscover(root) {
     sync();
   };
 
-  // ---- Paste input & Song-list import wiring ----
-  const parseTypedUrl = () => {
-    const raw = $("urlInput").value.trim();
-    if (!raw) return;
-    const parsed = classifyPasteInput(raw);
-    if (parsed.kind === "apple") {
-      openAppleUrl(parsed.url);
-    } else if (parsed.kind === "playlist_import") {
-      if (!isAdmin) {
-        previewBox.innerHTML = `<div class="callout" role="alert">仅管理员可导入歌单。</div>`;
-        return;
-      }
-      startPlaylistImport({ url: parsed.url }, `正在读取${importProviderLabel(parsed.provider)}歌单…`);
-    } else if (parsed.kind === "unknown_url") {
-      if (!isAdmin) {
-        previewBox.innerHTML = `<div class="callout" role="alert">请粘贴 Apple Music 链接。</div>`;
-        return;
-      }
-      startPlaylistImport({ url: parsed.url }, "正在识别链接…");
-    } else {
-      previewBox.innerHTML = `<div class="callout" role="alert">${isAdmin
-        ? "未识别到链接；如果要导入歌名列表，请点击右上角「粘贴歌名列表」。"
-        : "未识别到有效的 Apple Music 链接。"}</div>`;
-    }
-  };
-  $("parseUrlBtn").addEventListener("click", parseTypedUrl);
-  $("urlInput").addEventListener("keydown", (e) => { if (e.key === "Enter") parseTypedUrl(); });
-
-  if (isAdmin) {
-    const toggleBtn = $("openTextImportBtn");
-    const panel = $("textImportPanel");
-    const nameEl = $("textImportName");
-    const areaEl = $("textImportArea");
-    const countEl = $("textImportCount");
-    const msgEl = $("textImportMsg");
-    const submitBtn = $("textImportSubmitBtn");
-
-    const setTextPanelOpen = (open) => {
-      panel.classList.toggle("hidden", !open);
-      toggleBtn.setAttribute("aria-expanded", String(open));
-      if (open) setTimeout(() => areaEl.focus(), 20);
-    };
-    const updateLineCount = () => {
-      const n = countTextImportLines(areaEl.value);
-      countEl.textContent = n > IMPORT_MAX_LINES
-        ? `已输入 ${n} / ${IMPORT_MAX_LINES} 首（已超出上限，请精简后再试）`
-        : `已输入 ${n} / ${IMPORT_MAX_LINES} 首`;
-      countEl.classList.toggle("is-over-limit", n > IMPORT_MAX_LINES);
-      submitBtn.disabled = n === 0 || n > IMPORT_MAX_LINES;
-      if (n <= IMPORT_MAX_LINES) msgEl.textContent = "";
-    };
-    toggleBtn.addEventListener("click", () => setTextPanelOpen(panel.classList.contains("hidden")));
-    $("textImportCancelBtn").addEventListener("click", () => setTextPanelOpen(false));
-    areaEl.addEventListener("input", updateLineCount);
-    panel.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") setTextPanelOpen(false);
-    });
-    submitBtn.addEventListener("click", async () => {
-      const text = areaEl.value.trim();
-      const n = countTextImportLines(text);
-      if (!n) {
-        msgEl.textContent = "请至少输入一首歌曲。";
-        return;
-      }
-      if (n > IMPORT_MAX_LINES) {
-        msgEl.textContent = `单次最多导入 ${IMPORT_MAX_LINES} 首，请分批导入。`;
-        return;
-      }
-      const name = nameEl.value.trim() || "手动粘贴歌单";
-      msgEl.textContent = "";
-      setTextPanelOpen(false);
-      areaEl.value = "";
-      nameEl.value = "";
-      updateLineCount();
-      await startPlaylistImport({ text, name }, "正在整理歌名列表并开始匹配…");
-    });
-    updateLineCount();
-    loadImportsList();
-  }
-
+  // ---- Unified Omnibox & Catalog Search ----
   const openCard = (item) => openAppleUrl(item.url, { label: item.name, fromCard: true });
 
-  // ---- Catalog search ----
-  let searchSeq = 0;
-  const runSearch = async () => {
-    const q = $("appleSearchInput").value.trim();
+  const runSearch = async (queryOverride) => {
+    const q = String(queryOverride !== undefined ? queryOverride : lastSearchQuery).trim();
     if (!q) return;
+    lastSearchQuery = q;
     const seq = ++searchSeq;
     const kind = $("appleKindSelect").value;
     const sf = $("appleSfSelect").value;
-    const box = $("appleSearchResults");
-    box.innerHTML = `<div class="empty-state">正在搜索 Apple Music…</div>`;
+    searchBox.classList.remove("hidden");
+    $("discoverSearchTitle").textContent = `搜索「${q}」`;
+    searchResultsEl.innerHTML = `<div class="empty-state" role="status">正在搜索 Apple Music…</div>`;
     try {
       const res = await apiFetch(`/api/apple/search?q=${encodeURIComponent(q)}&kind=${kind}&storefront=${encodeURIComponent(sf)}&limit=20`);
-      if (seq !== searchSeq) return;
-      box.innerHTML = "";
-      if (!res.items.length) {
-        box.innerHTML = `<div class="empty-state">没有找到匹配${kind === "playlists" ? "歌单" : "曲目"}</div>`;
+      if (seq !== searchSeq || !root.isConnected || !searchResultsEl.isConnected) return;
+      searchResultsEl.innerHTML = "";
+      if (!res.items || !res.items.length) {
+        searchResultsEl.innerHTML = `<div class="empty-state">没有找到匹配${kind === "playlists" ? "歌单" : "曲目"}</div>`;
       } else if (kind === "playlists") {
         const grid = document.createElement("div");
         grid.className = "album-grid catalog-grid";
         appendCatalogCards(grid, res.items, playlistCardHtml, openCard);
-        box.appendChild(grid);
+        searchResultsEl.appendChild(grid);
       } else {
-        renderCatalogSongs(box, res.items);
+        renderCatalogSongs(searchResultsEl, res.items);
       }
     } catch (err) {
-      if (seq === searchSeq) box.innerHTML = `<div class="callout">${esc(err.message)}</div>`;
+      if (seq === searchSeq && searchResultsEl.isConnected) {
+        searchResultsEl.innerHTML = `<div class="callout" role="alert">${esc(err.message)}</div>`;
+      }
     }
   };
-  $("appleSearchBtn").addEventListener("click", runSearch);
-  $("appleSearchInput").addEventListener("keydown", (e) => { if (e.key === "Enter") runSearch(); });
+
+  $("appleKindSelect").addEventListener("change", () => {
+    if (lastSearchQuery) runSearch(lastSearchQuery);
+  });
+  $("appleSfSelect").addEventListener("change", () => {
+    if (lastSearchQuery) runSearch(lastSearchQuery);
+  });
+  $("searchCloseBtn").addEventListener("click", closeSearchResults);
+
+  const omniboxEl = $("discoverOmnibox");
+  const inputEl = $("urlInput");
+  const submitBtn = $("parseUrlBtn");
+  const hintEl = $("discoverInputHint");
+  const songListBar = $("discoverSongListBar");
+  const nameEl = $("textImportName");
+  const countEl = $("textImportCount");
+  const cancelListBtn = $("textImportCancelBtn");
+  let submittingImport = false;
+  let imeComposing = false;
+
+  const resizeInput = () => {
+    inputEl.style.height = "auto";
+    const maxH = 220;
+    const scrollH = inputEl.scrollHeight;
+    const h = Math.min(scrollH, maxH);
+    inputEl.style.height = h ? `${h}px` : "";
+    inputEl.style.overflowY = scrollH > maxH ? "auto" : "hidden";
+    omniboxEl.classList.toggle("is-multiline", inputEl.value.includes("\n") || h > 40);
+  };
+
+  const syncOmniboxState = () => {
+    const info = classifyDiscoverInput(inputEl.value, isAdmin);
+    if (!submittingImport) submitBtn.textContent = info.buttonLabel;
+    submitBtn.disabled = submittingImport || info.disabled;
+    inputEl.setAttribute("enterkeyhint", info.enterKeyHint);
+    if (info.hint) {
+      hintEl.textContent = info.hint;
+      hintEl.classList.toggle("is-warn", info.hintTone === "warn");
+      hintEl.classList.remove("hidden");
+    } else {
+      hintEl.textContent = "";
+      hintEl.classList.remove("is-warn");
+      hintEl.classList.add("hidden");
+    }
+    if (isAdmin && songListBar) {
+      const isList = info.mode === "songlist";
+      songListBar.classList.toggle("hidden", !isList);
+      if (isList && countEl) {
+        countEl.textContent = info.overLimit
+          ? `已输入 ${info.lineCount} / ${IMPORT_MAX_LINES} 首（已超出上限，请精简后再试）`
+          : `已输入 ${info.lineCount} / ${IMPORT_MAX_LINES} 首`;
+        countEl.classList.toggle("is-over-limit", info.overLimit);
+      }
+    }
+    resizeInput();
+    return info;
+  };
+
+  const clearOmnibox = () => {
+    inputEl.value = "";
+    if (nameEl) nameEl.value = "";
+    syncOmniboxState();
+  };
+
+  const submitOmnibox = async () => {
+    const submittedRaw = inputEl.value;
+    const info = syncOmniboxState();
+    if (info.mode === "empty" || info.disabled) return;
+    if (info.mode === "link_forbidden") {
+      closeSearchResults();
+      previewBox.innerHTML = `<div class="callout" role="alert">仅管理员可导入歌单。</div>`;
+      return;
+    }
+    if (info.mode === "link_unsupported") {
+      closeSearchResults();
+      previewBox.innerHTML = `<div class="callout" role="alert">仅支持粘贴 Apple Music 链接。</div>`;
+      return;
+    }
+    if (info.mode === "search") {
+      closePreview();
+      await runSearch(info.query);
+      return;
+    }
+    if (submittingImport) return;
+    submittingImport = true;
+    syncOmniboxState();
+    closeSearchResults();
+    try {
+      let ok = false;
+      if (info.mode === "link") {
+        if (info.linkKind === "apple") {
+          ok = await openAppleUrl(info.url);
+        } else if (info.linkKind === "playlist_import") {
+          ok = await startPlaylistImport({ url: info.url }, `正在读取${importProviderLabel(info.provider)}歌单…`);
+        } else {
+          ok = await startPlaylistImport({ url: info.url }, "正在识别链接…");
+        }
+      } else if (info.mode === "songlist") {
+        const name = (nameEl && nameEl.value.trim()) || "手动粘贴歌单";
+        ok = await startPlaylistImport({ text: info.text, name }, "正在整理歌名列表并开始匹配…");
+      }
+      if (ok && root.isConnected && inputEl.value === submittedRaw) {
+        clearOmnibox();
+      }
+    } finally {
+      submittingImport = false;
+      if (root.isConnected) syncOmniboxState();
+    }
+  };
+
+  submitBtn.addEventListener("click", submitOmnibox);
+  inputEl.addEventListener("compositionstart", () => { imeComposing = true; });
+  inputEl.addEventListener("compositionend", () => { imeComposing = false; syncOmniboxState(); });
+  inputEl.addEventListener("input", syncOmniboxState);
+  inputEl.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    if (e.isComposing || imeComposing || e.keyCode === 229) return;
+    if (e.shiftKey) return;
+    const info = classifyDiscoverInput(inputEl.value, isAdmin);
+    if (info.mode === "songlist") return;
+    e.preventDefault();
+    submitOmnibox();
+  });
+  if (cancelListBtn) {
+    cancelListBtn.addEventListener("click", () => {
+      clearOmnibox();
+      inputEl.focus();
+    });
+  }
+  updateOmniboxPlaceholder();
+  syncOmniboxState();
+  if (isAdmin) loadImportsList();
 
   // ---- Charts & curated playlists hub (Apple Music / Netease / QQ Music) ----
   const hubBody = $("discoverBody");
   const sfSelect = $("discoverSfSelect");
   const appleRegionEl = $("discoverAppleRegion");
   const appleChipsEl = $("discoverChips");
-  const appleHintEl = $("discoverAppleHint");
   const chartChipsEl = $("discoverChartChips");
   const chartUpdatedEl = $("discoverChartUpdated");
   let hubSf = localStorage.getItem(DISCOVER_SF_KEY) || "";
-  sfSelect.innerHTML = storefrontOptions(hubSf);
+  sfSelect.innerHTML = storefrontOptions(hubSf, { compact: true });
 
   const hubSection = (title, extra = "") => {
     const sec = document.createElement("div");
@@ -3217,8 +3544,9 @@ async function renderDiscover(root) {
     const seq = ++hubSeq;
     const category = discoverCategory;
     root.querySelectorAll("#discoverChips .discover-chip").forEach((chip) => {
-      chip.classList.toggle("active", chip.dataset.cat === category);
-      chip.setAttribute("aria-pressed", String(chip.dataset.cat === category));
+      const active = chip.dataset.cat === category;
+      chip.classList.toggle("active", active);
+      chip.setAttribute("aria-selected", String(active));
     });
     const hit = discoverCache.get(`${hubSf}|${category}`);
     if (hit && Date.now() - hit.at < DISCOVER_CACHE_MS) {
@@ -3233,7 +3561,7 @@ async function renderDiscover(root) {
       if (seq !== hubSeq || !hubBody.isConnected) return;
       if (!hubSf) { // first visit: the server picked the storefront of the preferred account
         hubSf = page.storefront;
-        sfSelect.innerHTML = storefrontOptions(hubSf);
+        sfSelect.innerHTML = storefrontOptions(hubSf, { compact: true });
       }
       renderAppleHub(page);
     } catch (err) {
@@ -3768,7 +4096,6 @@ async function renderDiscover(root) {
     });
     appleRegionEl.classList.toggle("hidden", !isApple);
     appleChipsEl.classList.toggle("hidden", !isApple);
-    appleHintEl.classList.toggle("hidden", !isApple);
     chartChipsEl.classList.toggle("hidden", isApple);
     if (isApple) {
       chartUpdatedEl.classList.add("hidden");
@@ -3777,6 +4104,23 @@ async function renderDiscover(root) {
       loadExternalCharts(source);
     }
   };
+
+  const bindTablistArrows = (tablist) => {
+    tablist.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+      if (tabs.length < 2) return;
+      const curIdx = tabs.indexOf(document.activeElement);
+      if (curIdx < 0) return;
+      e.preventDefault();
+      const nextIdx = (curIdx + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+      tabs[nextIdx].focus();
+      tabs[nextIdx].click();
+    });
+  };
+  bindTablistArrows($("discoverSourceTabs"));
+  bindTablistArrows(appleChipsEl);
+  bindTablistArrows(chartChipsEl);
 
   $("discoverSourceTabs").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-source]");
