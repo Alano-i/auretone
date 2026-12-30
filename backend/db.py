@@ -362,8 +362,9 @@ CREATE TABLE IF NOT EXISTS external_charts (
 class Database:
     """Thread-safe SQLite WAL helper."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, music_dir: Path | None = None) -> None:
         self.db_path = Path(db_path)
+        self.music_dir = Path(music_dir) if music_dir is not None else None
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_lock = threading.RLock()
         self.generation = 0  # bumped after every committed write, so readers can cache derived snapshots
@@ -616,10 +617,32 @@ class Database:
                 (key, encoded, now),
             )
 
+    def update_setting(self, key: str, default: Any, updater: Any) -> Any:
+        """在写锁与同一事务内原子读-改-写指定设置项，避免并发更新互相覆盖。"""
+        now = int(time.time())
+        with self.write() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            if row is None:
+                cur = default
+            else:
+                try:
+                    cur = json.loads(row["value"])
+                except Exception:
+                    cur = row["value"]
+            nxt = updater(cur)
+            if nxt != cur or row is None:
+                conn.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (key, json.dumps(nxt, ensure_ascii=False), now),
+                )
+        return nxt
+
     def get_all_settings(self, defaults: dict[str, Any]) -> dict[str, Any]:
         out = dict(defaults)
         with self.read() as conn:
-            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+            # 跳过以 `_` 开头的内部同步状态键（如 `_synced_tombstones`），避免暴露到 `/api/settings` 或增加队列轮询开销
+            rows = conn.execute("SELECT key, value FROM settings WHERE key NOT LIKE '\\_%' ESCAPE '\\'").fetchall()
         for row in rows:
             try:
                 out[row["key"]] = json.loads(row["value"])
@@ -654,13 +677,14 @@ class Database:
         vflags = ",".join("1" if b else "0" for b in track_version_flags(title_raw, album_raw))
         return isrc, apple_id, title_norm, tuple(artist_norms), vflags
 
-    def record_deleted_recording(self, item: dict[str, Any]) -> bool:
+    def record_deleted_recording(self, item: dict[str, Any], *, sync_tombstone: bool = True) -> bool:
         """Record a deleted recording so automatic sources do not re-download it."""
         isrc, apple_id, title_norm, artist_norms, vflags = self._deleted_recording_identity(item)
         artist_norm = artist_norms[0] if artist_norms else ""
         if not (isrc or apple_id or (title_norm and artist_norm)):
             return False
-        now = int(time.time())
+        raw_ts = item.get("deleted_at")
+        now = int(raw_ts) if isinstance(raw_ts, (int, float)) and int(raw_ts) > 0 else int(time.time())
         with self.write() as conn:
             exists = conn.execute(
                 """
@@ -685,6 +709,17 @@ class Database:
                     VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (isrc, apple_id, title_norm, artist_norm, vflags, now),
+                )
+        if sync_tombstone and self.music_dir is not None:
+            from backend.pipeline.tombstones import SYNCED_TOMBSTONES_SETTING_KEY, write_deletion_tombstone
+
+            written = write_deletion_tombstone(self.music_dir, item, deleted_at=now)
+            if written is not None:
+                tid, tpayload = written
+                self.update_setting(
+                    SYNCED_TOMBSTONES_SETTING_KEY,
+                    {},
+                    lambda cur: {**(cur if isinstance(cur, dict) else {}), tid: tpayload},
                 )
         return True
 
@@ -727,7 +762,7 @@ class Database:
     def is_recording_deleted(self, item: dict[str, Any]) -> bool:
         return self.deleted_recording_matcher()(item)
 
-    def clear_deleted_recording(self, item: dict[str, Any]) -> int:
+    def clear_deleted_recording(self, item: dict[str, Any], *, sync_tombstone: bool = True) -> int:
         """Remove deletion suppression marks matching ``item`` (called on explicit user download/play)."""
         isrc, apple_id, title_norm, artist_norms, vflags = self._deleted_recording_identity(item)
         clauses: list[str] = []
@@ -742,7 +777,25 @@ class Database:
             for an in artist_norms:
                 clauses.append("(title_norm = ? AND artist_norm = ? AND (version_flags = '' OR version_flags = ?))")
                 args.extend([title_norm, an, vflags])
-        if not clauses:
-            return 0
-        with self.write() as conn:
-            return int(conn.execute(f"DELETE FROM deleted_recordings WHERE {' OR '.join(clauses)}", args).rowcount)
+        removed = 0
+        if clauses:
+            with self.write() as conn:
+                removed = int(conn.execute(f"DELETE FROM deleted_recordings WHERE {' OR '.join(clauses)}", args).rowcount)
+        if sync_tombstone and self.music_dir is not None:
+            from backend.pipeline.tombstones import (
+                SYNCED_TOMBSTONES_SETTING_KEY,
+                remove_matching_tombstones,
+                tombstone_matches_item,
+            )
+
+            removed_ids = set(remove_matching_tombstones(self.music_dir, item))
+            self.update_setting(
+                SYNCED_TOMBSTONES_SETTING_KEY,
+                {},
+                lambda cur: {
+                    str(k): v
+                    for k, v in (cur.items() if isinstance(cur, dict) else ())
+                    if str(k) not in removed_ids and not (isinstance(v, dict) and tombstone_matches_item(v, item))
+                },
+            )
+        return removed
