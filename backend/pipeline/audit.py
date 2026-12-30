@@ -21,6 +21,7 @@ from backend.config import AuretoneConfig
 from backend.db import EMBEDDED_LYRICS_UNKNOWN, Database
 from backend.pipeline.audio import (
     atomic_write_tags_and_cover,
+    choose_track_path,
     maybe_simplify_lyrics,
     normalize_lyrics_text,
     prepare_cover_bytes,
@@ -38,6 +39,7 @@ from backend.pipeline.filters import (
     strip_title_credits,
 )
 from backend.pipeline.lyrics import resolve_music_file
+from backend.pipeline.matcher import duration_matches
 from backend.pipeline.region_upgrade import (
     MAX_SPEC_PROBE_CANDIDATES,
     UPGRADE_DURATION_TOLERANCE_MS,
@@ -175,11 +177,26 @@ class LibraryAuditService:
             if aa and tn:
                 by_key.setdefault(f"name:{aa}|{tn}", []).append(t)
 
-        groups: list[dict[str, Any]] = []
+        clusters: list[tuple[str, list[dict[str, Any]]]] = []
         for key, items in by_key.items():
-            if len(items) < 2:
-                continue
             ranked = sorted(items, key=_quality_rank, reverse=True)
+            if key.startswith("isrc:"):
+                clusters.append((key, ranked))
+                continue
+            # Same title but another length is a different recording (a song and its reprise), not a spare copy.
+            same_length: list[list[dict[str, Any]]] = []
+            for t in ranked:
+                home = next((c for c in same_length if duration_matches(c[0]["duration_ms"], t["duration_ms"])), None)
+                if home is None:
+                    same_length.append([t])
+                else:
+                    home.append(t)
+            clusters.extend((key if n == 0 else f"{key}|{n + 1}", c) for n, c in enumerate(same_length))
+
+        groups: list[dict[str, Any]] = []
+        for key, ranked in clusters:
+            if len(ranked) < 2:
+                continue
             entries = []
             for idx, tr in enumerate(ranked):
                 entries.append(
@@ -253,6 +270,7 @@ class LibraryAuditService:
         incomplete_items: list[dict[str, Any]] = []
         missing_lrc = 0
         path_mismatches: list[dict[str, Any]] = []
+        all_paths = {t["file_path"] for t in tracks}
         source_counts = {"apple_native": 0, "apple_like": 0, "rerouted_suspected": 0, "legacy_other": 0}
         hires_count = 0
         lossless_count = 0
@@ -351,7 +369,9 @@ class LibraryAuditService:
                 and (cur_parts[3][:60] == exp_parts[3][:60])
                 and (len(cur_parts[1]) > 75 or len(cur_parts[2]) > 75 or len(cur_parts[3]) > 100)
             )
-            if norm_exp != norm_cur and not same_short:
+            # "Title (2).flac" is the right name while another song of the same title has "Title.flac"
+            numbered = re.sub(r" \(\d+\)(?=\.[^.]+$)", "", t["file_path"]) == expected and expected in all_paths
+            if norm_exp != norm_cur and not same_short and not numbered:
                 path_mismatches.append(
                     {
                         "id": t["id"],
@@ -783,23 +803,24 @@ class LibraryAuditService:
                 title=new_title,
                 ext=cur_path.suffix,
             )
-            dst_path = (music_root / rel_target).resolve()
-            if dst_path != cur_path:
-                if dst_path.exists():
-                    raise AuditError(
-                        "path_conflict",
-                        f"目标路径已存在其他文件：{rel_target}（请先在「同曲去重」中处理重复曲目）",
-                        409,
-                    )
-                dst_path.parent.mkdir(parents=True, exist_ok=True)
-                old_parent = cur_path.parent
-                old_lrc = cur_path.with_suffix(".lrc")
-                shutil.move(str(cur_path), str(dst_path))
-                if old_lrc.is_file():
-                    shutil.move(str(old_lrc), str(dst_path.with_suffix(".lrc")))
-                prune_empty_parents(old_parent, music_root, keep_dirs=(self.cfg.trash_dir,))
-                final_path = dst_path
-                moved = True
+            with self.queue.install_lock:  # no download may take the name in between
+                dst_path = choose_track_path((music_root / rel_target).resolve(), cur_path, current=cur_path)
+                if dst_path != cur_path:
+                    if dst_path.exists():
+                        raise AuditError(
+                            "path_conflict",
+                            f"目标路径已存在其他文件：{rel_target}（请先在「同曲去重」中处理重复曲目）",
+                            409,
+                        )
+                    dst_path.parent.mkdir(parents=True, exist_ok=True)
+                    old_parent = cur_path.parent
+                    old_lrc = cur_path.with_suffix(".lrc")
+                    shutil.move(str(cur_path), str(dst_path))
+                    if old_lrc.is_file():
+                        shutil.move(str(old_lrc), str(dst_path.with_suffix(".lrc")))
+                    prune_empty_parents(old_parent, music_root, keep_dirs=(self.cfg.trash_dir,))
+                    final_path = dst_path
+                    moved = True
 
         indexed = self.scanner.index_single_file(final_path)
         if moved:

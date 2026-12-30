@@ -25,6 +25,7 @@ from backend.config import AuretoneConfig
 from backend.db import Database
 from backend.pipeline.audio import (
     atomic_install_track,
+    choose_track_path,
     detect_image_mime,
     maybe_simplify_lyrics,
     normalize_lyrics_text,
@@ -126,6 +127,7 @@ class JobQueueWorker:
         self._batch_counter_lock = threading.Lock()
         self._completed_since_pause = 0
         self._recent_plays_lock = threading.Lock()
+        self.install_lock = threading.Lock()  # held while a song's file name is chosen and the file put there
         self._recent_plays: OrderedDict[str, float] = OrderedDict()
         self._recover_interrupted_jobs()
 
@@ -1544,55 +1546,57 @@ class JobQueueWorker:
             expected_new_size = processed.stat().st_size
 
             self._set_live(job_id, stage="installing", stage_label="原子落盘并更新曲库", percent=94)
-            if source.preserve_existing_identity and old_file:
-                if processed.suffix.lower() == old_file.suffix.lower():
-                    dest_audio = old_file
+            # One at a time: two songs finishing together may want the same file name.
+            with self.install_lock:
+                if source.preserve_existing_identity and old_file:
+                    if processed.suffix.lower() == old_file.suffix.lower():
+                        dest_audio = old_file
+                    else:
+                        dest_audio = old_file.with_suffix(processed.suffix.lower())
+                        if dest_audio.exists() and dest_audio.resolve() != old_file.resolve():
+                            raise RuntimeError(f"目标路径已存在其他文件：{dest_audio.name}")
                 else:
-                    dest_audio = old_file.with_suffix(processed.suffix.lower())
-                    if dest_audio.exists() and dest_audio.resolve() != old_file.resolve():
-                        raise RuntimeError(f"目标路径已存在其他文件：{dest_audio.name}")
-            else:
-                rel_dest = build_target_relpath(
-                    artist=clean_one_line(tag_meta.get("artist"), 200),
-                    album_artist=clean_one_line(tag_meta.get("album_artist") or tag_meta.get("artist"), 200),
-                    album=clean_one_line(tag_meta.get("album"), 300),
-                    title=clean_one_line(tag_meta.get("title"), 300),
-                    ext=processed.suffix,
+                    rel_dest = build_target_relpath(
+                        artist=clean_one_line(tag_meta.get("artist"), 200),
+                        album_artist=clean_one_line(tag_meta.get("album_artist") or tag_meta.get("artist"), 200),
+                        album=clean_one_line(tag_meta.get("album"), 300),
+                        title=clean_one_line(tag_meta.get("title"), 300),
+                        ext=processed.suffix,
+                    )
+                    dest_audio = choose_track_path(self.cfg.music_dir / rel_dest, processed, current=old_file)
+
+                replaced_old_path = ""
+                trash_backup: Path | None = None
+                trash_lrc_backup: Path | None = None
+                stale_lrc_backup: Path | None = None
+                same_path = bool(old_file and old_file.is_file() and old_file.resolve() == dest_audio.resolve())
+                if replace_track_id and old_row and old_file and old_file.is_file():
+                    # Must back up old file to trash BEFORE installing the replacement; failure keeps original intact.
+                    trash_backup = self._backup_file_to_trash(old_file, tag=f"upg-{replace_track_id[-6:]}")
+                    if trash_backup.with_suffix(".lrc").is_file():
+                        trash_lrc_backup = trash_backup.with_suffix(".lrc")
+                    replaced_old_path = str(old_row["file_path"])
+
+                lrc_written = atomic_install_track(
+                    processed,
+                    dest_audio,
+                    lyrics_lrc=lyrics_to_write,
+                    write_lrc=write_lrc,
                 )
-                dest_audio = self.cfg.music_dir / rel_dest
-
-            replaced_old_path = ""
-            trash_backup: Path | None = None
-            trash_lrc_backup: Path | None = None
-            stale_lrc_backup: Path | None = None
-            same_path = bool(old_file and old_file.is_file() and old_file.resolve() == dest_audio.resolve())
-            if replace_track_id and old_row and old_file and old_file.is_file():
-                # Must back up old file to trash BEFORE installing the replacement; failure keeps original intact.
-                trash_backup = self._backup_file_to_trash(old_file, tag=f"upg-{replace_track_id[-6:]}")
-                if trash_backup.with_suffix(".lrc").is_file():
-                    trash_lrc_backup = trash_backup.with_suffix(".lrc")
-                replaced_old_path = str(old_row["file_path"])
-
-            lrc_written = atomic_install_track(
-                processed,
-                dest_audio,
-                lyrics_lrc=lyrics_to_write,
-                write_lrc=write_lrc,
-            )
-            try:
-                indexed = self.scanner.index_single_file(dest_audio)
-            except Exception:
-                if same_path and trash_backup and trash_backup.is_file():
-                    try:
-                        atomic_install_track(trash_backup, old_file, write_lrc=False)
-                    except OSError:
-                        pass
-                elif not same_path and dest_audio.is_file():
-                    try:
-                        dest_audio.unlink()
-                    except OSError:
-                        pass
-                raise
+                try:
+                    indexed = self.scanner.index_single_file(dest_audio)
+                except Exception:
+                    if same_path and trash_backup and trash_backup.is_file():
+                        try:
+                            atomic_install_track(trash_backup, old_file, write_lrc=False)
+                        except OSError:
+                            pass
+                    elif not same_path and dest_audio.is_file():
+                        try:
+                            dest_audio.unlink()
+                        except OSError:
+                            pass
+                    raise
 
             if replace_track_id:
                 self.db.replace_track_preserve_userdata(replace_track_id, indexed["id"])

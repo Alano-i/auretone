@@ -21,6 +21,7 @@ from opencc import OpenCC
 from PIL import Image
 
 from backend.pipeline.filters import clean_one_line, compute_initial, normalize_artist_token, normalize_title
+from backend.pipeline.matcher import duration_matches
 from backend.pipeline.pinyin_search import build_track_search_pinyin
 
 AUDIO_EXTENSIONS = {".flac", ".m4a", ".mp4", ".mp3", ".wav", ".ogg", ".opus", ".aac"}
@@ -572,6 +573,35 @@ def _parse_int_prefix(raw: Any) -> int:
         return 0
     m = re.match(r"(\d+)", text)
     return int(m.group(1)) if m else 0
+
+
+def _is_same_song(path: Path, other: Path) -> bool:
+    try:
+        one, two = probe_audio_file(path, path.parent), probe_audio_file(other, other.parent)
+    except Exception:  # noqa: BLE001 - unreadable, so never assume it may be overwritten
+        return False
+    isrc = one["isrc"].strip().upper()
+    if isrc and isrc == two["isrc"].strip().upper():
+        return True
+    return bool(
+        one["duration_ms"]
+        and two["duration_ms"]
+        and normalize_title(one["title"]) == normalize_title(two["title"])
+        and duration_matches(one["duration_ms"], two["duration_ms"])
+    )
+
+
+def choose_track_path(target: Path, song: Path, *, current: Path | None = None) -> Path:
+    """Where the tagged file ``song`` goes: ``target``, or ``target (2)`` and so on while another song has that name.
+
+    One album can hold two songs with the same title, such as a song and its reprise. If the returned path exists, it is
+    ``current`` (the file the song already has in the library) or another copy of the same song.
+    """
+    path, number = target, 1
+    while path.exists() and not (current and path.resolve() == current.resolve()) and not _is_same_song(path, song):
+        number += 1
+        path = target.with_name(f"{target.stem} ({number}){target.suffix}")
+    return path
 
 
 def probe_audio_file(path: Path, music_root: Path) -> dict[str, Any]:
