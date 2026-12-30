@@ -222,6 +222,7 @@ def test_playlist_import_pure_helpers_and_sanitization(tmp_path: Path) -> None:
         assert.equal(memMulti.query, "晴天 - 周杰伦 稻香 - 周杰伦");
         const memNe = classifyDiscoverInput("https://music.163.com/playlist?id=123", false);
         assert.equal(memNe.mode, "link_forbidden");
+        assert.equal(memNe.buttonLabel, "打开"); // pressing it explains, it does not search
         assert.equal(memNe.hint, "仅管理员可导入歌单");
         const memApple = classifyDiscoverInput("https://music.apple.com/us/album/a/123", false);
         assert.equal(memApple.mode, "link");
@@ -2417,6 +2418,49 @@ def test_one_line_import_summary_auto_updates_and_stops_on_leave() -> None:
             await wait_for("Boolean(document.getElementById('urlInput'))")
             await asyncio.sleep(0.2)
             assert await eval_js("document.getElementById('importTasksBar').classList.contains('hidden')")
+
+        asyncio.run(browser.run(scenario))
+    finally:
+        browser.close()
+        srv.shutdown()
+
+
+@pytest.mark.skipif(CHROME is None, reason="Chrome/Chromium is not installed")
+def test_progress_line_keeps_updating_after_a_new_import_fails() -> None:
+    """A failed import request replaces an open preview; the import that was open must go on updating in the progress line."""
+    mock = MockAuretoneState(role="admin", can_ondemand=True)
+    running = mock.imports["imp-paused"]
+    running["status"] = "matching"
+    for other in mock.imports.values():
+        if other is not running:
+            other["status"] = "done"
+    srv, port = _start_mock_server(mock)
+    browser = _CDPBrowser()
+
+    def list_requests() -> int:
+        return len([r for r in mock.requests if r[0] == "GET" and r[1] == "/api/playlist-imports"])
+
+    try:
+        async def scenario(send: Any, eval_js: Any, wait_for: Any) -> None:
+            await send("Page.navigate", {"url": f"http://127.0.0.1:{port}/"})
+            await wait_for("Boolean(document.getElementById('appShell') && !document.getElementById('appShell').classList.contains('hidden'))")
+            await eval_js("document.querySelector('[data-view=\"discover\"]').click()")
+            await wait_for("Boolean(document.querySelector('[data-summary-open]'))")
+            await eval_js("document.querySelector('[data-summary-open]').click()")
+            await wait_for(f"document.querySelector('.import-preview')?.dataset.importId === '{running['id']}'")
+
+            mock.fail_writes = True
+            await eval_js("""(() => {
+              const box = document.getElementById('urlInput');
+              box.value = 'https://music.163.com/playlist?id=424242';
+              box.dispatchEvent(new Event('input', { bubbles: true }));
+              document.getElementById('parseUrlBtn').click();
+            })()""")
+            await wait_for("Boolean(document.querySelector('#urlPreviewBox [role=\"alert\"]')) && !document.querySelector('.import-preview')")
+            assert await eval_js("document.querySelector('.import-task-pill.active') === null")
+            before = list_requests()
+            await asyncio.sleep(6.2)
+            assert list_requests() > before
 
         asyncio.run(browser.run(scenario))
     finally:

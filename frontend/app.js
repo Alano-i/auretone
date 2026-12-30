@@ -1448,8 +1448,8 @@ function classifyDiscoverInput(raw, isAdmin = true) {
         linkKind: "playlist_import",
         provider: parsed.provider,
         url: parsed.url,
-        buttonLabel: "搜索",
-        enterKeyHint: "search",
+        buttonLabel: "打开",
+        enterKeyHint: "go",
         hint: "仅管理员可导入歌单",
         hintTone: "warn",
         disabled: false,
@@ -3141,8 +3141,8 @@ async function renderDiscover(root) {
 
   const startPlaylistImport = async (body, loadingText) => {
     if (!isAdmin) return false;
-    clearImportPoll();
-    const seq = ++previewSeq;
+    closePreview(); // the previous import goes back to the one-line progress, also when this request fails
+    const seq = previewSeq;
     previewBox.innerHTML = `<div class="empty-state">${esc(loadingText || "正在读取歌单…")}</div>`;
     try {
       const res = await apiFetch("/api/playlist-imports", { method: "POST", body });
