@@ -27,7 +27,7 @@ RUN pip install --no-cache-dir -r /app/requirements.txt \
     && pip install --no-cache-dir "git+https://github.com/SyngUp/Hiro.git@${HIRO_REF}"
 
 # Declared after the dependency layers so a version bump does not invalidate their cache.
-ARG AURETONE_VERSION=0.8.2
+ARG AURETONE_VERSION=0.8.3
 ENV AURETONE_VERSION=${AURETONE_VERSION}
 LABEL org.opencontainers.image.title="Auretone" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \

@@ -63,7 +63,7 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 
 无需克隆仓库或本地构建，直接拉取 GHCR 预构建双架构镜像 **`ghcr.io/anlostyle/auretone:latest`**（参考 [docker-compose.example.yml](docker-compose.example.yml)）：
 
-> 长期使用建议把 `latest` 换成[具体版本号](https://github.com/anlostyle/auretone/tags)（如 `ghcr.io/anlostyle/auretone:0.8.2`），由你决定什么时候升级；升级前先备份 `/data`。
+> 长期使用建议把 `latest` 换成[具体版本号](https://github.com/anlostyle/auretone/tags)（如 `ghcr.io/anlostyle/auretone:0.8.3`），由你决定什么时候升级；升级前先备份 `/data`。
 
 ```yaml
 services:
