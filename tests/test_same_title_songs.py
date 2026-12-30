@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -113,7 +114,13 @@ def test_both_songs_are_kept_when_downloaded_one_after_the_other(env: Env, first
         assert env.rt.queue.enqueue_batch([_payload(song)])["skipped"] == 1
 
 
-def test_both_songs_are_kept_when_downloads_finish_together(env: Env) -> None:
+def test_both_songs_are_kept_when_downloads_finish_together(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    def choose_slowly(*args: Any, **kwargs: Any) -> Path:
+        path = choose_track_path(*args, **kwargs)
+        time.sleep(0.4)  # time for the other song to choose the same name, if it is allowed to
+        return path
+
+    monkeypatch.setattr("backend.workers.queue.choose_track_path", choose_slowly)
     jobs = env.enqueue(FULL, REPRISE)
     env.both_downloading = threading.Barrier(2)
     results: list[dict[str, Any]] = []
