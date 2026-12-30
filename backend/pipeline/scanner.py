@@ -29,7 +29,7 @@ from backend.pipeline.audio import (
     probe_audio_file,
     verify_audio_full_decode,
 )
-from backend.pipeline.filters import normalize_title, track_version_flags
+from backend.pipeline.filters import artist_matches, is_various_artists, normalize_title, track_version_flags
 from backend.pipeline.matcher import duration_matches
 from backend.pipeline.tombstones import (
     load_disk_tombstones,
@@ -83,6 +83,10 @@ def _are_same_recording(info_a: dict[str, Any], info_b: dict[str, Any]) -> bool:
     aa_b = str(info_b.get("album_artist_norm") or "").strip()
     if aa_a and aa_b and aa_a != aa_b:
         return False
+    # 合辑的专辑艺人都是「群星」，同名歌还要看演唱者
+    art_a, art_b = str(info_a.get("artist") or ""), str(info_b.get("artist") or "")
+    if is_various_artists(aa_a or aa_b) and art_a and art_b and not artist_matches(art_a, art_b):
+        return False
 
     flags_a = track_version_flags(str(info_a.get("title") or ""), str(info_a.get("album") or ""))
     flags_b = track_version_flags(str(info_b.get("title") or ""), str(info_b.get("album") or ""))
@@ -112,15 +116,17 @@ class _RecordingIndex:
         )
         return [key for key in keys if key[1]]
 
-    def find(self, old_row: dict[str, Any], claimed_paths: set[str]) -> dict[str, Any] | None:
-        """返回未被占用的同一录音；同一首歌收录在多张专辑时优先同专辑。"""
-        matches = [
-            track
-            for key in self._keys(old_row)
-            for track in self._buckets.get(key, ())
-            if track["file_path"] not in claimed_paths and _are_same_recording(old_row, track)
-        ]
-        return min(matches, key=lambda track: track.get("album") != old_row.get("album"), default=None)
+    def find(self, old_row: dict[str, Any], *, same_album: bool, exclude: set[str] | None = None) -> dict[str, Any] | None:
+        """返回与 ``old_row`` 同一录音的曲目；``same_album`` 表示只在同一张专辑里找。"""
+        for key in self._keys(old_row):
+            for track in self._buckets.get(key, ()):
+                if exclude and track["file_path"] in exclude:
+                    continue
+                if same_album and str(track.get("album") or "") != str(old_row.get("album") or ""):
+                    continue
+                if _are_same_recording(old_row, track):
+                    return track
+        return None
 
 
 def _recording_order_key(info: dict[str, Any], path: Path) -> tuple[Any, ...]:
@@ -456,7 +462,11 @@ class LibraryScanner:
                         elif loser_is_canon and loser_p.is_file():
                             backup_file_to_trash(loser_p, trash_dir, tag="sync-conflict")
 
-                if len(cluster_winners) == 1:
+                # 主文件不在、文件名却被另一格式（如 .m4a）占着时，不能直接放到主文件名，要走下面的槽位分配
+                name_taken = not canonical_path.is_file() and any(
+                    canonical_path.with_suffix(ext).is_file() for ext in AUDIO_EXTENSIONS
+                )
+                if len(cluster_winners) == 1 and not name_taken:
                     best_score, _win_info, winner_path, winner_is_canon = cluster_winners[0]
                     if not winner_is_canon:
                         had_canonical = canonical_path.is_file()
@@ -576,10 +586,19 @@ class LibraryScanner:
         return refreshed, resolved
 
     @staticmethod
-    def _migrate_userdata_in_tx(conn: Any, old_track_id: str, new_track_id: str) -> None:
-        """在事务内将旧曲目关联的收藏、历史、歌单与升级检查记录迁移至新路径曲目 ID。"""
-        if not old_track_id or not new_track_id or old_track_id == new_track_id:
+    def _migrate_userdata_in_tx(conn: Any, pairs: list[tuple[str, str]]) -> None:
+        """在事务内按 ``(旧曲目 ID, 新曲目 ID)`` 移动收藏、历史、歌单与升级检查记录。
+
+        先全部移到临时 ID 再移到新 ID，两首歌互换文件名时才不会混在一起；新曲目已有的收藏等不重复添加。
+        """
+        moves = [(f"moving:{old}", old, new) for old, new in pairs if old and new and old != new]
+        if not moves:
             return
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        conn.execute("PRAGMA defer_foreign_keys = ON")  # 临时 ID 不在 tracks 里，提交时再检查；事务结束自动恢复
+        conn.execute("CREATE TEMP TABLE track_moves (tmp TEXT PRIMARY KEY, old TEXT UNIQUE, new TEXT)")
+        conn.executemany("INSERT INTO track_moves VALUES (?, ?, ?)", moves)
         for table in (
             "user_favorites",
             "user_play_history",
@@ -587,7 +606,16 @@ class LibraryScanner:
             "region_upgrade_checks",
             "playlist_import_items",
         ):
-            conn.execute(f"UPDATE OR IGNORE {table} SET track_id = ? WHERE track_id = ?", (new_track_id, old_track_id))
+            conn.execute(
+                f"UPDATE {table} SET track_id = (SELECT tmp FROM track_moves WHERE old = track_id) "
+                "WHERE track_id IN (SELECT old FROM track_moves)"
+            )
+            conn.execute(
+                f"UPDATE OR IGNORE {table} SET track_id = (SELECT new FROM track_moves WHERE tmp = track_id) "
+                "WHERE track_id IN (SELECT tmp FROM track_moves)"
+            )
+            conn.execute(f"DELETE FROM {table} WHERE track_id IN (SELECT tmp FROM track_moves)")
+        conn.execute("DROP TABLE track_moves")
 
     def scan(self, *, auto: bool = False) -> dict[str, Any]:
         """增量扫描 music_dir：自动裁决 Syncthing 冲突副本、迁移重命名曲目、更新索引并对齐共享删除墓碑。
@@ -620,7 +648,7 @@ class LibraryScanner:
                     str(row["file_path"]): dict(row)
                     for row in conn.execute(
                         "SELECT id, file_path, mtime_ns, file_size, has_lrc, has_embedded_lyrics, "
-                        "isrc, apple_song_id, title, title_norm, album, album_artist_norm, duration_ms FROM tracks"
+                        "isrc, apple_song_id, title, title_norm, artist, album, album_artist, album_artist_norm, duration_ms FROM tracks"
                     ).fetchall()
                 }
             existing = {
@@ -631,6 +659,7 @@ class LibraryScanner:
             }
 
             seen_paths: set[str] = set()
+            unresolved_stems: set[Path] = set()  # 冲突还没处理完的主文件（不含扩展名）
             to_upsert: list[dict[str, Any]] = []
             skipped = 0
             errors = 0
@@ -654,7 +683,9 @@ class LibraryScanner:
                     if _is_temp_or_hidden_filename(name):
                         continue
                     # 若回收站不可写导致冲突副本仍留在原地，跳过索引避免曲库出现重复歌曲
-                    if parse_sync_conflict_filename(name) is not None:
+                    if (conflict := parse_sync_conflict_filename(name)) is not None:
+                        if conflict[1] in AUDIO_EXTENSIONS:
+                            unresolved_stems.add((cur_dir / conflict[0]).relative_to(music_root).with_suffix(""))
                         continue
                     path = cur_dir / name
                     if path.suffix.lower() not in AUDIO_EXTENSIONS:
@@ -698,38 +729,41 @@ class LibraryScanner:
             migrated_pairs: list[tuple[str, str]] = []
             migrated_missing_paths: set[str] = set()
             claimed_new_paths: set[str] = set()
-            if displaced_old_rows:
-                updated_paths = {info["file_path"] for info in to_upsert}
-                new_index = _RecordingIndex(newly_added_infos)
-                # 新文件可能在上一次扫描时就已入库，旧文件这次才消失，因此也要在现有曲目里找
-                live_index = _RecordingIndex(
-                    [row for fp, row in existing_rows.items() if fp in seen_paths and fp not in updated_paths]
+            new_index = _RecordingIndex(newly_added_infos if displaced_old_rows else [])
+            # 新文件可能在上一次扫描时就已入库，旧文件这次才消失或被顶替，因此也要在现有曲目里找
+            updated_infos = {info["file_path"]: info for info in to_upsert}
+            live_index = _RecordingIndex(
+                [{**row, **updated_infos.get(fp, {}), "id": row["id"]} for fp, row in existing_rows.items() if fp in seen_paths]
+                if displaced_old_rows
+                else []
+            )
+            for rel, old_row, is_missing_path in displaced_old_rows:
+                target = (
+                    new_index.find(old_row, same_album=True, exclude=claimed_new_paths)
+                    or live_index.find(old_row, same_album=True)
+                    or new_index.find(old_row, same_album=False, exclude=claimed_new_paths)
                 )
-                for rel, old_row, is_missing_path in displaced_old_rows:
-                    target = new_index.find(old_row, claimed_new_paths)
-                    if target is None and is_missing_path:
-                        target = live_index.find(old_row, set())
-                    if target is None:
-                        continue
-                    claimed_new_paths.add(target["file_path"])
-                    migrated_pairs.append((str(old_row["id"]), str(target["id"])))
-                    if is_missing_path:
-                        migrated_missing_paths.add(rel)
+                if target is None:
+                    continue
+                claimed_new_paths.add(target["file_path"])
+                migrated_pairs.append((str(old_row["id"]), str(target["id"])))
+                if is_missing_path:
+                    migrated_missing_paths.add(rel)
 
             truly_missing = [p for p in missing if p not in migrated_missing_paths]
             disk_tombstones = load_disk_tombstones(music_root)
 
+            def deleted_on_purpose(rel: str) -> bool:
+                return any(tombstone_matches_item(t, existing_rows[rel]) for t in disk_tombstones.values())
+
             # 自动扫描防脱挂保护：当曲库变空，或大量曲目在无删除墓碑解释的情况下同时消失时，不删索引也不撤销删除记录
             guarded_missing = 0
             allow_clear_missing_tombstones = True
-            pending_missing: set[str] = set()
+            # 冲突改名中途出错时主文件只是暂时不在，处理完之前任何扫描都不删它的索引
+            pending_missing = {p for p in truly_missing if Path(p).with_suffix("") in unresolved_stems}
             if auto:
                 existing_total = len(existing_rows)
-                unexplained = [
-                    p
-                    for p in truly_missing
-                    if not any(tombstone_matches_item(t, existing_rows[p]) for t in disk_tombstones.values())
-                ]
+                unexplained = [p for p in truly_missing if not deleted_on_purpose(p)]
                 if existing_total > 0 and len(seen_paths) == 0 and len(unexplained) > 0:
                     guarded_missing = len(truly_missing)
                     allow_clear_missing_tombstones = False
@@ -751,11 +785,18 @@ class LibraryScanner:
                     # 有删除墓碑的立即移除；其余先等一段时间，改名后的新文件稍后到达时仍能接上收藏和歌单
                     seen_missing_at = time.monotonic()
                     self._missing_since = {p: self._missing_since.get(p, seen_missing_at) for p in unexplained}
-                    pending_missing = {
+                    pending_missing |= {
                         p for p, since in self._missing_since.items() if seen_missing_at - since < MISSING_GRACE_SECS
                     }
+            else:
+                self._missing_since = {}
 
             removable = [] if guarded_missing > 0 else [p for p in truly_missing if p not in pending_missing]
+            # 确定不会再回来、又不是主动删除的：别的专辑里有同一首歌时，把收藏和歌单转过去
+            for rel in removable:
+                target = live_index.find(existing_rows[rel], same_album=False)
+                if target is not None and not deleted_on_purpose(rel):
+                    migrated_pairs.append((str(existing_rows[rel]["id"]), str(target["id"])))
             paths_to_delete = [*migrated_missing_paths, *removable]
 
             now = int(time.time())
@@ -763,20 +804,7 @@ class LibraryScanner:
                 with self.db.write() as conn:
                     for info in to_upsert:
                         self._upsert_track_row(conn, info, now)
-                    for old_tid, new_tid in migrated_pairs:
-                        self._migrate_userdata_in_tx(conn, old_tid, new_tid)
-                    migrated_missing_ids = {str(existing_rows[p]["id"]) for p in migrated_missing_paths}
-                    for old_tid, new_tid in migrated_pairs:
-                        if old_tid != new_tid and old_tid not in migrated_missing_ids:
-                            # 旧路径被同名另一录音顶替覆写时 old_tid 不会被 DELETE，清理因唯一约束未迁走的旧关联行
-                            for tbl in (
-                                "user_favorites",
-                                "user_play_history",
-                                "user_playlist_items",
-                                "region_upgrade_checks",
-                                "playlist_import_items",
-                            ):
-                                conn.execute(f"DELETE FROM {tbl} WHERE track_id = ?", (old_tid,))
+                    self._migrate_userdata_in_tx(conn, migrated_pairs)
                     for rel in paths_to_delete:
                         if not (music_root / rel).is_file():
                             conn.execute("DELETE FROM tracks WHERE file_path = ?", (rel,))
