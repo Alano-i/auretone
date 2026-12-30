@@ -2,6 +2,14 @@
 
 **Auretone** 是一台自托管、专为 Apple Music 生态打造的个人无损音乐站（单 Docker 容器），集成了**多地区 Apple Music 账号池、跨区 ISRC 自动补缺、歌手订阅追更、链接整单导入、本地曲库接管与 Apple Music 质感网页播控（含同步滚动歌词）**。
 
+## 使用前请先了解
+
+- **Apple 账号有被限制的风险**：下载由上游 [Hiro](https://github.com/SyngUp/Hiro) 用你自己的订阅账号完成，自动批量下载不在 Apple 的使用条款允许范围内，账号可能被限流、限制或停用。请不要绑定主力 Apple ID，每日额度保持默认或调低；换用其他账号只能减少损失，不能避免风险。Apple 调整接口后，下载也可能暂时失效。
+- **只供个人使用**：请只为自己有权收听的内容使用，不要公开分享下载的文件或把服务开放给公众。
+- **保管好 `/data` 目录**：里面有 Apple 账号的登录状态（`/data/accounts`）和可还原的播放器口令（`/data/auretone.db`）。不要把这个目录或它的备份发给别人，也不要放进公开的网盘；提交问题时只贴需要的日志。
+- **装好后立即创建管理员**：第一个打开网页的人可以创建管理员账号，请先完成这一步，再考虑开放外网访问，并务必使用 HTTPS。
+- **项目还很新，更新频繁**：建议在 Compose 里写固定版本号，升级前先停止容器并备份整个 `/data`。新版本会自动升级数据库，想退回旧版本时需要连同备份一起恢复。
+
 ## Phase 1 核心能力
 - **多地区 Apple Music 账号池**：同时绑定美区（`US`）、台区（`TW`）、港区（`HK`）、国区（`CN`）、日区（`JP`）等独立 Hiro 会话目录，自动探测 `storefront`，每个账号独立日配额（默认 500 首/天）与 HTTP 429 指数退避冷却。
 - **网页登录与账号排序**：管理员可直接在「设置与多区账号」输入 Apple ID、密码和 6 位双重认证码完成登录或重新登录（密码仅经 `0600` 临时文件传给 Hiro，用后即删）；支持检测会话、拖拽或按钮调整优先级、编辑别名/标签/配额。登录超时可用 `AURETONE_LOGIN_TIMEOUT_SECS` 调整（默认 180 秒）。
@@ -54,6 +62,8 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 ## Docker 一键部署（群晖 NAS / 飞牛 / Linux，支持 amd64 & arm64）
 
 无需克隆仓库或本地构建，直接拉取 GHCR 预构建双架构镜像 **`ghcr.io/anlostyle/auretone:latest`**（参考 [docker-compose.example.yml](docker-compose.example.yml)）：
+
+> 长期使用建议把 `latest` 换成[具体版本号](https://github.com/anlostyle/auretone/tags)（如 `ghcr.io/anlostyle/auretone:0.8.2`），由你决定什么时候升级；升级前先备份 `/data`。
 
 ```yaml
 services:
