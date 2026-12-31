@@ -14,6 +14,7 @@ from backend.apple.account_pool import AccountPool
 from backend.apple.amp_client import AmpCatalogClient
 from backend.apple.storefronts import normalize_storefront
 from backend.db import Database
+from backend.imports.matcher import base_title
 from backend.pipeline.audio import LOSSLESS_CODECS
 from backend.pipeline.filters import clean_one_line
 from backend.workers.queue import AUTOMATIC_SOURCES, JobQueueWorker
@@ -31,8 +32,9 @@ MAX_CONSECUTIVE_FAILURES = 3
 FAILURE_PAUSE_SECS = 30 * 86400
 RECENT_UPGRADES_LIMIT = 10
 UPGRADE_DURATION_TOLERANCE_MS = 1500
+SAME_MASTER_DURATION_MS = 100
 MAX_SPEC_PROBE_CANDIDATES = 3
-READY_DURATION_VERIFIED_TAG = "时长一致"
+READY_VERIFIED_TAG = "歌名、时长一致"  # "ready" records without it predate a check and are inspected again
 
 # Matches ALAC HLS audio group IDs such as audio-alac-stereo-44100-24 or audio-alac-stereo-96000-24
 ALAC_GROUP_RE = re.compile(r"audio-alac-[a-z0-9-]+?-(\d{4,6})-(\d{1,2})\b", re.IGNORECASE)
@@ -212,6 +214,22 @@ def duration_diff_ms(candidate_ms: int | None, local_ms: int | None) -> int | No
     return c - l
 
 
+def _title_key(raw: Any) -> str:
+    title = base_title(raw).replace("妳", "你")
+    return re.sub(r"[\W_]+", "", title) or title
+
+
+def is_same_song(cand: dict[str, Any], local_title: Any, local_ms: int | None) -> bool:
+    """Whether a catalog song that shares the ISRC really is the local song: Apple files some ISRCs under two songs.
+
+    The title may also be the same one in another language or spelling, but then it is the same master, to the length.
+    """
+    if _title_key(cand.get("title")) == _title_key(local_title):
+        return True
+    diff = duration_diff_ms(cand.get("duration_ms"), local_ms)
+    return diff is not None and abs(diff) <= SAME_MASTER_DURATION_MS
+
+
 def format_duration_diff_secs(diff_ms: int) -> str:
     """Format an absolute duration difference in milliseconds as seconds with 1 decimal place."""
     return f"{abs(diff_ms) / 1000.0:.1f}"
@@ -351,7 +369,7 @@ class RegionUpgradeService:
     ) -> list[dict[str, Any]]:
         active_tids = self._active_upgrade_track_ids()
         scope_sql = self._track_scope_sql(include_unknown)
-        verified_like = f"%{READY_DURATION_VERIFIED_TAG}%"
+        verified_like = f"%{READY_VERIFIED_TAG}%"
         with self.db.read() as conn:
             rows = conn.execute(
                 f"""
@@ -523,12 +541,28 @@ class RegionUpgradeService:
                 )
                 return {"track_id": tid, "outcome": "not_in_primary"}
 
+            same_song = [c for c in exact if is_same_song(c, row.get("title"), local_duration_ms)]
+            if not same_song:
+                other_title = clean_one_line(exact[0].get("title"), 80)
+                self._upsert_check(
+                    track_id=tid,
+                    target_storefront=primary_sf,
+                    status="no_upgrade",
+                    file_mtime_ns=mtime_ns,
+                    file_size=file_size,
+                    checked_at=now,
+                    next_check_at=0,
+                    attempts=0,
+                    note=f"{primary_sf} 区同 ISRC 的是另一首歌《{other_title}》，未自动替换",
+                )
+                return {"track_id": tid, "outcome": "no_upgrade"}
+
             # Filter by duration tolerance BEFORE slicing to MAX_SPEC_PROBE_CANDIDATES so valid editions later in the
             # list are never dropped behind mismatched-duration remasters.
             matched_duration: list[dict[str, Any]] = []
             mismatched_duration: list[dict[str, Any]] = []
             unknown_duration: list[dict[str, Any]] = []
-            for cand in exact:
+            for cand in same_song:
                 diff = duration_diff_ms(cand.get("duration_ms"), local_duration_ms)
                 if diff is None:
                     unknown_duration.append(cand)
@@ -569,7 +603,7 @@ class RegionUpgradeService:
                     checked_at=now,
                     next_check_at=0,
                     attempts=prev_attempts,
-                    note=f"{cur_label} → {tgt_label}（{READY_DURATION_VERIFIED_TAG}）",
+                    note=f"{cur_label} → {tgt_label}（{READY_VERIFIED_TAG}）",
                 )
                 return {"track_id": tid, "outcome": "ready"}
 
@@ -729,7 +763,7 @@ class RegionUpgradeService:
             if (
                 int(r["mtime_ns"] or 0) != int(r["c_mtime_ns"] or 0)
                 or int(r["file_size"] or 0) != int(r["c_file_size"] or 0)
-                or READY_DURATION_VERIFIED_TAG not in str(r["c_note"] or "")
+                or READY_VERIFIED_TAG not in str(r["c_note"] or "")
             ):
                 stale_tids.append(tid)
                 continue
@@ -898,7 +932,7 @@ class RegionUpgradeService:
                         if (
                             int(r["mtime_ns"] or 0) != int(r["file_mtime_ns"] or 0)
                             or int(r["file_size"] or 0) != int(r["c_file_size"] or 0)
-                            or READY_DURATION_VERIFIED_TAG not in str(r["note"] or "")
+                            or READY_VERIFIED_TAG not in str(r["note"] or "")
                         ):
                             counts["pending"] += 1
                         else:

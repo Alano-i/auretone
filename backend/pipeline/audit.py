@@ -47,6 +47,7 @@ from backend.pipeline.region_upgrade import (
     duration_diff_ms,
     fetch_song_audio_spec,
     format_audio_spec,
+    is_same_song,
     is_strictly_higher,
     spec_from_track,
 )
@@ -464,7 +465,9 @@ class LibraryAuditService:
             match_by = ""
             try:
                 if isrc:
-                    cands = self.amp.lookup_songs_by_isrc(isrc, sf, lang)
+                    cands = [
+                        c for c in self.amp.lookup_songs_by_isrc(isrc, sf, lang) if is_same_song(c, title, local_duration_ms)
+                    ]
                     if cands:
                         def _cand_pre_sort(c: dict[str, Any]) -> tuple[int, int, int]:
                             traits = {str(t).strip().lower() for t in (c.get("audio_traits") or []) if t}

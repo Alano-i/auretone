@@ -29,6 +29,7 @@ from backend.pipeline.region_upgrade import (
     REGION_UPGRADE_PRIORITY,
     AudioSpec,
     format_audio_spec,
+    is_same_song,
     is_strictly_higher,
     parse_enhanced_hls_alac_specs,
     resolve_remote_spec,
@@ -1664,6 +1665,92 @@ def test_legacy_v075_ready_and_queued_records_are_protected_by_duration_guard(tm
         assert res["action"] == "aborted_duration_mismatch"
         assert f_queued.read_bytes() == orig_bytes
         assert rt.pool.remaining_quota_for_storefront("US") == rem_before  # ZERO download quota consumed!
+    finally:
+        srv.close()
+
+
+# ---------------------------------------------------------------------------
+# 13b. One ISRC filed under two different songs
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("local", "local_ms", "remote", "remote_ms", "same"),
+    [
+        # Real library songs whose ISRC Apple also filed under another song
+        ("光耀亚洲", 251347, "脚本 (Live)", 251804, False),
+        ("最佳歌手", 240000, "摄影艺术", 240459, False),
+        ("大开眼戒", 220000, "打回原形", 220961, False),
+        ("从头到尾", 230000, "烟丝万缕 (feat. 张学友)", 230693, False),
+        # The same title apart from notes, punctuation, traditional characters and 妳
+        ("唯一", 262733, "唯一", 262867, True),
+        ("妳在何地", 200000, "你在何地", 199480, True),
+        ("灰色化妆", 200000, "灰色化妝", 201205, True),
+        ("何去何从-阿飞正传", 200000, "何去何从 阿飞正传", 200334, True),
+        ("你,好不好? (TVBS连续剧《遗憾拼图》片尾曲)", 280000, "你,好不好? (TVBS连续剧【遗憾拼图】片尾曲)", 280900, True),
+        ("我未惊过 (电影「新最佳拍檔」主题曲)", 200000, "我未惊过 (电影《新最佳拍檔之兵马俑风云》歌曲)", 199707, True),
+        # Another language or spelling is fine for the same master only
+        ("你是我的眼", 300000, "You Are My Eyes", 300000, True),
+        ("Eyes, Nose, Lips", 229000, "눈,코,입", 229018, True),
+        ("雨下一整晩", 254000, "雨下一整晚", 254000, True),
+        ("我答应你", 200000, "Say Yes", 200707, False),
+        # Titles made of punctuation only, and unknown durations
+        ("!!!", 200000, "???", 201000, False),
+        ("唯一", 0, "唯一", 262867, True),
+        ("光耀亚洲", 0, "脚本 (Live)", 251804, False),
+    ],
+)
+def test_same_song_needs_a_matching_title_or_an_identical_master(local: str, local_ms: int, remote: str, remote_ms: int, same: bool) -> None:
+    assert is_same_song({"title": remote, "duration_ms": remote_ms}, local, local_ms) is same
+
+
+def test_isrc_shared_by_another_song_is_never_used_for_an_upgrade(tmp_path: Path) -> None:
+    srv = MockCatalogServer()
+    try:
+        cfg, app = _make_runtime(tmp_path, srv.base)
+        rt = app.state.rt
+        for title, isrc in (("光耀亚洲", "USTTL0000001"), ("两首都有", "USTTL0000002"), ("눈,코,입", "USTTL0000003"), ("旧记录", "USTTL0000004")):
+            f = cfg.music_dir / "T" / "测试艺人" / "编码" / f"测试艺人 - {title}.flac"
+            _make_flac(f, bit_depth=16, sample_rate=44100, duration=5.0)
+            write_tags_and_cover(f, meta={"title": title, "artists": ["测试艺人"], "album": "编码", "album_artist": "测试艺人", "isrc": isrc, "source_storefront": "CN"})
+        hires = {"audio_traits": ["hi-res-lossless", "lossless"], "hls_groups": ["audio-alac-stereo-96000-24"]}
+        cd24 = {"audio_traits": ["lossless"], "hls_groups": ["audio-alac-stereo-44100-24"]}
+        srv.register_song("US", song_id="7501", isrc="USTTL0000001", title="脚本 (Live)", duration_ms=5457, **hires)
+        # The other song looks better in every way, yet the right one must be chosen
+        srv.register_song("US", song_id="7511", isrc="USTTL0000002", title="另一首歌", duration_ms=5300, **hires)
+        srv.register_song("US", song_id="7512", isrc="USTTL0000002", title="两首都有 (电影主题曲)", duration_ms=5600, **cd24)
+        srv.register_song("US", song_id="7521", isrc="USTTL0000003", title="Eyes, Nose, Lips", duration_ms=5000, **cd24)
+        srv.register_song("US", song_id="7531", isrc="USTTL0000004", title="另一首歌", duration_ms=5400, **cd24)
+        rt.scanner.scan()
+        rows = {r["title"]: dict(r) for r in rt.db.connect().execute("SELECT * FROM tracks").fetchall()}
+
+        # Accepted by an earlier version, which looked at the duration only
+        now, old = int(time.time()), rows["旧记录"]
+        with rt.db.write() as conn:
+            conn.execute(
+                """
+                INSERT INTO region_upgrade_checks (
+                    track_id, target_storefront, status, primary_song_id, primary_view_url,
+                    primary_bit_depth, primary_sample_rate, primary_hi_res, primary_is_lossless,
+                    file_mtime_ns, file_size, checked_at, next_check_at, attempts, note, updated_at
+                ) VALUES (?, 'US', 'ready', '7531', '', 24, 44100, 0, 1, ?, ?, ?, 0, 0, '16-bit/44.1 → 24-bit/44.1（时长一致）', ?)
+                """,
+                (old["id"], old["mtime_ns"], old["file_size"], now, now),
+            )
+        assert rt.region_upgrade._enqueue_ready_tracks("US", rt.queue.current_settings()) == 0
+
+        c = rt.region_upgrade.run_once()
+        assert c["outcomes"] == {"ready": 2, "no_upgrade": 2} and c["enqueued"] == 2
+        assert {j["payload"]["title"]: j["payload"]["apple_song_id"] for j in rt.queue.list_jobs(status="queued")} == {"两首都有": "7512", "눈,코,입": "7521"}
+        with rt.db.read() as conn:
+            notes = {r["track_id"]: r["note"] for r in conn.execute("SELECT track_id, note FROM region_upgrade_checks")}
+        assert notes[rows["光耀亚洲"]["id"]] == "US 区同 ISRC 的是另一首歌《脚本 (Live)》，未自动替换"
+        assert "另一首歌" in notes[old["id"]]
+
+        # The manual comparison does not offer the other song either
+        m = {x["title"]: x for x in rt.audit.match_apple_upgrades([rows["光耀亚洲"]["id"], rows["两首都有"]["id"]], storefront="US")}
+        assert m["光耀亚洲"]["matched"] is False
+        assert m["两首都有"]["candidate"]["apple_song_id"] == "7512"
     finally:
         srv.close()
 

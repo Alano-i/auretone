@@ -7164,7 +7164,7 @@ async function renderSettings(root) {
           <div class="set-row">
             <label class="set-copy" for="cfgAutoRegionUpgrade">
               <span class="set-title">有更高音质时自动替换</span>
-              <span class="set-desc">额度恢复后，只换同一录音、时长一致且音质更高的版本</span>
+              <span class="set-desc">额度恢复后，只换歌名和时长都对得上、音质更高的同一录音</span>
             </label>
             <div class="set-ctrl">
               <label class="set-switch">
