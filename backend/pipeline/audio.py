@@ -32,6 +32,16 @@ _KO_HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]")
 _ZH_FUNCTION_CHAR_RE = re.compile(r"[的了在是我你妳他她它不這这那們们着著過过把被讓让給给卻却與与於于嗎吗呢吧啊]")
 _LRC_STAMP_STRIP_RE = re.compile(r"\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]")
 _HK_VARIANT_TABLE = str.maketrans({"衞": "卫", "粧": "妆", "邨": "村", "滙": "汇", "峯": "峰", "羣": "群", "裏": "里", "線": "线", "麪": "面"})
+# OpenCC tw2s maps these simplified characters to rare variants (么→幺, 抬→擡, 潀→潨), so they are hidden from it. 擡 is what it left behind.
+_OPENCC_HIDE_TABLE = str.maketrans({"么": "\ue000", "抬": "\ue001", "擡": "\ue001", "潀": "\ue002"})
+_OPENCC_SHOW_TABLE = str.maketrans({"\ue000": "么", "\ue001": "抬", "\ue002": "潀", "\ue003": "著"})
+# 著 stays only where it is read zhù (显著, 原著, 著名 ...); everywhere else in lyrics it is the particle 着 (看著, 写著名字, 骑著白马).
+_ZHU_WORD_RE = re.compile(
+    r"(?<=[显顯土卓昭巨拙遗遺专專编译论])著|(?<=(?<![还還])原)著|(?<=名)著(?![迷急魔火凉涼])"
+    r"|著(?=[称稱述录錄者]|[书書]立)|(?<![执執])著(?=作(?![业業]))|著(?=名(?![字为為单單]))"
+)
+# 什幺 / 怎幺 ... written by earlier versions; 幺妹, 幺儿 etc. are real words.
+_WRONG_YAO_RE = re.compile(r"(?<=[什甚怎那这這要多呀意分])幺(?![妹儿兒女爸叔姨娘弟哥姑舅婶嬸蛾])")
 _OPENCC_LOCK = threading.Lock()
 _OPENCC_TW2S: OpenCC | None = None
 _OPENCC_T2S: OpenCC | None = None
@@ -186,7 +196,8 @@ def simplify_chinese_lyrics(raw: str) -> str:
             out_chunks.append(body + ending)
             continue
         had_rare_go = "\U00020bb6" in body
-        converted = converter.convert(body.translate(_HK_VARIANT_TABLE))
+        source = _ZHU_WORD_RE.sub("\ue003", _WRONG_YAO_RE.sub("么", body)).replace("著", "着")
+        converted = converter.convert(source.translate(_HK_VARIANT_TABLE).translate(_OPENCC_HIDE_TABLE)).translate(_OPENCC_SHOW_TABLE)
         if not had_rare_go and "\U00020bb6" in converted:
             converted = converted.replace("\U00020bb6", "嗰")
         if converted != body:

@@ -95,6 +95,35 @@ def test_simplify_chinese_lyrics_accuracy_kana_guard_and_hk_variants() -> None:
     assert "筆鋒" not in maybe_simplify_lyrics(raw, enabled=True)
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        # Already simplified lyrics stay as they are.
+        ("什么 怎么 那么 这么 多么 要么", None),
+        ("抬头 抬起手 抬眼", None),
+        ("显著 原著 土著 专著 编著 译著 遗著 论著 巨著 卓著 拙著 名著 著名 著作 著称 著者 伏案著述 著书立说", None),
+        ("老幺 幺妹 那幺妹 幺儿 一零幺", None),
+        ("看着 睡着 着急 着迷 翻译着 合着眼 编着理由", None),
+        # Traditional input.
+        ("什麼 甚麼 怎麼 為什麼", "什么 甚么 怎么 为什么"),
+        ("抬頭 抬起頭", "抬头 抬起头"),
+        ("顯著 專著 遺著 著稱 著書立說", "显著 专著 遗著 著称 著书立说"),
+        ("看著我 執著 附著 著急 著迷 爭論著 翻譯著 編著理由 合著眼 還原著", "看着我 执着 附着 着急 着迷 争论着 翻译着 编着理由 合着眼 还原着"),
+        ("寫著名字 跳著名為青春的舞 寫著作業 看著書 莫名著迷", "写着名字 跳着名为青春的舞 写着作业 看着书 莫名着迷"),
+        ("騎著白馬 凝視著白球 隔著海", "骑着白马 凝视着白球 隔着海"),
+        ("屋簷 麻痺", "屋檐 麻痹"),
+        # Lyrics that versions before 0.8.5 had already damaged.
+        ("为什幺 怎幺 那幺 这幺 多幺 愿意幺 一呀幺一杯", "为什么 怎么 那么 这么 多么 愿意么 一呀么一杯"),
+        ("擡头 把手擡起来", "抬头 把手抬起来"),
+        ("骑著白马 自我执著作怪", "骑着白马 自我执着作怪"),
+    ],
+)
+def test_simplify_chinese_lyrics_keeps_simplified_words_and_repairs_old_damage(raw: str, expected: str | None) -> None:
+    out = simplify_chinese_lyrics(f"[00:01.00]{raw}\n")
+    assert out == f"[00:01.00]{expected or raw}\n"
+    assert simplify_chinese_lyrics(out) == out
+
+
 def test_download_pipeline_simplifies_lyrics_only_when_switch_is_enabled(
     tmp_path: Path,
     monkeypatch,
