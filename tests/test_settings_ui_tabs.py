@@ -437,6 +437,44 @@ def test_system_tab_lyrics_confirm_trash_and_versions(tabs_env: Any) -> None:
     asyncio.run(browser.run(scenario))
 
 
+def test_lyrics_conversion_keeps_running_and_shows_up_after_a_page_reload(tabs_env: Any, monkeypatch) -> None:
+    srv, browser = tabs_env
+    first_batch, finish = threading.Event(), threading.Event()
+    batches = [{"scanned": 200, "converted": 7, "errors": [], "has_more": True, "next_after_id": "a"}, {"scanned": 50, "converted": 2, "errors": [], "has_more": False, "next_after_id": ""}]
+
+    def convert(**_kwargs: Any) -> dict[str, Any]:
+        if len(batches) == 1:
+            first_batch.set()
+            assert finish.wait(timeout=20.0)
+        return batches.pop(0)
+
+    monkeypatch.setattr(srv.rt.audit, "simplify_library_lyrics", convert)
+    button = "({ d: document.getElementById('setSimplifyLyricsBtn').disabled, t: document.getElementById('setSimplifyLyricsBtn').textContent })"
+    note = "document.getElementById('setSimplifyLyricsNote').textContent"
+
+    async def scenario(send: Any, eval_js: Any, wait_for: Any) -> None:
+        await login_and_open_settings(send, eval_js, wait_for, srv, section="system")
+        await wait_for("Boolean(document.getElementById('setSimplifyLyricsBtn'))")
+        await eval_js("window.confirm = () => true; document.getElementById('setSimplifyLyricsBtn').click();")
+        assert await asyncio.to_thread(first_batch.wait, 5.0)
+
+        # A reloaded page finds the run and its progress by itself
+        await eval_js("window.__oldPage = true")
+        await login_and_open_settings(send, eval_js, wait_for, srv, section="system")
+        assert await eval_js("window.__oldPage === undefined") is True
+        await wait_for("Boolean(document.getElementById('setSimplifyLyricsBtn')) && document.getElementById('setSimplifyLyricsBtn').textContent.startsWith('转换中 200/')")
+        assert (await eval_js(button))["d"] is True
+        assert "可以关掉页面" in await eval_js(note)
+
+        finish.set()
+        await wait_for("!document.getElementById('setSimplifyLyricsBtn').disabled")
+        assert (await eval_js(button))["t"] == "转换"
+        assert "检查 250 首，转成简体 9 首" in await eval_js(note)
+        assert any("歌词繁转简完成" in text for text in await eval_js("[...document.querySelectorAll('#toastStack .toast')].map(t => t.textContent)"))
+
+    asyncio.run(browser.run(scenario))
+
+
 # Lets a test hold the answer of one request in the page, act meanwhile, and then let it through.
 HOLD_JS = """(() => {
   if (window.__hold) return;

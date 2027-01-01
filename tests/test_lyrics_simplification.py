@@ -6,7 +6,9 @@ import io
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -423,3 +425,96 @@ def test_bulk_simplify_pages_through_a_library_that_needs_no_change(tmp_path: Pa
             break
         after_id = res["next_after_id"]
     assert pages == [2, 2, 1]
+
+
+def _background_app(tmp_path: Path, songs: int) -> tuple[Any, Path]:
+    music = tmp_path / "music"
+    for i in range(songs):
+        song = music / "Z" / "歌手" / "专辑" / f"歌手 - 歌{i}.flac"
+        _make_flac(song)
+        write_tags_and_cover(
+            song,
+            meta={"title": f"歌{i}", "artists": ["歌手"], "album": "专辑", "album_artist": "歌手"},
+            lyrics_lrc="[00:01.00]窗外的麻雀在電線桿上多嘴\n",
+        )
+    cfg = AuretoneConfig(
+        data_dir=tmp_path / "data", music_dir=music, admin_user="admin", admin_password="admin-password", start_worker=False
+    )
+    app = create_app(cfg)
+    app.state.rt.scanner.scan()
+    return app, music
+
+
+def _wait_simplified(rt: Any) -> dict[str, Any]:
+    deadline = time.time() + 10
+    while (st := rt.audit.simplify_status())["running"]:
+        assert time.time() < deadline, st
+        time.sleep(0.02)
+    return st
+
+
+def test_background_simplify_runs_to_the_end_without_further_requests(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(audit_module, "SIMPLIFY_MAX_SCAN", 2)
+    app, music = _background_app(tmp_path, 5)
+    with TestClient(app) as admin, TestClient(app) as bot:
+        assert admin.post("/api/auth/login", json={"username": "admin", "password": "admin-password"}).status_code == 200
+        tokens = {
+            scope: {"Authorization": "Bearer " + admin.post("/api/api-tokens", json={"label": scope, "scope": scope}).json()["raw_token"]}
+            for scope in ("library_write", "read_only")
+        }
+        # Only an admin may start it; observers may watch it
+        assert bot.post("/api/audit/simplify-lyrics/start", headers=tokens["library_write"]).status_code == 403
+        idle = bot.get("/api/audit/simplify-lyrics/status", headers=tokens["read_only"]).json()["simplify"]
+        assert (idle["running"], idle["finished_at"]) == (False, 0)
+
+        first = admin.post("/api/audit/simplify-lyrics/start").json()["simplify"]
+        assert (first["running"], first["total"], first["scanned"]) == (True, 5, 0)
+        done = _wait_simplified(app.state.rt)
+        assert {k: done[k] for k in ("scanned", "converted", "failed", "error")} == {"scanned": 5, "converted": 5, "failed": 0, "error": ""}
+        assert done["finished_at"] >= done["started_at"] > 0
+        assert all(FLAC(str(p))["lyrics"][0] == "[00:01.00]窗外的麻雀在电线杆上多嘴\n" for p in music.rglob("*.flac"))
+
+        admin.post("/api/audit/simplify-lyrics/start")
+        again = _wait_simplified(app.state.rt)
+        assert (again["scanned"], again["converted"]) == (5, 0)
+
+
+def test_background_simplify_starts_once_and_waits_for_a_batch_in_progress(tmp_path: Path) -> None:
+    app, _ = _background_app(tmp_path, 1)
+    audit = app.state.rt.audit
+    assert audit._simplify_lock.acquire(blocking=False)
+    try:
+        audit.start_simplify_library()
+        thread = audit._simplify_thread
+        assert audit.start_simplify_library()["running"] is True
+        assert audit._simplify_thread is thread
+        time.sleep(0.1)
+        assert audit.simplify_status()["scanned"] == 0
+    finally:
+        audit._simplify_lock.release()
+    assert _wait_simplified(app.state.rt)["converted"] == 1
+
+
+def test_background_simplify_reports_why_it_stopped_early(tmp_path: Path, monkeypatch) -> None:
+    app, _ = _background_app(tmp_path, 3)
+    rt = app.state.rt
+    real_probe = audit_module.probe_audio_file
+
+    def probe_then_shut_down(path: Path, *args: Any) -> dict[str, Any]:
+        rt.audit._simplify_stop.set()
+        return real_probe(path, *args)
+
+    monkeypatch.setattr(audit_module, "probe_audio_file", probe_then_shut_down)
+    rt.audit.start_simplify_library()
+    st = _wait_simplified(rt)
+    assert (st["scanned"], st["converted"]) == (1, 1)
+    assert "没有做完" in st["error"]
+
+    def broken(**_kwargs: Any) -> dict[str, Any]:
+        raise OSError("磁盘不可用")
+
+    monkeypatch.setattr(rt.audit, "simplify_library_lyrics", broken)
+    rt.audit.start_simplify_library()
+    st = _wait_simplified(rt)
+    assert st["error"] == "磁盘不可用"
+    assert st["finished_at"] > 0

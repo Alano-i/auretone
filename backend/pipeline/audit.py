@@ -137,6 +137,12 @@ class LibraryAuditService:
         self.scanner = scanner
         self.queue = queue
         self._simplify_lock = threading.Lock()
+        self._simplify_stop = threading.Event()
+        self._simplify_thread: threading.Thread | None = None
+        self._simplify_state_lock = threading.Lock()
+        self._simplify_state: dict[str, Any] = {
+            "running": False, "total": 0, "scanned": 0, "converted": 0, "failed": 0, "error": "", "started_at": 0, "finished_at": 0
+        }
 
     def _load_all_tracks(self) -> list[dict[str, Any]]:
         with self.db.read() as conn:
@@ -1057,12 +1063,67 @@ class LibraryAuditService:
             "errors": errors,
         }
 
+    def simplify_status(self) -> dict[str, Any]:
+        with self._simplify_state_lock:
+            return dict(self._simplify_state)
+
+    def start_simplify_library(self) -> dict[str, Any]:
+        """Convert the whole library on a background thread. Starting it again while it runs only reports progress."""
+        with self._simplify_state_lock:
+            if not self._simplify_state["running"]:
+                with self.db.read() as conn:
+                    total = int(conn.execute("SELECT COUNT(*) FROM tracks WHERE has_lyrics = 1").fetchone()[0])
+                self._simplify_state.update(
+                    running=True, total=total, scanned=0, converted=0, failed=0, error="", started_at=int(time.time()), finished_at=0
+                )
+                self._simplify_stop.clear()
+                self._simplify_thread = threading.Thread(
+                    target=self._run_simplify_library, name="auretone-simplify-lyrics", daemon=True
+                )
+                self._simplify_thread.start()
+            return dict(self._simplify_state)
+
+    def stop(self) -> None:
+        self._simplify_stop.set()
+        if self._simplify_thread:
+            self._simplify_thread.join(timeout=5.0)
+            self._simplify_thread = None
+
+    def _run_simplify_library(self) -> None:
+        after_id, error = "", ""
+        try:
+            while True:
+                if self._simplify_stop.is_set():
+                    error = "服务正在关闭，转换没有做完"
+                    break
+                try:
+                    res = self.simplify_library_lyrics(after_id=after_id, stop=self._simplify_stop)
+                except AuditError:  # a request is converting one batch right now
+                    self._simplify_stop.wait(timeout=1.0)
+                    continue
+                for item in res["errors"]:
+                    logger.warning("Lyrics of %s were not simplified: %s", item["track_id"], item["reason"])
+                with self._simplify_state_lock:
+                    self._simplify_state["scanned"] += res["scanned"]
+                    self._simplify_state["converted"] += res["converted"]
+                    self._simplify_state["failed"] += len(res["errors"])
+                if not res["has_more"]:
+                    break
+                after_id = res["next_after_id"]
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Simplifying the library's lyrics stopped early")
+            error = clean_one_line(exc, 200)
+        finally:
+            with self._simplify_state_lock:
+                self._simplify_state.update(running=False, error=error, finished_at=int(time.time()))
+
     def simplify_library_lyrics(
         self,
         track_ids: list[str] | None = None,
         *,
         after_id: str = "",
         max_writes: int = 80,
+        stop: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Convert Traditional Chinese embedded (and sidecar .lrc) lyrics of existing tracks to Simplified Chinese atomically."""
         if not self._simplify_lock.acquire(blocking=False):
@@ -1147,7 +1208,8 @@ class LibraryAuditService:
                 except Exception as exc:  # noqa: BLE001
                     errors.append({"track_id": tid, "reason": clean_one_line(exc, 200)})
 
-                if not clean_ids and (converted >= write_cap or scanned >= SIMPLIFY_MAX_SCAN) and idx + 1 < len(rows):
+                full = converted >= write_cap or scanned >= SIMPLIFY_MAX_SCAN or (stop is not None and stop.is_set())
+                if not clean_ids and full and idx + 1 < len(rows):
                     has_more = True
                     next_after_id = tid
                     break

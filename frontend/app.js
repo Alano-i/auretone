@@ -5301,70 +5301,108 @@ async function renderSubscriptions(root) {
 // Views: Library Audit Center (Apple Upgrade / Duplicates / Path Cleanup)
 // ---------------------------------------------------------------------------
 
+// The server converts on its own thread. The page only starts it and shows how far it is, so it can be closed.
 const simplifyLyricsTask = {
   running: false,
+  watching: false,
   label: "转换中…",
+  note: "",
   buttons: new Set(),
 };
 
 function syncSimplifyLyricsButtons() {
-  for (const entry of [...simplifyLyricsTask.buttons]) {
+  const task = simplifyLyricsTask;
+  for (const entry of [...task.buttons]) {
     if (!entry.btn.isConnected) {
-      simplifyLyricsTask.buttons.delete(entry);
+      task.buttons.delete(entry);
       continue;
     }
-    entry.btn.disabled = simplifyLyricsTask.running;
-    entry.btn.textContent = simplifyLyricsTask.running ? simplifyLyricsTask.label : entry.idleLabel;
+    entry.btn.disabled = task.running;
+    entry.btn.textContent = task.running ? task.label : entry.idleLabel;
+    if (entry.noteEl) {
+      entry.noteEl.textContent = task.running ? "正在服务器后台转换歌词，可以关掉页面" : task.note;
+      entry.noteEl.classList.toggle("hidden", !entry.noteEl.textContent);
+    }
   }
 }
 
-function bindSimplifyLyricsButton(btn, { idleLabel = null, onDone = null } = {}) {
+function bindSimplifyLyricsButton(btn, { idleLabel = null, noteEl = null, onDone = null } = {}) {
   if (!btn) return;
-  const entry = { btn, idleLabel: idleLabel || btn.textContent };
-  simplifyLyricsTask.buttons.add(entry);
+  simplifyLyricsTask.buttons.add({ btn, noteEl, onDone, idleLabel: idleLabel || btn.textContent });
   syncSimplifyLyricsButtons();
-  btn.addEventListener("click", () => runBulkSimplifyLyrics(btn, onDone));
+  btn.addEventListener("click", runBulkSimplifyLyrics);
+  loadSimplifyLyricsStatus();
 }
 
-async function runBulkSimplifyLyrics(btn, onDone) {
-  if (simplifyLyricsTask.running) return;
-  if (!confirm("确认把曲库里已有的繁体中文歌词转成简体吗？这会直接改写歌曲文件和 .lrc 文件里的歌词，不留备份，不能撤销。（已是简体、英文、韩文或日语原词会保持原样）")) return;
-  if (simplifyLyricsTask.running) return;
-  simplifyLyricsTask.running = true;
-  simplifyLyricsTask.label = "转换中…";
-  syncSimplifyLyricsButtons();
-  let totalScanned = 0;
-  let totalConverted = 0;
-  let totalUnchanged = 0;
-  let totalErrors = 0;
-  let afterId = "";
+function simplifyLyricsNote(st) {
+  if (!st.finished_at) return "";
+  const at = new Date(st.finished_at * 1000).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+  if (st.error) return `上次转换歌词（${at}）中断：${st.error}`;
+  return `上次转换歌词（${at}）：检查 ${st.scanned} 首，转成简体 ${st.converted} 首${st.failed ? `，${st.failed} 首没转成` : ""}`;
+}
+
+async function loadSimplifyLyricsStatus() {
+  const task = simplifyLyricsTask;
+  if (task.running) return;
   try {
-    while (true) {
-      const res = await apiFetch("/api/audit/simplify-lyrics", {
-        method: "POST",
-        body: { after_id: afterId, max_writes: 80 },
-      });
-      totalScanned += Number(res.scanned || 0);
-      totalConverted += Number(res.converted || 0);
-      totalUnchanged += Number(res.unchanged || 0);
-      totalErrors += (res.errors || []).length;
-      if (!res.has_more || !res.next_after_id) break;
-      afterId = res.next_after_id;
-      simplifyLyricsTask.label = `转换中 (已转 ${totalConverted} / 已查 ${totalScanned})…`;
+    const { simplify } = await apiFetch("/api/audit/simplify-lyrics/status");
+    if (task.running) return; // started from this page meanwhile
+    if (simplify.running) {
+      await watchSimplifyLyrics(simplify);
+    } else {
+      task.note = simplifyLyricsNote(simplify);
       syncSimplifyLyricsButtons();
     }
-    toast(
-      `歌词繁转简完成：共检查 ${totalScanned} 首，已转简体 ${totalConverted} 首（未变跳过 ${totalUnchanged} 首）`,
-      totalErrors ? "warn" : "ok"
-    );
-    if (onDone) await onDone();
+  } catch (_) { /* only the progress display is missing */ }
+}
+
+async function runBulkSimplifyLyrics() {
+  const task = simplifyLyricsTask;
+  if (task.running) return;
+  if (!confirm("确认把曲库里已有的繁体中文歌词转成简体吗？这会直接改写歌曲文件和 .lrc 文件里的歌词，不留备份，不能撤销。（已是简体、英文、韩文或日语原词会保持原样）\n\n转换在服务器后台进行，开始后可以关掉页面。")) return;
+  if (task.running) return;
+  task.running = true;
+  task.label = "转换中…";
+  syncSimplifyLyricsButtons();
+  try {
+    const { simplify } = await apiFetch("/api/audit/simplify-lyrics/start", { method: "POST" });
+    await watchSimplifyLyrics(simplify);
   } catch (err) {
+    task.running = false;
+    syncSimplifyLyricsButtons();
     toast(err.message, "err");
+  }
+}
+
+async function watchSimplifyLyrics(st) {
+  const task = simplifyLyricsTask;
+  if (task.watching) return;
+  task.watching = true;
+  task.running = true;
+  let misses = 0;
+  try {
+    while (st.running) {
+      task.label = `转换中 ${st.scanned}/${st.total}`;
+      syncSimplifyLyricsButtons();
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      try {
+        st = (await apiFetch("/api/audit/simplify-lyrics/status")).simplify;
+        misses = 0;
+      } catch (err) {
+        misses += 1; // a short network gap or a restart; the conversion itself does not depend on this page
+        if (err.status === 401 || misses >= 15) throw err;
+      }
+    }
   } finally {
-    simplifyLyricsTask.running = false;
-    simplifyLyricsTask.label = "转换中…";
+    task.watching = false;
+    task.running = false;
+    task.note = simplifyLyricsNote(st);
     syncSimplifyLyricsButtons();
   }
+  if (!st.finished_at) toast("服务重启过，歌词转换没有做完，请再点一次", "warn");
+  else if (st.error) toast(`歌词转换中断：${st.error}`, "err");
+  else toast(`歌词繁转简完成：检查 ${st.scanned} 首，转成简体 ${st.converted} 首${st.failed ? `，${st.failed} 首没转成` : ""}`, st.failed ? "warn" : "ok");
+  for (const entry of [...task.buttons]) if (entry.onDone) await entry.onDone();
 }
 
 const libraryScanTask = {
@@ -5452,6 +5490,7 @@ async function renderAudit(root) {
         <div>
           <h1 class="page-title">曲库体检中心</h1>
           <p class="page-sub">老库 Apple 原版洗版 · 同曲去重留高配 · 路径归正 · 缺失封面/内嵌歌词/标签统计与回填（旧文件均安全移入回收站）</p>
+          <p class="page-sub hidden" id="auditSimplifyLyricsNote"></p>
         </div>
         <div class="row-actions">
           <button class="btn btn-sm" id="auditSimplifyLyricsBtn" type="button">存量歌词繁转简</button>
@@ -5523,6 +5562,7 @@ async function renderAudit(root) {
     });
     bindSimplifyLyricsButton($("auditSimplifyLyricsBtn"), {
       idleLabel: "存量歌词繁转简",
+      noteEl: $("auditSimplifyLyricsNote"),
       onDone: async () => {
         if (!root.isConnected || state.view !== "audit") return;
         report = await fetchAuditReport();
@@ -8175,6 +8215,7 @@ async function renderSettings(root) {
             <div class="set-copy">
               <span class="set-title">把已有歌词转成简体</span>
               <span class="set-desc">直接改写歌曲和 .lrc 文件里的繁体中文歌词，日语原词保持不变</span>
+              <span class="set-desc hidden" id="setSimplifyLyricsNote"></span>
             </div>
             <div class="set-ctrl">
               <button class="btn btn-sm" id="setSimplifyLyricsBtn" type="button">转换</button>
@@ -8208,7 +8249,7 @@ async function renderSettings(root) {
     `;
 
     bindLibraryScanButton($("setScanBtn"), { idleLabel: "扫描" });
-    bindSimplifyLyricsButton($("setSimplifyLyricsBtn"), { idleLabel: "转换" });
+    bindSimplifyLyricsButton($("setSimplifyLyricsBtn"), { idleLabel: "转换", noteEl: $("setSimplifyLyricsNote") });
 
     $("emptyTrashBtn").addEventListener("click", () => {
       const info = state.trashInfo;

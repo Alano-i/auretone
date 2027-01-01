@@ -617,6 +617,7 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             rt.charts.stop()
             rt.imports.stop()
             rt.ondemand.stop()
+            rt.audit.stop()
             rt.queue.stop()
 
     app = FastAPI(
@@ -1227,6 +1228,14 @@ def create_app(cfg: AuretoneConfig | None = None) -> FastAPI:
             max_writes=req.max_writes,
         )
         return {"ok": True, **res}
+
+    @app.post("/api/audit/simplify-lyrics/start")
+    def audit_simplify_lyrics_start(_admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        return {"ok": True, "simplify": rt.audit.start_simplify_library()}
+
+    @app.get("/api/audit/simplify-lyrics/status")
+    def audit_simplify_lyrics_status(_obs: dict[str, Any] = Depends(require_observer)) -> dict[str, Any]:
+        return {"ok": True, "simplify": rt.audit.simplify_status()}
 
     @app.get("/api/library/tracks/{track_id}/lyrics")
     def library_track_lyrics(track_id: str, _user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:

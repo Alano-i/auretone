@@ -87,7 +87,7 @@ class RealSettingsServer:
                     d = self.delay_next_settings_patch
                     self.delay_next_settings_patch = 0.0
                     await asyncio.sleep(d)
-            elif request.method == "POST" and request.url.path == "/api/audit/simplify-lyrics":
+            elif request.method == "POST" and request.url.path == "/api/audit/simplify-lyrics/start":
                 self.simplify_calls += 1
                 if self.simplify_release is not None:
                     rel = self.simplify_release
